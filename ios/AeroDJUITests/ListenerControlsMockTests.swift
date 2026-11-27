@@ -126,7 +126,7 @@ final class ListenerControlsMockTests: XCTestCase {
         if dark { app.launchArguments += ["-AeroDJStudioCaptureDark", "YES"] }
         if let contentSize { app.launchArguments += ["-UIPreferredContentSizeCategoryName", contentSize] }
         XCUIDevice.shared.orientation = .portrait
-        app.launchAfterLeftoverExits()
+        app.launchUntilAccessible(readyIdentifier: "capture.listenerMockContainer", in: self)
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 10), "no window\n\(app.debugDescription)")
         if let size {
