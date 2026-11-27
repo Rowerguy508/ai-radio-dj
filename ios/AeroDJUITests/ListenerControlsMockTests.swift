@@ -7,8 +7,10 @@ import UIKit
 /// here touches the real Tune, settings or playback. Shots (each `<name>_<device>.png`):
 /// mock-198-iphone, mock-198-iphone-dark, mock-198-iphone-large-text, mock-198-iphone-sources,
 /// mock-198-duo-open-portrait, mock-198-duo-open-portrait-dark, mock-198-duo-open-landscape,
-/// mock-198-ipad, mock-198-ipad-dark. A Duo frame bigger than the window is skipped, as in
-/// `AppWideLayoutTests`; the iPhone shots run on the iPhone, the iPad shots on the iPad.
+/// mock-198-ipad, mock-198-ipad-dark. A Duo frame bigger than the window is
+/// skipped *before* launch (the window size is probed and cached, then the
+/// probe is terminated); the iPhone shots run on the iPhone, the iPad shots
+/// on the iPad.
 final class ListenerControlsMockTests: XCTestCase {
     private static let duoPortrait = CGSize(width: 640, height: 820)
     private static let duoLandscape = CGSize(width: 820, height: 640)
@@ -115,28 +117,66 @@ final class ListenerControlsMockTests: XCTestCase {
 
     // MARK: Helpers
 
+    /// Window size last seen after a launch (always portrait here). Later Duo tests
+    /// skip before launching when this simulator cannot hold the container (#654).
+    /// `terminateAndSkip` from atlas/654-ready-id-followups has not landed on origin
+    /// or integration, so the first measurement is a probe that terminates before
+    /// any skip.
+    @MainActor
+    private static var probedWindowSize: CGSize?
+
     /// Launches the capture; returns the app and the frame the mock is drawn in (the container
     /// for the Duo frames, else the window).
     @MainActor
     private func launch(_ scenario: String, container size: CGSize? = nil, dark: Bool = false,
                         contentSize: String? = nil) throws -> (XCUIApplication, CGRect) {
+        if let size { try skipIfWindowTooSmall(for: size) }
         let app = XCUIApplication()
         app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES",
                                "-AeroDJStudioCaptureScenario", scenario]
         if dark { app.launchArguments += ["-AeroDJStudioCaptureDark", "YES"] }
         if let contentSize { app.launchArguments += ["-UIPreferredContentSizeCategoryName", contentSize] }
         XCUIDevice.shared.orientation = .portrait
-        app.launchUntilAccessible(readyIdentifier: "capture.listenerMockContainer", in: self)
+        app.launchUntilAccessible(readyIdentifiers: ["capture.listenerMockContainer", "capture.failed"], in: self)
+        let failed = app.descendants(matching: .any)["capture.failed"]
+        if failed.exists { XCTFail(failed.label) }
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 10), "no window\n\(app.debugDescription)")
-        if let size {
-            try XCTSkipUnless(window.frame.width >= size.width && window.frame.height >= size.height,
-                              "window \(window.frame.size) is smaller than the \(size) container")
-        }
+        Self.probedWindowSize = window.frame.size
         let root = container(app)
         XCTAssertTrue(root.waitForExistence(timeout: 15), "mock missing\n\(app.debugDescription)")
         guard let size else { return (app, window.frame) }
         return (app, try settled(root, size: size))
+    }
+
+    /// Skip *before* launch when a prior (or probe) measurement shows the window
+    /// cannot hold the Duo container, so a skip never leaves the app in the
+    /// foreground (#654 / Atlas #666 review).
+    @MainActor
+    private func skipIfWindowTooSmall(for size: CGSize) throws {
+        if Self.probedWindowSize == nil {
+            Self.probedWindowSize = try probeWindowSize()
+        }
+        if let probed = Self.probedWindowSize,
+           probed.width < size.width || probed.height < size.height {
+            throw XCTSkip("window \(probed) is smaller than the \(size) container")
+        }
+    }
+
+    /// Launch the mock, record the window size, and terminate. Used only when no
+    /// prior test in this class has measured the window yet.
+    @MainActor
+    private func probeWindowSize() throws -> CGSize {
+        let app = XCUIApplication()
+        app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES",
+                               "-AeroDJStudioCaptureScenario", "listenerMockDuoPortrait"]
+        XCUIDevice.shared.orientation = .portrait
+        app.launchUntilAccessible(readyIdentifiers: ["capture.listenerMockContainer", "capture.failed"], in: self)
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10), "no window\n\(app.debugDescription)")
+        let size = window.frame.size
+        app.terminateIfRunning()
+        return size
     }
 
     @MainActor
@@ -171,7 +211,7 @@ final class ListenerControlsMockTests: XCTestCase {
                    "mock198.spanglish.off", "mock198.spanglish.light", "mock198.spanglish.conversational"] {
             let button = app.buttons[id]
             XCTAssertTrue(button.exists, "\(id) missing\n\(app.debugDescription)")
-            if box.contains(button.frame) { assertTarget(button, in: box, id) }
+            assertTarget(button, in: box, id)
         }
         let web = app.switches["mock198.topic.web"]
         if web.exists {
@@ -185,7 +225,7 @@ final class ListenerControlsMockTests: XCTestCase {
         let warm = app.buttons["mock198.personality.warm"].frame
         let english = app.buttons["mock198.language.english"].frame
         XCTAssertGreaterThan(english.minY, warm.maxY, "language is below personality")
-        XCTAssertEqual(app.buttons["mock198.allSources"].exists, true, "compact pushes All sources")
+        XCTAssertTrue(app.buttons["mock198.allSources"].exists, "compact pushes All sources")
     }
 
     /// Regular: topics and Sources are the second column, right of personality, with a side inset.
