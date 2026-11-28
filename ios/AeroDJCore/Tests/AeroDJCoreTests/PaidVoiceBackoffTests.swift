@@ -93,6 +93,20 @@ private final class MemoryBackoffStore: PaidVoiceBackoffStore, @unchecked Sendab
     var saveCount: Int { lock.withLock { saves } }
 }
 
+/// Hands `ProxyVoiceProvider` a usable install token and counts every mint, so a test can
+/// prove the 429 went through `recordInstallAnswer` rather than the owner Bearer path.
+private final class CountingInstallToken: InstallTokenProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var installs = 0
+    func installToken() async throws -> InstallToken {
+        lock.withLock { installs += 1 }
+        return InstallToken(value: "install-token", expiresAt: Date().addingTimeInterval(3600))
+    }
+    func tokenRejected(_ token: InstallToken) async {}
+    func keyRejected() async {}
+    var installCount: Int { lock.withLock { installs } }
+}
+
 final class PaidVoiceBackoffTests: XCTestCase {
     private let nathan = "x70vRnQBMBu4FAYhjJbO"
     private let creds = PremiumProxyCredentials(endpoint: URL(string: "https://aerodj-tts.vercel.app/api/tts")!,
@@ -106,6 +120,22 @@ final class PaidVoiceBackoffTests: XCTestCase {
                                            credentials: creds, transport: transport, backoff: backoff)
         XCTAssertEqual(c.routes.count, 2)
         return VoiceRenderer(routes: c.routes, budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache())
+    }
+
+    /// Install-token (tester) route: `synthesize` records the 429 through `recordInstallAnswer`.
+    private func installRenderer(_ transport: ScriptedTransport, _ backoff: PaidVoiceBackoff?,
+                                 tokens: CountingInstallToken) throws -> VoiceRenderer {
+        let configuration = try ProxyVoiceProvider.Configuration(
+            endpoint: creds.endpoint, allowedHosts: ["aerodj-tts.vercel.app"],
+            upstream: .elevenlabs, installTokens: tokens)
+        let paid = VoiceRoute(providerID: PremiumVoiceRoutes.providerID,
+                              provider: ProxyVoiceProvider(configuration: configuration, transport: transport,
+                                                           backoff: backoff),
+                              voice: VoiceProfile(id: nathan, name: "S"),
+                              microdollarsPerThousandCharacters: 0, timeout: PremiumVoiceRoutes.timeout,
+                              acceptsSSML: false, leavesDevice: true, sendsSpeechContext: true, supportsAudioTags: false)
+        let device = [VoiceRoute(providerID: "device", provider: LocalVoice(), voice: VoiceProfile(id: "host", name: "Host"))]
+        return VoiceRenderer(routes: [paid] + device, budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache())
     }
 
     /// A distinct line each time, so the audio cache never answers for the proxy.
@@ -429,6 +459,31 @@ final class PaidVoiceBackoffTests: XCTestCase {
         let resumed = await render(r, 3)
         XCTAssertEqual(resumed, "elevenlabs")
         XCTAssertEqual(transport.callCount, 2)
+    }
+
+    func test429DailyAllowanceThroughRecordInstallAnswerIsADailyCap() async throws {
+        let clock = TestClock(t0)
+        let store = MemoryBackoffStore()
+        let backoff = PaidVoiceBackoff(store: store, now: { clock.now })
+        let tokens = CountingInstallToken()
+        let transport = ScriptedTransport([.proxyError(429, reason: "daily_allowance", retryAfter: "7200"), .ok])
+        let r = try installRenderer(transport, backoff, tokens: tokens)
+        let provider = await render(r, 1)
+        XCTAssertEqual(provider, "device", "falls back to the on-device voice")
+        XCTAssertEqual(tokens.installCount, 1, "the 429 went through the install-token path")
+        XCTAssertEqual(backoff.suspendedUntil(), t0.addingTimeInterval(7200), "the server's Retry-After wins")
+        XCTAssertEqual(backoff.snapshot.reason, .dailyCap)
+        XCTAssertEqual(backoff.statusLine(), "Premium backoff: dailyCap until 2027-01-15T10:00:00Z")
+        XCTAssertEqual(PaidVoiceBackoff(store: store, now: { clock.now }).snapshot.reason, .dailyCap, "persisted")
+        clock.advance(7199)
+        _ = await render(r, 2)
+        XCTAssertEqual(transport.callCount, 1, "no proxy call while suspended")
+        XCTAssertEqual(tokens.installCount, 1, "no token read while suspended")
+        clock.advance(1)
+        let resumed = await render(r, 3)
+        XCTAssertEqual(resumed, "elevenlabs")
+        XCTAssertEqual(transport.callCount, 2)
+        XCTAssertEqual(tokens.installCount, 2)
     }
 
     func test429DailyAllowanceKeepsTheClampAndMidnightDefault() {
