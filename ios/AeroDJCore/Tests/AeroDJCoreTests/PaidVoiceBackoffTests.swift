@@ -570,4 +570,79 @@ final class PaidVoiceBackoffTests: XCTestCase {
         let state = try JSONDecoder().decode(PaidVoiceBackoff.State.self, from: Data(old.utf8))
         XCTAssertEqual(state.reason, .rateLimited)
     }
+
+    // MARK: Corrupt persisted state must fail closed (#644 follow-up)
+
+    /// The store key for a one-off UserDefaults suite, then tear the suite down.
+    private func isolatedDefaults() -> (store: UserDefaultsPaidVoiceBackoffStore, suite: String, defaults: UserDefaults) {
+        let suite = "PaidVoiceBackoffTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        return (UserDefaultsPaidVoiceBackoffStore(defaults: defaults), suite, defaults)
+    }
+
+    func testAMissingKeyStillStartsUnsuspended() {
+        let clock = TestClock(t0)
+        let (store, suite, defaults) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let backoff = PaidVoiceBackoff(store: store, now: { clock.now })
+        XCTAssertNil(backoff.suspendedUntil())
+        XCTAssertEqual(backoff.snapshot, PaidVoiceBackoff.State())
+    }
+
+    func testCorruptOrUndecodableStateLoadsAsSuspendedUntilMidnight() {
+        let midnight = Date(timeIntervalSince1970: 1_800_057_600)
+        let payloads: [(String, Data)] = [
+            ("bad JSON", Data("{not json".utf8)),
+            ("wrong types", Data(#"{"suspendedUntil":"bogus","reason":"rateLimited","consecutiveFailures":0}"#.utf8)),
+            ("truncated", Data(#"{"suspendedUntil":1800000000,"reason":"rateLim"#.utf8)),
+            ("empty", Data()),
+            ("array", Data("[]".utf8)),
+        ]
+        for (label, data) in payloads {
+            let (store, suite, defaults) = isolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(data, forKey: UserDefaultsPaidVoiceBackoffStore.defaultKey)
+            let clock = TestClock(t0)
+            let backoff = PaidVoiceBackoff(store: store, now: { clock.now })
+            XCTAssertEqual(backoff.suspendedUntil(), midnight,
+                           "\(label) must suspend until the next UTC midnight, never as allowed")
+            XCTAssertEqual(backoff.snapshot.reason, .dailyCap, "\(label) is labelled like a daily cap")
+            clock.advance(16 * 3600)
+            XCTAssertNil(backoff.suspendedUntil(),
+                         "\(label): the in-memory fail-closed window lifts at midnight")
+        }
+    }
+
+    func testAPresentNonDataValueLoadsAsSuspended() {
+        let clock = TestClock(t0)
+        let midnight = Date(timeIntervalSince1970: 1_800_057_600)
+        let (store, suite, defaults) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("not-data", forKey: UserDefaultsPaidVoiceBackoffStore.defaultKey)
+        let backoff = PaidVoiceBackoff(store: store, now: { clock.now })
+        XCTAssertEqual(backoff.suspendedUntil(), midnight, "a present non-Data value must fail closed")
+        XCTAssertEqual(backoff.snapshot.reason, .dailyCap)
+    }
+
+    func testADecodableFutureTimestampIsHonoredNotTreatedAsCorrupt() {
+        let clock = TestClock(t0)
+        let until = t0.addingTimeInterval(3600)
+        let (store, suite, defaults) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        store.save(PaidVoiceBackoff.State(suspendedUntil: until, reason: .rateLimited, consecutiveFailures: 0))
+        let backoff = PaidVoiceBackoff(store: store, now: { clock.now })
+        XCTAssertEqual(backoff.suspendedUntil(), until)
+        XCTAssertEqual(backoff.snapshot.reason, .rateLimited)
+    }
+
+    func testADecodablePastTimestampIsExpiredNotTreatedAsCorrupt() {
+        let clock = TestClock(t0)
+        let (store, suite, defaults) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        store.save(PaidVoiceBackoff.State(suspendedUntil: t0.addingTimeInterval(-1),
+                                          reason: .dailyCap, consecutiveFailures: 0))
+        let backoff = PaidVoiceBackoff(store: store, now: { clock.now })
+        XCTAssertNil(backoff.suspendedUntil(), "an expired date is allowed, not a new midnight suspension")
+        XCTAssertEqual(backoff.snapshot.reason, .dailyCap)
+    }
 }
