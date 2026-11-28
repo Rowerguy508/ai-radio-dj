@@ -275,8 +275,11 @@ public struct UserDefaultsPaidVoiceBackoffStore: PaidVoiceBackoffStore, @uncheck
     }
 
     /// Missing key: no suspension. Present but undecodable (bad JSON, wrong types,
-    /// truncated, or a non-Data value): suspend until the next UTC midnight from `now`.
-    /// A decodable timestamp, including a future or already-expired one, is honored as-is.
+    /// truncated, or a non-Data value): suspend until the next UTC midnight from `now`
+    /// and persist that dailyCap state in place of the bad bytes, so a later launch
+    /// can expire it normally. If the write fails, this load still returns the
+    /// suspension (fail closed). A decodable timestamp, including a future or
+    /// already-expired one, is honored as-is.
     public func load(now: Date) -> PaidVoiceBackoff.State? {
         guard defaults.object(forKey: key) != nil else { return nil }
         if let data = defaults.data(forKey: key),
@@ -284,7 +287,9 @@ public struct UserDefaultsPaidVoiceBackoffStore: PaidVoiceBackoffStore, @uncheck
             return state
         }
         let until = now.addingTimeInterval(PaidVoiceBackoff.secondsUntilNextUTCMidnight(from: now))
-        return PaidVoiceBackoff.State(suspendedUntil: until, reason: .dailyCap, consecutiveFailures: 0)
+        let recovered = PaidVoiceBackoff.State(suspendedUntil: until, reason: .dailyCap, consecutiveFailures: 0)
+        save(recovered)
+        return recovered
     }
 
     public func save(_ state: PaidVoiceBackoff.State) {

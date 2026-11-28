@@ -589,8 +589,9 @@ final class PaidVoiceBackoffTests: XCTestCase {
         XCTAssertEqual(backoff.snapshot, PaidVoiceBackoff.State())
     }
 
-    func testCorruptOrUndecodableStateLoadsAsSuspendedUntilMidnight() {
+    func testCorruptOrUndecodableStateLoadsAsSuspendedUntilMidnight() throws {
         let midnight = Date(timeIntervalSince1970: 1_800_057_600)
+        let expected = PaidVoiceBackoff.State(suspendedUntil: midnight, reason: .dailyCap, consecutiveFailures: 0)
         let payloads: [(String, Data)] = [
             ("bad JSON", Data("{not json".utf8)),
             ("wrong types", Data(#"{"suspendedUntil":"bogus","reason":"rateLimited","consecutiveFailures":0}"#.utf8)),
@@ -607,13 +608,47 @@ final class PaidVoiceBackoffTests: XCTestCase {
             XCTAssertEqual(backoff.suspendedUntil(), midnight,
                            "\(label) must suspend until the next UTC midnight, never as allowed")
             XCTAssertEqual(backoff.snapshot.reason, .dailyCap, "\(label) is labelled like a daily cap")
-            clock.advance(16 * 3600)
-            XCTAssertNil(backoff.suspendedUntil(),
-                         "\(label): the in-memory fail-closed window lifts at midnight")
+
+            let persisted = try XCTUnwrap(defaults.data(forKey: UserDefaultsPaidVoiceBackoffStore.defaultKey),
+                                          "\(label): corrupt bytes must be replaced with a persisted record")
+            XCTAssertEqual(try JSONDecoder().decode(PaidVoiceBackoff.State.self, from: persisted), expected,
+                           "\(label): the stored value must decode as valid dailyCap state")
+            XCTAssertEqual(PaidVoiceBackoff(store: store, now: { clock.now }).suspendedUntil(), midnight,
+                           "\(label): a relaunch before midnight stays suspended")
         }
     }
 
-    func testAPresentNonDataValueLoadsAsSuspended() {
+    /// The real midnight check is a new instance on the same store, not advancing the
+    /// first instance's clock. Paid calls use the scripted transport (the counting
+    /// provider double) and a $0 budget.
+    func testARelaunchAfterMidnightOnARepairedStoreResumesPaidCalls() async throws {
+        let midnight = Date(timeIntervalSince1970: 1_800_057_600)
+        let expected = PaidVoiceBackoff.State(suspendedUntil: midnight, reason: .dailyCap, consecutiveFailures: 0)
+        let (store, suite, defaults) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("{not json".utf8), forKey: UserDefaultsPaidVoiceBackoffStore.defaultKey)
+        let clock = TestClock(t0)
+        let first = PaidVoiceBackoff(store: store, now: { clock.now })
+        XCTAssertEqual(first.suspendedUntil(), midnight)
+        let persisted = try XCTUnwrap(defaults.data(forKey: UserDefaultsPaidVoiceBackoffStore.defaultKey))
+        XCTAssertEqual(try JSONDecoder().decode(PaidVoiceBackoff.State.self, from: persisted), expected)
+
+        let before = PaidVoiceBackoff(store: store, now: { clock.now })
+        XCTAssertEqual(before.suspendedUntil(), midnight)
+        let transport = ScriptedTransport([.ok])
+        let stillHeld = await render(renderer(transport, before), 1)
+        XCTAssertEqual(stillHeld, "device")
+        XCTAssertEqual(transport.callCount, 0, "no paid call while a relaunch is still before midnight")
+
+        clock.advance(16 * 3600)
+        let after = PaidVoiceBackoff(store: store, now: { clock.now })
+        XCTAssertNil(after.suspendedUntil(), "a new instance at midnight is unsuspended")
+        let resumed = await render(renderer(transport, after), 2)
+        XCTAssertEqual(resumed, "elevenlabs")
+        XCTAssertEqual(transport.callCount, 1, "paid calls resume after the persisted window expires")
+    }
+
+    func testAPresentNonDataValueLoadsAsSuspended() throws {
         let clock = TestClock(t0)
         let midnight = Date(timeIntervalSince1970: 1_800_057_600)
         let (store, suite, defaults) = isolatedDefaults()
@@ -622,6 +657,14 @@ final class PaidVoiceBackoffTests: XCTestCase {
         let backoff = PaidVoiceBackoff(store: store, now: { clock.now })
         XCTAssertEqual(backoff.suspendedUntil(), midnight, "a present non-Data value must fail closed")
         XCTAssertEqual(backoff.snapshot.reason, .dailyCap)
+        let persisted = try XCTUnwrap(defaults.data(forKey: UserDefaultsPaidVoiceBackoffStore.defaultKey),
+                                      "a non-Data value must be replaced with a persisted record")
+        XCTAssertEqual(try JSONDecoder().decode(PaidVoiceBackoff.State.self, from: persisted),
+                       PaidVoiceBackoff.State(suspendedUntil: midnight, reason: .dailyCap, consecutiveFailures: 0))
+        XCTAssertEqual(PaidVoiceBackoff(store: store, now: { clock.now }).suspendedUntil(), midnight)
+        clock.advance(16 * 3600)
+        XCTAssertNil(PaidVoiceBackoff(store: store, now: { clock.now }).suspendedUntil(),
+                     "a new instance at midnight is unsuspended")
     }
 
     func testADecodableFutureTimestampIsHonoredNotTreatedAsCorrupt() {
