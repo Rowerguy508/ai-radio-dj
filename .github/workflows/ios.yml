@@ -1285,6 +1285,10 @@ jobs:
             CODE_SIGNING_ALLOWED=NO; then
             echo "::warning::Duo UI warm-up test failed; the counted run below still runs every test."
           fi
+          # If the alarm killed xcodebuild, the app may still be running on the Duo. Stop it
+          # (bounded, best effort) so the counted step starts from a clean launch. -Fry
+          perl -e 'alarm shift; exec @ARGV' 60 \
+            xcrun simctl terminate "$DUO_UDID" com.aerodj.app >/dev/null 2>&1 || true
           rm -rf "$RUNNER_TEMP/duo-ui-warmup.xcresult"
       - name: Run AeroDJStudioUI on iPhone Duo
         # One pass of the existing UI suite. Per-test allowance matches the Studio UI job
