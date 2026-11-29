@@ -153,7 +153,7 @@ struct ListenerMockSourceEntry: Identifiable {
 
     static let fixtures: [ListenerMockSourceEntry] = [
         ListenerMockSourceEntry(id: "fact", symbol: "music.note", kind: "Song facts", time: "8:14",
-                                line: "Up next, Slow Burn from Neon Harbor.",
+                                line: "Up next, Lantern Static from Neon Harbor.",
                                 source: "Apple Music \u{00B7} song and artist", linkTitle: nil),
         ListenerMockSourceEntry(id: "weather", symbol: "cloud.sun", kind: "Weather", time: "8:09",
                                 line: "Light rain this morning, 54 now, high of 61.",
