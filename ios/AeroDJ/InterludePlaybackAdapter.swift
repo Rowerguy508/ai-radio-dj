@@ -484,6 +484,42 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
         }
     }
 
+    /// #195 (-Fry): the break's state for `MediaServicesResetPlan`. Main actor.
+    var mediaServicesResetBreak: MediaServicesResetBreak {
+        if stopState.isPlaying { return .speaking }
+        return pendingPlay.handedOutTrack != nil ? .pending : .none
+    }
+
+    /// #195 (-Fry), Atlas's M2: the speaking break is a talk-over (ducked, music playing under it).
+    /// Read before the stop: the talk-over tail and the discard both clear `duckedFor`.
+    var mediaServicesResetTalkoverSpeaking: Bool {
+        MediaServicesResetPlan.isTalkoverSpeaking(clipSpeaking: stopState.isPlaying, breakTrack: breakTrack,
+                                                  duckedFor: duckedFor)
+    }
+
+    /// #195 (-Fry): after `mediaServicesWereResetNotification` every `AVAudioPlayer` is dead.
+    /// Drops all of them, so the next break decodes fresh players. Call after the break stop;
+    /// idle drops nothing that is speaking. A late delegate callback finds no player.
+    func discardPlayersAfterMediaServicesReset() {
+        // Sentinel's N1: a duck the observer released (or one left by a dead session) is gone,
+        // so the next talk-over cannot speak on a session that is no longer ducked.
+        releaseTalkoverDuck()
+        duckedFor = nil
+        for player in [clipPlayer, ackPlayer].compactMap({ $0 }) + queue + scriptPlayers {
+            player.delegate = nil
+            player.stop()
+        }
+        clipPlayer = nil
+        ackPlayer = nil
+        queue = []
+        scriptPlayers = []
+        lineCueIDs = []
+        resumeLines = []
+        ramps = [:]
+        rampTask?.cancel()
+        rampTask = nil
+    }
+
     private func haltAudio() {
         queue = []
         let player = clipPlayer
@@ -708,10 +744,13 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
         let decision = NarrationResumePolicy.decide(end, mayAutoResume: music.mayAutoResume, phase: music.audioState)
         // The unduck: the talk-over's own release sequence (deactivate with notify, then the
         // normal category). completeNarration then finds the session already inactive. Music
-        // was never paused, so nothing is resumed.
+        // was never paused, so nothing is resumed. Atlas's #195 blocker: after a media services
+        // reset the discard already unducked and cleared duckedFor, and the reset's resume may
+        // already be playing, so this tail must not deactivate again.
+        let tail = TalkoverTailRelease.decide(ownsDuck: duckedFor != nil)
         duckedFor = nil
-        TalkoverAudioSession.release(afterTrack: afterTrack, spoken: true)
-        music.completeNarration(decision)
+        if tail.releasesTalkoverSession { TalkoverAudioSession.release(afterTrack: afterTrack, spoken: true) }
+        music.completeNarration(decision, deactivate: tail.deactivatesAfterBreak)
         switch outcome {
         case .finished: onPlayback?(.finished(afterTrack: breakTrack))
         case .revoked: onPlayback?(.revoked(afterTrack: breakTrack))

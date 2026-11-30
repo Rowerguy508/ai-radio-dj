@@ -1271,13 +1271,19 @@ jobs:
         # accessibility server are up before the counted run. Its result bundle is discarded and
         # a failure here only warns: every test, this one included, runs again in the next step,
         # which is the one that decides the job. -Atlas
+        #
+        # perl's alarm caps xcodebuild at 12 min, inside the 15 min step timeout, so a hung
+        # teardown (run 46309458561: the app took 84 s to terminate, then Tear Down hung about
+        # 5 min) ends in the warning below instead of failing the job. The test itself gets
+        # 240 s; it passes in well under that. -Fry
         timeout-minutes: 15
         run: |
           set -uo pipefail
-          if ! xcodebuild test-without-building \
+          if ! perl -e 'alarm shift; exec @ARGV' 720 \
+            xcodebuild test-without-building \
             -project ios/AeroDJ.xcodeproj \
             -scheme AeroDJStudioUI \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 600 \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
             -destination "id=$DUO_UDID" \
             -derivedDataPath "$DERIVED_DATA" \
             -resultBundlePath "$RUNNER_TEMP/duo-ui-warmup.xcresult" \
@@ -1285,6 +1291,10 @@ jobs:
             CODE_SIGNING_ALLOWED=NO; then
             echo "::warning::Duo UI warm-up test failed; the counted run below still runs every test."
           fi
+          # If the alarm killed xcodebuild, the app may still be running on the Duo. Stop it
+          # (bounded, best effort) so the counted step starts from a clean launch. -Fry
+          perl -e 'alarm shift; exec @ARGV' 60 \
+            xcrun simctl terminate "$DUO_UDID" com.aerodj.app >/dev/null 2>&1 || true
           rm -rf "$RUNNER_TEMP/duo-ui-warmup.xcresult"
       - name: Run AeroDJStudioUI on iPhone Duo
         # One pass of the existing UI suite. Per-test allowance matches the Studio UI job
