@@ -211,7 +211,16 @@ final class ListenerControlsMockTests: XCTestCase {
                    "mock198.spanglish.off", "mock198.spanglish.light", "mock198.spanglish.conversational"] {
             let button = app.buttons[id]
             XCTAssertTrue(button.exists, "\(id) missing\n\(app.debugDescription)")
-            assertTarget(button, in: box, id)
+            // On a short window (iPhone Duo 466x678) the language card scrolls below
+            // the fold; it must still be a full-width 44 pt target, but only rows that
+            // end above the fold have to sit inside the frame (Echo #666 nit).
+            if button.frame.maxY > box.maxY + 1 {
+                assertAtLeastPoints(button.frame.height, 44, "\(id) \(button.frame)")
+                XCTAssertTrue(button.frame.minX >= box.minX - 1 && button.frame.maxX <= box.maxX + 1,
+                              "\(id) left the frame horizontally \(button.frame)")
+            } else {
+                assertTarget(button, in: box, id)
+            }
         }
         let web = app.switches["mock198.topic.web"]
         if web.exists {
