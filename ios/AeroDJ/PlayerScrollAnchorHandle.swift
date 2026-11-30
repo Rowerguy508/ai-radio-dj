@@ -36,6 +36,11 @@ struct PlayerScrollAnchorHandle {
         next.noteScrollerIDs(ids, stored: stored.wrappedValue ?? "", layout: scrollerID)
         if next != machine.wrappedValue { machine.wrappedValue = next }
     }
+
+    /// The held id this scroller has laid out but has not scrolled to yet.
+    func pendingScrollTarget(in ids: [String]) -> String? {
+        machine.wrappedValue.pendingScrollTarget(in: ids)
+    }
 }
 
 /// Anchor ids inside one player scroller, in layout order. Read by
@@ -61,18 +66,28 @@ extension View {
     /// iOS 18+, a drag on iOS 17. A move to another id after adoption releases
     /// on every OS (VoiceOver, trackpad, mouse, `scrollTo`), and the scroller's
     /// ids release a held id it does not have.
+    ///
+    /// #578 (-Nova): a rebuilt scroller does not scroll to the id its binding already
+    /// holds, so the guard stayed armed and the open Duo's rail column stayed at the
+    /// top. While armed, once this scroller lays out the held id, the reader scrolls
+    /// there, as `StationGrid` does on appear. Its echo of the held id adopts.
     func playerScrollPosition(_ handle: PlayerScrollAnchorHandle, scrollerID: String) -> some View {
-        self
-            .scrollPosition(id: handle.binding(scrollerID: scrollerID))
-            .modifier(PlayerUserScrollSignal(handle: handle))
-            .backgroundPreferenceValue(PlayerScrollAnchorIDsKey.self) { ids in
-                Color.clear
-                    .accessibilityHidden(true)
-                    .onChange(of: ids, initial: true) { _, laidOut in
-                        handle.noteScrollerIDs(laidOut, scrollerID: scrollerID)
-                    }
-            }
-            .transformPreference(PlayerScrollAnchorIDsKey.self) { $0 = [] }
+        ScrollViewReader { reader in
+            self
+                .scrollPosition(id: handle.binding(scrollerID: scrollerID))
+                .modifier(PlayerUserScrollSignal(handle: handle))
+                .backgroundPreferenceValue(PlayerScrollAnchorIDsKey.self) { ids in
+                    Color.clear
+                        .accessibilityHidden(true)
+                        .onChange(of: ids, initial: true) { _, laidOut in
+                            handle.noteScrollerIDs(laidOut, scrollerID: scrollerID)
+                            if let target = handle.pendingScrollTarget(in: laidOut) {
+                                reader.scrollTo(target, anchor: .top)
+                            }
+                        }
+                }
+                .transformPreference(PlayerScrollAnchorIDsKey.self) { $0 = [] }
+        }
     }
 }
 

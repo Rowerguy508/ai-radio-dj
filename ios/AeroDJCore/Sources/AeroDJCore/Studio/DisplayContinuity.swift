@@ -234,6 +234,17 @@ public enum DisplayContinuity {
             }
         }
 
+        /// The id an armed guard is still waiting for, when this scroller laid it out.
+        /// A rebuilt `ScrollView` does not scroll to the id its `scrollPosition` binding
+        /// already holds, so after a fold the scroller must be told to scroll there
+        /// (#578: the open Duo's rail column stayed at the top with the guard armed,
+        /// row 4 at y 1422 on iPad Studio runs 45647330548, 45748178863, 46309465883).
+        /// Nil when idle, adopted, scrolled or released, or the id is not in `ids`.
+        public func pendingScrollTarget(in ids: [String]) -> String? {
+            guard phase == .armed, !held.isEmpty, ids.contains(held) else { return nil }
+            return held
+        }
+
         /// The stored id was changed outside the scroller (a programmatic jump
         /// that sets the stored id). Hold the new id and wait for its adoption.
         private mutating func retarget(stored: String) {

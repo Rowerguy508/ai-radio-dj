@@ -478,5 +478,41 @@ final class DisplayContinuityTests: XCTestCase {
         _ = machine.write(DisplayContinuity.artAnchor)
         XCTAssertEqual(machine.phaseName, "released")
     }
-}
 
+    /// #578: an armed guard names the held id for a rebuilt scroller that laid it out,
+    /// so the rail column scrolls row 4 on after unfolding instead of staying at the top.
+    func testAnArmedGuardAsksTheNewScrollerToScrollToTheHeldId() {
+        var machine = DisplayContinuity.ScrollAnchorMachine()
+        let row = DisplayContinuity.rowAnchor(4)
+        let ids = [DisplayContinuity.artAnchor, DisplayContinuity.titleAnchor]
+            + (0..<8).map(DisplayContinuity.rowAnchor)
+        machine.noteScrollerIDs(ids, stored: row, layout: "railColumn")
+        XCTAssertEqual(machine.phase, .armed)
+        XCTAssertEqual(machine.pendingScrollTarget(in: ids), row)
+        // The scroller's own first-layout art write is ignored and the target stays.
+        XCTAssertEqual(machine.write(DisplayContinuity.artAnchor, stored: row, layout: "railColumn"), .ignore)
+        XCTAssertEqual(machine.pendingScrollTarget(in: ids), row)
+        // A clamped scroll reports a row above the held one: still armed, still row 4.
+        XCTAssertEqual(machine.write(DisplayContinuity.rowAnchor(2), stored: row, layout: "railColumn"), .ignore)
+        XCTAssertEqual(machine.pendingScrollTarget(in: ids), row)
+        // Adoption ends the request.
+        XCTAssertEqual(machine.write(row, stored: row, layout: "railColumn"), .accept)
+        XCTAssertNil(machine.pendingScrollTarget(in: ids))
+    }
+
+    /// No request when idle, when the id is not laid out, or after a user scroll.
+    func testNoScrollTargetWhenIdleMissingOrUserScrolled() {
+        let row = DisplayContinuity.rowAnchor(4)
+        var idle = DisplayContinuity.ScrollAnchorMachine()
+        idle.noteScrollerIDs([DisplayContinuity.artAnchor, row], stored: "", layout: "compactUpper")
+        XCTAssertNil(idle.pendingScrollTarget(in: [DisplayContinuity.artAnchor, row]))
+
+        var armed = DisplayContinuity.ScrollAnchorMachine()
+        armed.arm(held: row, layout: "railColumn")
+        XCTAssertNil(armed.pendingScrollTarget(in: []))
+        XCTAssertNil(armed.pendingScrollTarget(in: [DisplayContinuity.artAnchor]))
+        XCTAssertEqual(armed.pendingScrollTarget(in: [row]), row)
+        armed.noteUserScrolled()
+        XCTAssertNil(armed.pendingScrollTarget(in: [row]))
+    }
+}
