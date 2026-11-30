@@ -10,7 +10,8 @@ import Foundation
 ///
 /// Policy (the app half of the #233 §4.4 error contract):
 /// - **429**: the `reason` in the JSON error body picks the wait.
-///   - `install_daily` / `global_daily`: until `Retry-After`, or the next UTC midnight without one.
+///   - `install_daily` / `global_daily` / `daily_allowance`: until `Retry-After`, or the next UTC
+///     midnight without one. Labelled `dailyCap`.
 ///   - `rate` / `enroll`: `Retry-After`, or 60 s without one.
 ///   - missing or unknown reason: `Retry-After`, or the next UTC midnight (treated as the daily cap).
 ///   Every 429 wait is clamped to [60 s, 24 h]. A 429 is persisted.
@@ -27,7 +28,7 @@ import Foundation
 public final class PaidVoiceBackoff: @unchecked Sendable {
     public enum Reason: String, Codable, Equatable, Sendable {
         case rateLimited, serverError
-        /// 429 `install_daily` / `global_daily`.
+        /// 429 `install_daily` / `global_daily` / `daily_allowance`.
         case dailyCap
         /// 503 `disabled` (the proxy's kill switch).
         case disabled
@@ -42,6 +43,8 @@ public final class PaidVoiceBackoff: @unchecked Sendable {
         case tokenExpired = "token_expired"
         /// 400 on `/api/tts` or `/api/attest/token`: two credentials on one request (#380).
         case mixedAuth = "mixed_auth"
+        /// 429: this Pro purchase's daily render allowance is used up (proxy `handler.ts`, until 00:00 UTC).
+        case dailyAllowance = "daily_allowance"
 
         /// Reads `reason` from a small JSON error body. Nil for a large, non-JSON or unknown body.
         public static func parse(_ body: Data) -> ProxyErrorReason? {
@@ -82,7 +85,7 @@ public final class PaidVoiceBackoff: @unchecked Sendable {
     public init(store: (any PaidVoiceBackoffStore)? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
         self.now = now
-        state = store?.load() ?? State()
+        state = store?.load(now: now()) ?? State()
     }
 
     /// The time the paid route resumes, or nil when it is not suspended now.
@@ -112,7 +115,8 @@ public final class PaidVoiceBackoff: @unchecked Sendable {
     public func recordRateLimited(retryAfter: String?, reason: ProxyErrorReason? = nil) {
         let at = now()
         let wait = Self.rateLimitWait(retryAfter: retryAfter, reason: reason, now: at)
-        let kind: Reason = (reason == .installDaily || reason == .globalDaily) ? .dailyCap : .rateLimited
+        let kind: Reason = (reason == .installDaily || reason == .globalDaily || reason == .dailyAllowance)
+            ? .dailyCap : .rateLimited
         update { state in
             state.suspendedUntil = at.addingTimeInterval(wait)
             state.reason = kind
@@ -244,7 +248,15 @@ private extension Character {
 /// Where `PaidVoiceBackoff` keeps its state across launches.
 public protocol PaidVoiceBackoffStore: Sendable {
     func load() -> PaidVoiceBackoff.State?
+    /// A present but unreadable record must not be treated as "no state." The default
+    /// is `load()`; `UserDefaultsPaidVoiceBackoffStore` fail-closes using `now` so tests
+    /// with an injected clock stay deterministic.
+    func load(now: Date) -> PaidVoiceBackoff.State?
     func save(_ state: PaidVoiceBackoff.State)
+}
+
+public extension PaidVoiceBackoffStore {
+    func load(now: Date) -> PaidVoiceBackoff.State? { load() }
 }
 
 /// `UserDefaults` persistence (JSON under one key).
@@ -259,7 +271,25 @@ public struct UserDefaultsPaidVoiceBackoffStore: PaidVoiceBackoffStore, @uncheck
     }
 
     public func load() -> PaidVoiceBackoff.State? {
-        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(PaidVoiceBackoff.State.self, from: $0) }
+        load(now: Date())
+    }
+
+    /// Missing key: no suspension. Present but undecodable (bad JSON, wrong types,
+    /// truncated, or a non-Data value): suspend until the next UTC midnight from `now`
+    /// and persist that dailyCap state in place of the bad bytes, so a later launch
+    /// can expire it normally. If the write fails, this load still returns the
+    /// suspension (fail closed). A decodable timestamp, including a future or
+    /// already-expired one, is honored as-is.
+    public func load(now: Date) -> PaidVoiceBackoff.State? {
+        guard defaults.object(forKey: key) != nil else { return nil }
+        if let data = defaults.data(forKey: key),
+           let state = try? JSONDecoder().decode(PaidVoiceBackoff.State.self, from: data) {
+            return state
+        }
+        let until = now.addingTimeInterval(PaidVoiceBackoff.secondsUntilNextUTCMidnight(from: now))
+        let recovered = PaidVoiceBackoff.State(suspendedUntil: until, reason: .dailyCap, consecutiveFailures: 0)
+        save(recovered)
+        return recovered
     }
 
     public func save(_ state: PaidVoiceBackoff.State) {
