@@ -40,9 +40,15 @@ final class SharedInboxSaveFailedTests: XCTestCase {
         app.launchAfterLeftoverExits()
         let note = app.staticTexts["Lunch moved to noon on Friday."]
         XCTAssertTrue(note.waitForExistence(timeout: 30), app.debugDescription)
-        note.swipeLeft()
+        // A swipe that lands while the list is still settling can be dropped (seen once on the
+        // Duo after the 0e67e765 forward-merge), so swipe again, up to three times, before failing.
         let delete = app.buttons["Delete"]
-        XCTAssertTrue(delete.waitForExistence(timeout: 10), app.debugDescription)
+        var revealed = false
+        for _ in 0..<3 where !revealed {
+            note.swipeLeft()
+            revealed = delete.waitForExistence(timeout: 5)
+        }
+        XCTAssertTrue(revealed, app.debugDescription)
         delete.tap()
         let alert = app.alerts["Something went wrong"]
         XCTAssertTrue(alert.waitForExistence(timeout: 10), app.debugDescription)
