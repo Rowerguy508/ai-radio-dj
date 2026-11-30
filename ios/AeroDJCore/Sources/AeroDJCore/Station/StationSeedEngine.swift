@@ -184,7 +184,7 @@ public struct CatalogStationSeedResolver: StationSeedResolver {
         var resolved = 0
         for (i, seed) in valid.enumerated() {
             var songs: [StationCandidate]? = try? await fetch(.seed, seed)
-            if songs?.isEmpty ?? true, let found = await searchFallback(seed) {
+            if songs?.isEmpty ?? true, !Task.isCancelled, let found = await searchFallback(seed) {
                 valid[i] = StationSeed(kind: .song, catalogID: found.id, name: seed.name, source: .catalog)
                 songs = [found]
             }
