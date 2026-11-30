@@ -175,4 +175,54 @@ set -e
 $nopid_out"
 [[ $nopid_out != *'launch timeout'* ]] || fail "missing-pid warning still says launch timeout"
 
+# Shape from iOS run 46448926255 attempt 1 (#629, Duo UI): two no-PID launches,
+# then launch() got a pid but could not take a background assertion. GitHub
+# Actions timestamps are kept, as in the job log the script tees.
+cat > "$tmp/bgassert.log" << 'EOF'
+2026-11-30T20:50:05.3631130Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' started.
+2026-11-30T20:53:45.6306580Z /Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane] : Application 'com.aerodj.app' does not have a process ID
+2026-11-30T20:53:50.8289560Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' failed (225.882 seconds).
+2026-11-30T20:53:50.8395770Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns]' started.
+2026-11-30T20:55:34.7343030Z /Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns] : Application 'com.aerodj.app' does not have a process ID
+2026-11-30T20:55:34.7974380Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns]' failed (103.963 seconds).
+2026-11-30T20:55:35.1290080Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn]' started.
+2026-11-30T20:56:35.5222800Z /Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn] : Failed to get background assertion for target app with pid 18630: No failure details provided
+2026-11-30T20:56:35.5703980Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn]' failed (60.745 seconds).
+2026-11-30T20:57:05.2493680Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideSettingsIsOneReadableColumnWithDoneInTheBar]' skipped (28.875 seconds).
+** TEST EXECUTE FAILED **
+EOF
+
+bg_ids=$("$RETRY" --decide "$tmp/bgassert.log") || fail "background-assertion log should be retried"
+bg_expected=$'AeroDJUITests/AppWideLayoutTests/testDuoLandscapeLibraryTwoPane\nAeroDJUITests/AppWideLayoutTests/testDuoWideLibraryIsTwoReadableColumns\nAeroDJUITests/AppWideLayoutTests/testDuoWideLocalAreaPromptIsTheReadableColumn'
+[[ $bg_ids == "$bg_expected" ]] || fail "background-assertion retry ids were:
+$bg_ids"
+
+# A background assertion next to an assertion failure is not retried.
+cat > "$tmp/bgassert-assert.log" << 'EOF'
+/Users/runner/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn] : Failed to get background assertion for target app with pid 18630: No failure details provided
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn]' failed (60.745 seconds).
+/Users/runner/AppWideLayoutTests.swift:40: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns] : XCTAssertEqual failed: ("1") is not equal to ("2")
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns]' failed (9.000 seconds).
+EOF
+
+set +e
+bg_assert_ids=$("$RETRY" --decide "$tmp/bgassert-assert.log")
+bg_assert_code=$?
+set -e
+[[ $bg_assert_code -ne 0 ]] || fail "background assertion plus assertion was retried: $bg_assert_ids"
+[[ -z $bg_assert_ids ]] || fail "background assertion plus assertion printed retry ids: $bg_assert_ids"
+
+: > "$tmp/count"
+set +e
+bg_out=$("$RETRY" -- \
+  env MODE=always FIXTURE="$tmp/bgassert.log" COUNT="$tmp/count" CALLS="$tmp/calls" BUNDLE="$tmp/bgassert.xcresult" \
+  "$tmp/fake-xcodebuild" -resultBundlePath "$tmp/bgassert.xcresult")
+bg_run=$?
+set -e
+[[ $bg_run -eq 65 ]] || fail "background-assertion rerun exited $bg_run"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "background assertion was not retried exactly once"
+[[ $bg_out == *'::warning::Retrying UI tests after a simulator missing process ID or background assertion: AeroDJUITests/AppWideLayoutTests/testDuoLandscapeLibraryTwoPane, AeroDJUITests/AppWideLayoutTests/testDuoWideLibraryIsTwoReadableColumns, AeroDJUITests/AppWideLayoutTests/testDuoWideLocalAreaPromptIsTheReadableColumn'* ]] \
+  || fail "background-assertion warning was:
+$bg_out"
+
 echo "OK: UI launch-timeout retry script tests"
