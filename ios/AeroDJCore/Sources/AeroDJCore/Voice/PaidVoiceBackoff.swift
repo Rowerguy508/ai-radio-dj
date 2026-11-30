@@ -85,7 +85,7 @@ public final class PaidVoiceBackoff: @unchecked Sendable {
     public init(store: (any PaidVoiceBackoffStore)? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
         self.now = now
-        state = store?.load() ?? State()
+        state = store?.load(now: now()) ?? State()
     }
 
     /// The time the paid route resumes, or nil when it is not suspended now.
@@ -248,7 +248,15 @@ private extension Character {
 /// Where `PaidVoiceBackoff` keeps its state across launches.
 public protocol PaidVoiceBackoffStore: Sendable {
     func load() -> PaidVoiceBackoff.State?
+    /// A present but unreadable record must not be treated as "no state." The default
+    /// is `load()`; `UserDefaultsPaidVoiceBackoffStore` fail-closes using `now` so tests
+    /// with an injected clock stay deterministic.
+    func load(now: Date) -> PaidVoiceBackoff.State?
     func save(_ state: PaidVoiceBackoff.State)
+}
+
+public extension PaidVoiceBackoffStore {
+    func load(now: Date) -> PaidVoiceBackoff.State? { load() }
 }
 
 /// `UserDefaults` persistence (JSON under one key).
@@ -263,7 +271,25 @@ public struct UserDefaultsPaidVoiceBackoffStore: PaidVoiceBackoffStore, @uncheck
     }
 
     public func load() -> PaidVoiceBackoff.State? {
-        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(PaidVoiceBackoff.State.self, from: $0) }
+        load(now: Date())
+    }
+
+    /// Missing key: no suspension. Present but undecodable (bad JSON, wrong types,
+    /// truncated, or a non-Data value): suspend until the next UTC midnight from `now`
+    /// and persist that dailyCap state in place of the bad bytes, so a later launch
+    /// can expire it normally. If the write fails, this load still returns the
+    /// suspension (fail closed). A decodable timestamp, including a future or
+    /// already-expired one, is honored as-is.
+    public func load(now: Date) -> PaidVoiceBackoff.State? {
+        guard defaults.object(forKey: key) != nil else { return nil }
+        if let data = defaults.data(forKey: key),
+           let state = try? JSONDecoder().decode(PaidVoiceBackoff.State.self, from: data) {
+            return state
+        }
+        let until = now.addingTimeInterval(PaidVoiceBackoff.secondsUntilNextUTCMidnight(from: now))
+        let recovered = PaidVoiceBackoff.State(suspendedUntil: until, reason: .dailyCap, consecutiveFailures: 0)
+        save(recovered)
+        return recovered
     }
 
     public func save(_ state: PaidVoiceBackoff.State) {
