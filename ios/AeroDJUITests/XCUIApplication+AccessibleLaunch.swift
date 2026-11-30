@@ -41,7 +41,9 @@ extension XCUIApplication {
         print("::warning::\(note)")
         NSLog("AERODJ-AX-RELAUNCH %@", note)
         XCTContext.runActivity(named: "Relaunch once: \(note)") { _ in
-            terminateIfRunning()
+            // A timed-out terminate must not proceed into launch() (the ~60 s
+            // "Failed to terminate" path when the leftover is still in the foreground).
+            guard terminateIfRunning() else { return }
             launchAfterLeftoverExits()
             if !probe(readyIdentifier: readyIdentifier, timeout: timeout) {
                 XCTFail("App still not accessible after one relaunch (\(readyIdentifier))")
