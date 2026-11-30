@@ -37,7 +37,7 @@ extension XCUIApplication {
     func launchUntilAccessible(readyIdentifiers: [String], in test: XCTestCase,
                                timeout: TimeInterval = 30) {
         let readyLabel = readyIdentifiers.joined(separator: ", ")
-        launchAfterLeftoverExits()
+        launchAfterLeftoverExits(in: test)
         switch firstProbe(readyIdentifiers: readyIdentifiers, in: test, timeout: timeout) {
         case .ready:
             return
@@ -53,8 +53,8 @@ extension XCUIApplication {
         XCTContext.runActivity(named: "Relaunch once: \(note)") { _ in
             // A timed-out terminate must not proceed into launch() (the ~60 s
             // "Failed to terminate" path when the leftover is still in the foreground).
-            guard terminateIfRunning() else { return }
-            launchAfterLeftoverExits()
+            guard terminateIfRunning(in: test) else { return }
+            launchAfterLeftoverExits(in: test)
             if !probe(readyIdentifiers: readyIdentifiers, timeout: timeout) {
                 XCTFail("App still not accessible after one relaunch (\(readyLabel))")
             }

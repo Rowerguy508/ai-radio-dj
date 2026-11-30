@@ -57,9 +57,23 @@ extension XCUIApplication {
     /// within `exitWait` (the process did leave; the XCTest error is stale).
     /// If the wait times out, the test fails and this returns `false` so
     /// callers do not launch into the leftover (Refs #693).
+    ///
+    /// `terminate()`'s "Failed to terminate" is an XCTFail. XCTExpectFailure
+    /// records it as expected, but when the running test's
+    /// `continueAfterFailure` is false (AppWideLayoutTests, StudioScreenTests,
+    /// ArrangementPaneTests, LiquidGlassTransportTests, and the other layout
+    /// classes) that XCTFail still ends the test method. `waitUntilNotRunning()`
+    /// never runs, a later `launch()` is skipped, and XCTest can record a pass
+    /// (run 46448926255, testDuoWideStationsIsAGridOfTheCarouselCards).
+    /// Raise `continueAfterFailure` only around that expected `terminate()`,
+    /// on the `test` the caller passes (`self`), then restore it before
+    /// `waitUntilNotRunning()` and before the "Process did not exit" XCTFail,
+    /// so those still stop the test. Do not raise it around
+    /// `launchAfterLeftoverExits()`: `.skipLaunch`'s XCTFail must still return
+    /// out of the helper (#703 fail-closed).
     @MainActor
     @discardableResult
-    func terminateIfRunning() -> Bool {
+    func terminateIfRunning(in test: XCTestCase) -> Bool {
         guard state != .notRunning else {
             StuckProcess.afterFailedTerminate = false
             return true
@@ -75,8 +89,13 @@ extension XCUIApplication {
             if isTerm { flag.set() }
             return isTerm
         }
-        XCTExpectFailure("XCTest may report Failed to terminate while the process is still leaving", options: options) {
-            terminate()
+        let previous = test.continueAfterFailure
+        do {
+            test.continueAfterFailure = true
+            defer { test.continueAfterFailure = previous }
+            XCTExpectFailure("XCTest may report Failed to terminate while the process is still leaving", options: options) {
+                terminate()
+            }
         }
         if waitUntilNotRunning() {
             StuckProcess.afterFailedTerminate = false
@@ -99,7 +118,7 @@ extension XCUIApplication {
     /// this fails immediately and does not call `terminate()` or `launch()`,
     /// including when the leftover is `.runningForeground`.
     @MainActor
-    func launchAfterLeftoverExits() {
+    func launchAfterLeftoverExits(in test: XCTestCase) {
         switch LeftoverLaunchPolicy.decide(
             isNotRunning: state == .notRunning,
             isRunningForeground: state == .runningForeground,
@@ -115,7 +134,7 @@ extension XCUIApplication {
             }
             launch()
         case .terminateThenWait:
-            guard terminateIfRunning() else { return }
+            guard terminateIfRunning(in: test) else { return }
             launch()
         case .skipLaunch:
             XCTFail("A prior terminate() left a stuck process (bundle com.aerodj.app, state \(state.rawValue)); launch skipped")
