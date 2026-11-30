@@ -90,6 +90,15 @@ public protocol StationSeedCatalog: Sendable {
     func relatedSongs(for seed: StationSeed, limit: Int) async throws -> [StationCandidate]
     /// Added at `.broad`: genre charts and the wider neighbourhood. Called for `.catalog` seeds only.
     func broadSongs(for seed: StationSeed, limit: Int) async throws -> [StationCandidate]
+    /// #442 (-Nova): catalog songs for one artist-plus-title search in the listener's storefront,
+    /// catalog order. Asked only for a built-in `.catalog` song seed whose id did not resolve, at
+    /// most once per seed per build. The resolver accepts only an exact artist and title match.
+    func searchSongs(title: String, artist: String, limit: Int) async throws -> [StationCandidate]
+}
+
+public extension StationSeedCatalog {
+    /// Catalogs that cannot search find nothing, so a missing id stays missing (pre-#442).
+    func searchSongs(title: String, artist: String, limit: Int) async throws -> [StationCandidate] { [] }
 }
 
 /// Seeds plus reach -> candidates. The resolver decides which tiers to fetch.
@@ -150,29 +159,50 @@ public struct CatalogStationSeedResolver: StationSeedResolver {
 
     let catalog: any StationSeedCatalog
     let limits: Limits
+    /// #442 (-Nova): search and genre-floor rules for built-in song seeds whose id is missing.
+    let fallbacks: StationSeedFallbacks
 
-    public init(catalog: any StationSeedCatalog, limits: Limits = .init()) {
+    /// Results asked of one fallback search.
+    static let searchLimit = 10
+
+    public init(catalog: any StationSeedCatalog, limits: Limits = .init(), fallbacks: StationSeedFallbacks = .builtIn) {
         self.catalog = catalog
         self.limits = limits
+        self.fallbacks = fallbacks
     }
 
     public func resolve(seeds: [StationSeed], reach: StationReach) async -> StationCandidatePool {
         var pool = StationCandidatePool()
-        let valid = StationConfiguration.normalizedSeeds(seeds)
+        let original = StationConfiguration.normalizedSeeds(seeds)
+        var valid = original
         // The same rule as the reach picker and `validated()`: any library seed means `.only`.
         let effective = reach.effective(for: valid)
         if effective != reach { pool.libraryReachLimited = valid.filter { $0.source == .library }.count }
-        for tier in effective.tiers {
+        // The seed tier first (always the first tier): a missing built-in song id gets its one
+        // search here, and a found song replaces the seed for the wider tiers.
+        var seedTier: [[StationCandidate]] = []
+        var resolved = 0
+        for (i, seed) in valid.enumerated() {
+            var songs: [StationCandidate]? = try? await fetch(.seed, seed)
+            if songs?.isEmpty ?? true, let found = await searchFallback(seed) {
+                valid[i] = StationSeed(kind: .song, catalogID: found.id, name: seed.name, source: .catalog)
+                songs = [found]
+            }
+            guard let songs else { pool.failedLookups += 1; continue }
+            if !songs.isEmpty { resolved += 1 }
+            seedTier.append(tagged(songs, .seed))
+        }
+        // Fewer than `minimumResolved` seeds: the station's genre seeds join every tier.
+        let floor = resolved < fallbacks.minimumResolved ? fallbacks.genreFloor(for: original) : []
+        for genre in floor {
+            do { seedTier.append(tagged(try await fetch(.seed, genre), .seed)) } catch { pool.failedLookups += 1 }
+        }
+        pool.byTier[.seed] = Self.roundRobin(seedTier)
+        for tier in effective.tiers where tier != .seed {
             var perSeed: [[StationCandidate]] = []
-            for seed in valid {
+            for seed in valid + floor {
                 do {
-                    let songs = try await fetch(tier, seed)
-                    perSeed.append(songs.enumerated().map { index, song in
-                        var s = song
-                        s.tier = tier
-                        s.isFamiliar = index < limits.familiarHead
-                        return s
-                    })
+                    perSeed.append(tagged(try await fetch(tier, seed), tier))
                 } catch {
                     pool.failedLookups += 1
                 }
@@ -180,6 +210,22 @@ public struct CatalogStationSeedResolver: StationSeedResolver {
             pool.byTier[tier] = Self.roundRobin(perSeed)
         }
         return pool
+    }
+
+    private func tagged(_ songs: [StationCandidate], _ tier: StationCandidateTier) -> [StationCandidate] {
+        songs.enumerated().map { index, song in
+            var s = song
+            s.tier = tier
+            s.isFamiliar = index < limits.familiarHead
+            return s
+        }
+    }
+
+    /// One artist-plus-title search for a built-in song seed, exact matches only. Never logs.
+    private func searchFallback(_ seed: StationSeed) async -> StationCandidate? {
+        guard let artist = fallbacks.artist(for: seed) else { return nil }
+        let results = (try? await catalog.searchSongs(title: seed.name, artist: artist, limit: Self.searchLimit)) ?? []
+        return fallbacks.match(in: results, title: seed.name, artist: artist)
     }
 
     /// Love steers discovery without touching seeds: up to `maxAffinityArtists` loved catalog artists
