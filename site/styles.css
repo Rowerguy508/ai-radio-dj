@@ -1,5 +1,5 @@
 /* OnAirly site. Plain CSS, no build step.
-   Colours from the app palette: --bg = slab, --cream = slabSecondary, --onair = onAirFill.
+   Colours from the app palette: --bg = slab, --cream = slabSecondary, --onair = the old On Air capsule red (9B1B1B).
    --accent is sampled from the app icon face (AppIcon-1024.png). */
 @font-face { font-family: "Plus Jakarta Sans"; src: url("/assets/fonts/PlusJakartaSans-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
 @font-face { font-family: "Plus Jakarta Sans"; src: url("/assets/fonts/PlusJakartaSans-Bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
