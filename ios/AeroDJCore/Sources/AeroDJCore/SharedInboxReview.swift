@@ -205,13 +205,15 @@ public actor SharedInboxReview: ContextSource {
     private func persist() throws { try persist(entries) }
 
     /// #426 Echo's blocker (-Sentinel): saves after a change that has already been applied and only
-    /// reduces exposure (exclude, delete, edit). If the backup exclusion can't be verified, nothing
-    /// is written: the review file is removed and every entry drops to pending, not reconfirmed,
-    /// so a relaunch can't bring back an approval or a "Read it anyway" the change revoked.
+    /// reduces exposure (exclude, delete, edit). If the save fails for any reason (#671: the backup
+    /// exclusion can't be verified, the folder can't be created, an unreadable file can't be set
+    /// aside, or the write itself fails), the review file is removed and every entry drops to
+    /// pending, not reconfirmed, so a relaunch can't bring back an approval or a "Read it anyway"
+    /// the change revoked. If even the removal fails, that error is thrown; memory is still reset.
     private func persistReducingExposure() throws {
         do {
             try persist()
-        } catch SharedReviewError.backupExclusionUnverified {
+        } catch {
             for i in entries.indices {
                 entries[i].decision = .pending
                 entries[i].isReconfirmed = false

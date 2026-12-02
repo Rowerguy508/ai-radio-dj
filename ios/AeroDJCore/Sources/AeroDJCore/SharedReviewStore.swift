@@ -50,6 +50,10 @@ public struct SharedReviewStore: Sendable {
     /// always uses `FileManager.default.moveItem`; tests swap it to prove a failed set-aside
     /// leaves the previous `.unreadable` copy in place. No behavior change.
     var setAsideMove: @Sendable (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }
+    /// Test seam (#671, -Sentinel): the final protected write. Production always uses
+    /// `ProtectedFile.write`; tests swap it to prove a failed write after a verified mark still
+    /// fails closed in `SharedInboxReview`. No behavior change.
+    var writeFile: @Sendable (Data, URL) throws -> Void = { try ProtectedFile.write($0, to: $1) }
 
     public init(file: URL, backupExclusion: any BackupExclusionMarking = FoundationBackupExclusion(),
                 backupExclusionLog: @escaping @Sendable (String) -> Void = SharedReviewStore.emitBackupExclusionFailure) {
@@ -97,7 +101,7 @@ public struct SharedReviewStore: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let keyed = Dictionary(uniqueKeysWithValues: records.map { ($0.key.uuidString, $0.value) })
-        try ProtectedFile.write(encoder.encode(keyed), to: file)
+        try writeFile(encoder.encode(keyed), file)
     }
 
     /// #426 (-Sentinel): removes the saved choices so every item loads as pending. Used when a
