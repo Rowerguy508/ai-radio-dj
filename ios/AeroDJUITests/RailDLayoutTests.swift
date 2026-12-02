@@ -5,10 +5,15 @@ import UIKit
 /// side (⋯, Play/Pause, Skip, Queue, Sleep, the vertical song-position bar, the live dot) on the
 /// iPhone, the closed Duo and the open Duo; no horizontal progress bar. Each frame of the mock
 /// is a capture (`RailDCaptureContainer`, or the plain capture path on the iPhone), checked and
-/// saved here. Required in ios.yml: rail-d-iphone, rail-d-duo-closed, rail-d-duo-open-portrait,
+/// saved here. Required in ios.yml: rail-d-iphone, rail-d-duo-closed,
+/// rail-d-duo-closed-status-column (build 58 follow-up),
+/// rail-d-duo-closed-status-column-ax5 (AX5 overflow follow-up),
+/// rail-d-duo-closed-status-column-ax3 (owner, Nov 27: names wrap at large text), rail-d-duo-open-portrait,
 /// rail-d-duo-open-portrait-sidebar, rail-d-duo-open-landscape-spread,
 /// rail-d-duo-open-landscape-centred, rail-d-duo-open-landscape-sidebar. Not required:
-/// rail-d-duo-open-landscape-book-collapsed (#548, the spread's frame with the rail collapsed).
+/// rail-d-duo-open-landscape-book-collapsed (#548, the spread's frame with the rail collapsed),
+/// rail-d-duo-open-landscape-book-reported-fold and rail-d-duo-open-landscape-book-more-ax (#507 rest,
+/// a wider off-centre fold).
 /// A frame bigger than the simulator window is skipped, as in `AppWideLayoutTests`.
 final class RailDLayoutTests: XCTestCase {
     private static let closed = CGSize(width: 390, height: 844)
@@ -20,6 +25,8 @@ final class RailDLayoutTests: XCTestCase {
     /// `RailDLayout.railWidth` and `RailDLayout.trailingInset` (spec D: 56 pt glass, 8 pt in).
     private static let railGlassWidth: CGFloat = 56
     private static let railEdgeInset: CGFloat = 8
+    /// `RailDCaptureContainer.closedStatusColumnWidth`: the closed Duo's status column (≈ 73 pt).
+    private static let statusColumn: CGFloat = 73
 
     override func setUp() {
         continueAfterFailure = false
@@ -60,6 +67,163 @@ final class RailDLayoutTests: XCTestCase {
         assertNoHorizontalBar(app)
         try assertClosedChip(app, rail: rail)
         save(app, "rail-d-duo-closed")
+    }
+
+    /// Build 58 follow-up (-Nova): the physical closed Duo has a trailing status column (time,
+    /// battery ring) that the player's reader never sees as its own inset. The capture pads the
+    /// container's trailing safe area by `RailDCaptureContainer.closedStatusColumnWidth` (as the
+    /// device does) and hands the player the same width through `trailingSystemInset`, the value
+    /// `StationSplitRoot` reads at the window root. Owner's call: wherever there is a trailing
+    /// system inset, the rail tucks into it, below the status cluster, right of the art.
+    @MainActor
+    func testClosedDuoRailTucksUnderTheStatusColumn() throws {
+        let app = try launch("railDDuoClosed", container: Self.closed, orientation: .portrait,
+                             extra: ["-AeroDJCaptureClosedStatusColumn", "YES"])
+        let any = app.descendants(matching: .any)
+        XCTAssertTrue(any["folded.outer"].waitForExistence(timeout: 15), "the closed reskin\n\(app.debugDescription)")
+        let box = try settledContainer(app, size: Self.closed)
+        let rail = try assertRail(app, id: "folded.closedRail", hasCollapse: false)
+        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail), "rail \(rail) left the container \(box)")
+        let art = try XCTUnwrap(settledFrame(of: any["folded.artCard.artwork"], "art"))
+        XCTAssertGreaterThan(rail.minX, art.maxX, "rail \(rail) overlaps the art \(art)")
+        // In the status column: the rail's leading edge is inside it (the column's leading 2.5 pt
+        // of slack aside), not 8 pt in from the column's leading edge as on build 58.
+        let columnMinX = box.maxX - Self.statusColumn
+        XCTAssertGreaterThanOrEqual(rail.minX, columnMinX - 3,
+                                    "rail \(rail) is not under the \(Self.statusColumn) pt status column of \(box)")
+        XCTAssertLessThan(rail.maxX, box.maxX, "rail \(rail) runs off the container \(box)")
+        // Below the status cluster (`DuoStationsLayout.statusColumnClearance`, from the safe top).
+        XCTAssertGreaterThan(rail.minY, art.minY, "rail \(rail) starts above the art \(art): under the cluster")
+        assertNoHorizontalBar(app)
+        try assertClosedChip(app, rail: rail)
+        save(app, "rail-d-duo-closed-status-column", container: any["capture.railDContainer"])
+    }
+
+    /// AX5 overflow follow-up (Orion to the owner, from closed-ax5_iPhone-Duo on iOS
+    /// 45629736914): at accessibilityExtraExtraExtraLarge, Skip, Queue and the sleep timer
+    /// overflow the 56 pt rail. Same status-column capture as above, at AX5; those three
+    /// icons must stay inside the rail, and the shot is rail-d-duo-closed-status-column-ax5.
+    /// Art may drop in ViewThatFits at AX5, so this does not require the art card. -Nova
+    ///
+    /// Owner (Nov 27, 2026, relayed by Orion): "Fix the cut-off station and song names at large
+    /// text first." The same launch now also checks the station, song and artist names carry the
+    /// fixture's full strings and wrap instead of truncating ("Morni…" on the #668 shot). -Nova
+    @MainActor
+    func testClosedDuoRailTucksUnderTheStatusColumnAtAX5() throws {
+        try assertStatusColumnAtAccessibilitySize(Self.ax5, shot: "rail-d-duo-closed-status-column-ax5",
+                                                  requiresWrap: true)
+    }
+
+    /// Owner (Nov 27): the AX3 sibling of the shot above, same checks. At AX3 a name that fits
+    /// on one line may stay one line; one that does not must wrap. -Nova
+    @MainActor
+    func testClosedDuoRailTucksUnderTheStatusColumnAtAX3() throws {
+        try assertStatusColumnAtAccessibilitySize(Self.ax3, shot: "rail-d-duo-closed-status-column-ax3",
+                                                  requiresWrap: false)
+    }
+
+    /// `UICTContentSizeCategoryAccessibilityXXXL` (AX5) and `…AccessibilityXL` (AX3).
+    private static var ax5: (launch: String, category: UIContentSizeCategory) {
+        ("UICTContentSizeCategoryAccessibilityXXXL", .accessibilityExtraExtraExtraLarge)
+    }
+    private static var ax3: (launch: String, category: UIContentSizeCategory) {
+        ("UICTContentSizeCategoryAccessibilityXL", .accessibilityExtraLarge)
+    }
+    /// `PlaybackFixtures.station` and `PlaybackFixtures.songs[0]`, the capture's playing song.
+    private static let fixtureStation = "Morning Calm"
+    private static let fixtureTitle = "Morning Light"
+    private static let fixtureArtist = "The Calm Collective"
+
+    @MainActor
+    private func assertStatusColumnAtAccessibilitySize(_ size: (launch: String, category: UIContentSizeCategory),
+                                                       shot: String, requiresWrap: Bool) throws {
+        let app = try launch("railDDuoClosed", container: Self.closed, orientation: .portrait,
+                             extra: ["-AeroDJCaptureClosedStatusColumn", "YES",
+                                     // #668 AX5 follow-up: the owner's AX shots without the tag.
+                                     "-AeroDJCaptureHidesTestStationTag", "YES",
+                                     "-UIPreferredContentSizeCategoryName", size.launch])
+        let any = app.descendants(matching: .any)
+        XCTAssertTrue(any["folded.outer"].waitForExistence(timeout: 15), "the closed reskin\n\(app.debugDescription)")
+        let box = try settledContainer(app, size: Self.closed)
+        let rail = try assertRail(app, id: "folded.closedRail", hasCollapse: false)
+        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail), "rail \(rail) left the container \(box)")
+        let columnMinX = box.maxX - Self.statusColumn
+        XCTAssertGreaterThanOrEqual(rail.minX, columnMinX - 3,
+                                    "rail \(rail) is not under the \(Self.statusColumn) pt status column of \(box)")
+        XCTAssertLessThan(rail.maxX, box.maxX, "rail \(rail) runs off the container \(box)")
+        for id in ["transport.skip", "queue.affordance", "folded.sleepTimer"] {
+            let frame = try XCTUnwrap(settledFrame(of: any[id], id))
+            XCTAssertTrue(rail.insetBy(dx: -1, dy: -1).contains(frame),
+                          "\(id) \(frame) overflows the rail \(rail)")
+            XCTAssertLessThanOrEqual(frame.width, Self.railGlassWidth + 1,
+                                     "\(id) \(frame) is wider than the 56 pt glass")
+        }
+        // The names: full strings, inside the column left of the rail, and wrapped wherever one
+        // line cannot hold them. Sizes are FoldedOuterHeader / FoldedOuterTitleRow's
+        // @ScaledMetric bases (17 headline; RailDLayout.closedTitlePointSize 40 largeTitle with
+        // -0.6 tracking; RailDLayout.closedArtistPointSize 17 subheadline).
+        var wrapped = 0
+        wrapped += try assertNameNotTruncated(app, id: "station.title.name", text: Self.fixtureStation,
+                                              style: .headline, base: 17, weight: .heavy,
+                                              category: size.category, box: box, rail: rail)
+        wrapped += try assertNameNotTruncated(app, id: "folded.titleBlock.title", text: Self.fixtureTitle,
+                                              style: .largeTitle, base: 40, weight: .heavy, tracking: -0.6,
+                                              category: size.category, box: box, rail: rail)
+        wrapped += try assertNameNotTruncated(app, id: "folded.titleBlock.artist", text: Self.fixtureArtist,
+                                              style: .subheadline, base: 17, weight: .semibold,
+                                              category: size.category, box: box, rail: rail)
+        if requiresWrap {
+            // At AX5 the song title cannot fit one line beside the rail (the #668 shot's "Morni…"),
+            // so the check above must have seen at least it wrap.
+            XCTAssertGreaterThanOrEqual(wrapped, 1, "no name needed to wrap at AX5: the check is not testing anything")
+        }
+        // #668 AX5 follow-up (-Nova): on 5a0a3904's AX5 shot the pinned DJ chip cut the wrapped
+        // song title off and hid the artist. The chip now stacks under the names in their own flow:
+        // its top is at or below the artist's bottom, inside the column, left of the rail.
+        let artist = try XCTUnwrap(settledFrame(of: any["folded.titleBlock.artist"], "artist"))
+        let title = try XCTUnwrap(settledFrame(of: any["folded.titleBlock.title"], "title"))
+        XCTAssertLessThanOrEqual(title.maxY, artist.minY + 1, "title \(title) runs into the artist \(artist)")
+        let chip = any["dj.ready"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 5), "DJ chip missing\n\(app.debugDescription)")
+        let chipFrame = try XCTUnwrap(settledFrame(of: chip, "dj.ready"))
+        XCTAssertGreaterThanOrEqual(chipFrame.minY, artist.maxY - 1,
+                                    "DJ chip \(chipFrame) sits over the artist \(artist)")
+        XCTAssertFalse(chipFrame.intersects(title), "DJ chip \(chipFrame) overlaps the title \(title)")
+        XCTAssertLessThanOrEqual(chipFrame.maxX, rail.minX + 1, "DJ chip \(chipFrame) runs under the rail \(rail)")
+        // Capture-only: these two owner shots draw without the TEST STATION tag.
+        XCTAssertFalse(any["folded.testStation"].exists, "TEST STATION tag is still drawn in \(shot)")
+        assertNoHorizontalBar(app)
+        save(app, shot, container: any["capture.railDContainer"])
+    }
+
+    /// The name's exposed frame (`CaptureNameFrames`, status-column capture only) carries the full
+    /// string, starts on screen, stays left of the rail, and is more than one line tall whenever
+    /// its single-line width at this size is wider than the frame: that is, it wrapped instead of
+    /// truncating. Returns 1 when it had to wrap.
+    @MainActor
+    private func assertNameNotTruncated(_ app: XCUIApplication, id: String, text: String,
+                                        style: UIFont.TextStyle, base: CGFloat, weight: UIFont.Weight,
+                                        tracking: CGFloat = 0, category: UIContentSizeCategory,
+                                        box: CGRect, rail: CGRect,
+                                        file: StaticString = #filePath, line: UInt = #line) throws -> Int {
+        let element = app.descendants(matching: .any)[id]
+        XCTAssertTrue(element.waitForExistence(timeout: 5), "\(id) missing\n\(app.debugDescription)", file: file, line: line)
+        XCTAssertEqual(element.label, text, "\(id) is not the full name", file: file, line: line)
+        let frame = try XCTUnwrap(settledFrame(of: element, id), file: file, line: line)
+        XCTAssertGreaterThanOrEqual(frame.minX, box.minX - 1, "\(id) \(frame) starts off the container", file: file, line: line)
+        XCTAssertLessThanOrEqual(frame.maxX, rail.minX + 1, "\(id) \(frame) runs under the rail \(rail)", file: file, line: line)
+        XCTAssertLessThan(frame.minY, box.maxY, "\(id) \(frame) is below the window", file: file, line: line)
+        let traits = UITraitCollection(preferredContentSizeCategory: category)
+        let pointSize = UIFontMetrics(forTextStyle: style).scaledValue(for: base, compatibleWith: traits)
+        let font = UIFont.systemFont(ofSize: pointSize, weight: weight)
+        let oneLine = (text as NSString).size(withAttributes: [.font: font]).width + tracking * CGFloat(text.count)
+        guard oneLine > frame.width + 2 else { return 0 }
+        // #668 AX5 follow-up: a wrapped name may be drawn down to 0.7× (`WordFitName`) so it breaks
+        // between words; two lines at 0.7× (1.4 lines) still clear 1.05 lines, one full line does not.
+        XCTAssertGreaterThan(frame.height, font.lineHeight * 0.7 * 1.5,
+                             "\(id) \(frame) is one line but \(text) needs \(oneLine) pt at \(pointSize) pt: truncated",
+                             file: file, line: line)
+        return 1
     }
 
     @MainActor
@@ -151,9 +315,49 @@ final class RailDLayoutTests: XCTestCase {
     }
 
     /// The same window with the hinge and a centred fold band forced (book pose).
+    /// #507 rest: nothing hittable below the header row sits on that band (461.5…489.5).
     @MainActor
     func testDeviceWindowRegularPlayerFold() throws {
-        try assertDeviceWindowPlayer("railDLandscapeSpread", shot: "rail-d-duo-open-regular-951x669-fold")
+        try assertDeviceWindowPlayer("railDLandscapeSpread", shot: "rail-d-duo-open-regular-951x669-fold",
+                                     fold: ((951 - 28) / 2, (951 + 28) / 2))
+    }
+
+    /// #507 rest (-Nova): book pose with the fold the system reports, margins included: wider than
+    /// the centred band and off the centre (352…416 at 820 × 640, `railDLandscapeSpreadReportedFold`).
+    /// The player (art) ends before it; the title, the DJ chip, Up next, the star and the full rail
+    /// start after it; nothing hittable sits on it; the targets stay 44 pt.
+    @MainActor
+    func testOpenLandscapeSpreadReportedFold() throws {
+        let foldMinX: CGFloat = 352
+        let foldWidth: CGFloat = 64
+        // The band is the scenario's (`RailDCaptureContainer.reportedFoldBand`); the launch-argument
+        // override never reached the player on iOS CI (runs 45117022603, 45154494478).
+        XCTAssertEqual(foldMinX + foldWidth, 416)
+        let app = try launch("railDLandscapeSpreadReportedFold", container: Self.landscape,
+                             orientation: .landscapeLeft, extra: ["-AeroDJForcePhoneIdiom", "YES"])
+        let box = try settledContainer(app, size: Self.landscape)
+        let any = app.descendants(matching: .any)
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
+        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
+        assertNoHorizontalBar(app)
+        let title = try assertChipLinesUpWithTitle(app)
+        let foldMin = box.minX + foldMinX
+        let foldMax = box.minX + foldMinX + foldWidth
+        let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"))
+        XCTAssertLessThanOrEqual(track.maxX, foldMin + 1, "the art column \(track) ends before the fold")
+        XCTAssertGreaterThanOrEqual(title.minX, foldMax - 1, "the title \(title) starts after the fold")
+        XCTAssertGreaterThanOrEqual(rail.minX, foldMax - 1, "the rail \(rail) is after the fold")
+        let upNext = any["duo.upNext"]
+        XCTAssertTrue(upNext.waitForExistence(timeout: 5), "Up next missing\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(upNext.frame.minX, foldMax - 1, "Up next \(upNext.frame) is after the fold")
+        let star = app.buttons["nowPlaying.rating"].firstMatch
+        XCTAssertTrue(star.waitForExistence(timeout: 5), "the star is missing\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(star.frame.minX, foldMax - 1, "the star \(star.frame) is after the fold")
+        assertAtLeastPoints(star.frame.width, 44, "star \(star.frame)")
+        assertAtLeastPoints(star.frame.height, 44, "star \(star.frame)")
+        assertNothingInteractiveOnTheFold(app, box: box, foldMin: foldMin, foldMax: foldMax, top: track.minY)
+        save(app, "rail-d-duo-open-landscape-book-reported-fold",
+             container: app.descendants(matching: .any)["capture.railDContainer"])
     }
 
     /// Accessibility text at 820 × 640, regular: still the rail player (`layout.compact` with
@@ -176,8 +380,43 @@ final class RailDLayoutTests: XCTestCase {
              container: app.descendants(matching: .any)["capture.railDContainer"])
     }
 
+    /// `fold`: the forced band in container points (#507 rest), checked with
+    /// `assertNothingInteractiveOnTheFold` below the header row. Nil (flat) skips that check.
+    /// #507 rest (-Nova): the rail's ⋯ panel in book pose at accessibility text. It grows inward
+    /// as its rows wrap; it stops at the content column, after the reported fold (352…416), and
+    /// every row stays a 44 pt target.
     @MainActor
-    private func assertDeviceWindowPlayer(_ scenario: String, shot: String) throws {
+    func testOpenLandscapeBookPoseMoreMenuAtAccessibilityTextStaysOffTheFold() throws {
+        let foldMax: CGFloat = 416
+        let app = try launch("railDLandscapeSpreadReportedFold", container: Self.landscape, orientation: .landscapeLeft,
+                             extra: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL",
+                                     "-AeroDJForcePhoneIdiom", "YES"])
+        let box = try settledContainer(app, size: Self.landscape)
+        let any = app.descendants(matching: .any)
+        let rail = any["folded.systemBar"]
+        XCTAssertTrue(rail.waitForExistence(timeout: 15), "the rail\n\(app.debugDescription)")
+        let more = rail.buttons.matching(identifier: "folded.more").firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5), "⋯ missing from the rail\n\(app.debugDescription)")
+        more.tap()
+        let menu = any["folded.moreMenu"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 5), "⋯ panel missing\n\(app.debugDescription)")
+        let panel = try XCTUnwrap(settledFrame(of: menu, "⋯ panel"))
+        XCTAssertGreaterThanOrEqual(panel.minX, box.minX + foldMax - 1, "the panel \(panel) reaches the fold")
+        XCTAssertLessThanOrEqual(panel.maxX, rail.frame.minX + 1, "the panel opens inward of the rail")
+        let rows = menu.buttons.matching(NSPredicate(format: "NOT (identifier ENDSWITH %@)", ".label"))
+            .allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
+        XCTAssertFalse(rows.isEmpty, "no rows\n\(app.debugDescription)")
+        for row in rows {
+            assertAtLeastPoints(row.frame.height, 44, "\(row.identifier) \(row.frame)")
+            XCTAssertGreaterThanOrEqual(row.frame.minX, box.minX + foldMax - 1, "\(row.identifier) \(row.frame) on the fold")
+        }
+        save(app, "rail-d-duo-open-landscape-book-more-ax",
+             container: app.descendants(matching: .any)["capture.railDContainer"])
+    }
+
+    @MainActor
+    private func assertDeviceWindowPlayer(_ scenario: String, shot: String,
+                                          fold: (min: CGFloat, max: CGFloat)? = nil) throws {
         let size = CGSize(width: 951, height: 669)
         let app = try launch(scenario, container: size, orientation: .landscapeLeft,
                              extra: ["-AeroDJRailDDeviceWindow", "YES", "-AeroDJForcePhoneIdiom", "YES"])
@@ -243,6 +482,10 @@ final class RailDLayoutTests: XCTestCase {
         assertAtLeastPoints(star.frame.width, 44)
         assertAtLeastPoints(star.frame.height, 44)
         XCTAssertLessThanOrEqual(star.frame.maxX, rail.frame.minX + 1)
+        if let fold {
+            assertNothingInteractiveOnTheFold(app, box: box, foldMin: box.minX + fold.min,
+                                              foldMax: box.minX + fold.max, top: track.minY)
+        }
         save(app, shot, container: app.descendants(matching: .any)["capture.railDContainer"])
     }
 
@@ -566,7 +809,9 @@ final class RailDLayoutTests: XCTestCase {
         app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES",
                                "-AeroDJStudioCaptureScenario", scenario] + extra
         XCUIDevice.shared.orientation = orientation
-        app.launchAfterLeftoverExits()
+        // railDPhone uses the plain PlayingScreen path and never sets capture.railDContainer.
+        // transport.playPause is on every RailD frame (closed rail and open rail).
+        app.launchUntilAccessible(readyIdentifiers: ["transport.playPause", "capture.failed"], in: self)
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 10), "no window\n\(app.debugDescription)")
         if let container {

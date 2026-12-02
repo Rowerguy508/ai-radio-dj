@@ -127,6 +127,32 @@ public enum DJBreakOutcome: Equatable, Sendable {
     case skipped(DJBreakSkipReason)
 }
 
+/// What `DJSessionPlan.capReport(afterBreaks:)` reads from one boundary's outcome, and nothing
+/// else (Sentinel's B1 on #603): the render-time dropped time check (cue id and reason only), how
+/// many optional lines the measured cap trimmed, and whether the break was skipped over the
+/// ordinary budget. No cue text, no clip audio, no `PreparedDJBreak`, so a session can keep one
+/// per aired break without holding personal content past a purge.
+public struct DJBreakCapOutcome: Equatable, Sendable {
+    public var droppedTimeCheck: DJTimeCheckDrop?
+    public var trimmedCount: Int
+    public var overBreakBudget: Bool
+
+    public init(droppedTimeCheck: DJTimeCheckDrop? = nil, trimmedCount: Int = 0, overBreakBudget: Bool = false) {
+        self.droppedTimeCheck = droppedTimeCheck
+        self.trimmedCount = trimmedCount
+        self.overBreakBudget = overBreakBudget
+    }
+
+    public init(_ outcome: DJBreakOutcome) {
+        switch outcome {
+        case .ready(let prepared):
+            self.init(droppedTimeCheck: prepared.droppedTimeCheck, trimmedCount: prepared.trimmedCueIDs.count)
+        case .skipped(let reason):
+            self.init(overBreakBudget: reason == .overBreakBudget)
+        }
+    }
+}
+
 /// Renders planned breaks ahead of time and hands them out at boundaries without blocking.
 public actor DJBreakPreparer {
     private let renderer: VoiceRenderer
@@ -141,6 +167,9 @@ public actor DJBreakPreparer {
     /// break rendered in a cloud voice never plays after a decline. Nil: no cloud-consent check
     /// (every build without the tester voice, and tests whose renderer has no cloud route). -Nova
     private let cloudVoiceConsent: (@Sendable () -> Bool)?
+    /// Optional 18+ answer (#267). `nil` (the default) is no age gate: prepare, take and
+    /// drop behave as on 9a1e0242. A store is opt-in; never defaulted to `NoPaidVoiceAgeAnswer`.
+    private let paidVoiceAge: (any PaidVoiceAgeProviding)?
     /// The renderer's routes that are not on-device and free (cloud or paid), and those that
     /// are, worked out once in `init` (Fry's nit 3 on #398: no set rebuilt per call). -Nova
     private let cloudProviderIDs: Set<String>
@@ -149,6 +178,10 @@ public actor DJBreakPreparer {
     /// N2 on #398). Kept so tests can wait for it; never awaited by the take. -Nova
     private var cloudClipPurge: Task<Void, Never>?
     private var cloudVoiceDropObservers: [@Sendable (Int, ExcludedCueCounts) -> Void] = []
+    /// Boundaries prepared on-device because the cloud-voice check (consent, or the 18+ answer)
+    /// was denied at the start of the render. After a grant, `releaseBreakPreparedWhileDenied`
+    /// may let the session prepare such a break again (#267).
+    private var preparedWhileDenied: Set<Int> = []
     /// Whether DJ talk-over is on, read when a render starts (`prepare`, `rearm`). P0 build 26
     /// (-Fry): the 4 s closing cap is a talk-over cap, so it only applies while this is true.
     private let talkOverEnabled: @Sendable () -> Bool
@@ -219,6 +252,7 @@ public actor DJBreakPreparer {
     public init(renderer: VoiceRenderer, userID: String, stationID: String, cadence: DJCadence = .init(),
                 talkOverEnabled: @escaping @Sendable () -> Bool = { DJTalkoverFlag.isEnabled() },
                 cloudVoiceConsent: (@Sendable () -> Bool)? = nil,
+                age: (any PaidVoiceAgeProviding)? = nil,
                 bundledClips: BundledClipResolver? = nil,
                 now: @escaping @Sendable () -> Date = DJBreakPreparer.systemNow,
                 sleepUntil: (@Sendable (ContinuousClock.Instant) async throws -> Void)? = nil) {
@@ -240,6 +274,7 @@ public actor DJBreakPreparer {
         }
         self.bundledClips = bundledClips
         self.cloudVoiceConsent = cloudVoiceConsent
+        self.paidVoiceAge = age
         self.now = now
         // Nil default, filled in here: an async function value in a default argument is emitted
         // into every client object, and Swift 6.3.3 gives those copies a smaller async context
@@ -325,7 +360,17 @@ public actor DJBreakPreparer {
         emit(.preparing(afterTrack: k, includesBriefing: djBreak.hasBriefing))
         // Owner, Nov 9 2026: with consent to copy v2 (`.allLines`) a library station's lines may use
         // the cloud voice too; each cue is still checked by `mayLeaveDevice` as it renders. -Fry
-        let renderer = onDeviceOnly && self.renderer.cloudScope() != .allLines ? self.renderer.onDeviceOnly : self.renderer
+        // #267: if an age provider is wired and it has no yes at the start of this render,
+        // the whole break stays on-device, so a later yes cannot switch voices mid-break.
+        // `nil` age (the default) does not snapshot: existing consent/scope paths stay live,
+        // as on 9a1e0242. Consent withdrawal is a different check (`cloudVoiceWithdrawn`).
+        let deniedAtStart = paidVoiceAge.map { !PaidVoiceAgeGate.allowsCloudVoice($0) } ?? false
+        let renderer: VoiceRenderer?
+        if deniedAtStart {
+            renderer = self.renderer.onDeviceOnly
+        } else {
+            renderer = onDeviceOnly && self.renderer.cloudScope() != .allLines ? self.renderer.onDeviceOnly : self.renderer
+        }
         let userID = userID, stationID = stationID, cap = breakCap(djBreak).talkOver(talkOverEnabled())
         // The time check is held back from the first step (its plan-time words never render).
         // Looked up here, outside the async task: no non-escaping closure is formed inside it
@@ -349,7 +394,7 @@ public actor DJBreakPreparer {
         tasks[k] = Task { [weak self] in
             let outcome = await Self.renderRest(rest, renderer: renderer, userID: userID, stationID: stationID,
                                                 cap: cap, deadline: deadline, bundled: bundled)
-            await self?.finish(k, outcome)
+            await self?.finish(k, outcome, preparedWhileDenied: deniedAtStart)
             guard let timeCheck, let plannedLine, let renderer, case .ready(let main) = outcome else { return }
             // Same task, same deadline: wait for the time-check window (cancelled by takeBreak,
             // cancelAll, purge or deinit like any render), then read the clock and render the line.
@@ -736,6 +781,7 @@ public actor DJBreakPreparer {
         rearmed.removeAll()
         taken.removeAll()
         breakOwner.removeAll()
+        preparedWhileDenied.removeAll()
         for k in dropped.sorted() { emit(.skipped(afterTrack: k, .cancelled)) }
     }
 
@@ -814,6 +860,7 @@ public actor DJBreakPreparer {
         taken.formIntersection(kept)
         openForRearm.formIntersection(kept)   // a dropped boundary can't be re-armed by a seek
         rearmed.formIntersection(kept)
+        preparedWhileDenied.formIntersection(kept)
         for k in dropped.sorted() { emit(.skipped(afterTrack: k, .cancelled)) }
     }
 
@@ -858,7 +905,28 @@ public actor DJBreakPreparer {
         return dropped
     }
 
+    /// Access was granted after boundary `k` was prepared on-device because the cloud-voice
+    /// check was denied (Nova, #267: an 18+ "yes" mid-session). If `k` is still untaken, its
+    /// result is a ready on-device break, and the check now allows the cloud voice, the result
+    /// is cleared (no skip is reported) and `true` is returned so the session can prepare it
+    /// again. Anything else: `false`, and the on-device break stays.
+    public func releaseBreakPreparedWhileDenied(afterTrack k: Int) -> Bool {
+        let ageAllows = paidVoiceAge.map { PaidVoiceAgeGate.allowsCloudVoice($0) } ?? true
+        guard eligibleForUpgrade(k), !cloudVoiceWithdrawn, ageAllows, eligibleForUpgrade(k) else { return false }
+        preparedWhileDenied.remove(k)
+        tasks[k] = nil      // finished (its result is set); `prepare` needs the slot free
+        results[k] = nil
+        return true
+    }
+
+    private func eligibleForUpgrade(_ k: Int) -> Bool {
+        guard preparedWhileDenied.contains(k), !taken.contains(k),
+              case .ready(let ready)? = results[k] else { return false }
+        return !usesCloudVoice(ready)
+    }
+
     /// True when there is a consent check and it reads "not granted" now.
+    /// The closure may also include the 18+ answer (#267): unanswered or no is a withdrawal.
     private var cloudVoiceWithdrawn: Bool { cloudVoiceConsent.map { !$0() } ?? false }
 
     /// Whether any clip of `prepared` came from a route of this renderer that is not local and
@@ -894,9 +962,14 @@ public actor DJBreakPreparer {
         timeChecks[k] != nil || timeCheckDrops[k] != nil || timeCheckDeadlines[k] != nil
     }
 
-    private func finish(_ k: Int, _ outcome: DJBreakOutcome) {
+    private func finish(_ k: Int, _ outcome: DJBreakOutcome, preparedWhileDenied denied: Bool = false) {
         guard results[k] == nil, tasks[k] != nil else { return }  // already taken, cancelled or purged
         results[k] = outcome
+        if denied, case .ready(let ready) = outcome, !usesCloudVoice(ready) {
+            preparedWhileDenied.insert(k)
+        } else {
+            preparedWhileDenied.remove(k)
+        }
         switch outcome {
         case .ready(let b): emit(.prepared(afterTrack: k, includesBriefing: b.includesBriefing, seconds: b.measuredSeconds))
         case .skipped(let reason): emit(.skipped(afterTrack: k, reason))
@@ -914,12 +987,15 @@ public actor DJBreakPreparer {
 
     static func render(_ djBreak: DJBreak, renderer: VoiceRenderer, userID: String, stationID: String,
                        cap: BreakCap, bundled: BundledClipResolver? = nil) async -> DJBreakOutcome {
-        let first: Pass
-        switch await renderCues(djBreak, renderer: renderer, userID: userID, stationID: stationID, bundled: bundled) {
+        let first: (cues: [NarrationCue], clips: [RenderedClip], complete: Bool)
+        switch await renderCues(djBreak, renderer: renderer, userID: userID, stationID: stationID, bundled: bundled,
+                                stopWhenDiscarded: cap) {
         case .success(let pass): first = pass
         case .failure(let skip): return .skipped(skip.reason)
         }
-        if let fitted = cap.fitting(first) { return ready(djBreak, fitted) }
+        // A pass stopped early is already over the main cap on required clips and is never played.
+        // A complete pass may still drop optional lines to fit (`BreakCap.fitting`).
+        if first.complete, let fitted = cap.fitting((first.cues, first.clips)) { return ready(djBreak, fitted) }
         // Build 20: each cue can fit its own cap in a slower Enhanced or Premium voice while the
         // whole break runs past the cadence cap. Re-render the whole break once on the last route
         // (the standard on-device voice, $0), so every cue is in one voice, before skipping it.
@@ -928,9 +1004,10 @@ public actor DJBreakPreparer {
             return .skipped(.overBreakBudget)
         }
         // The fallback's first route is on-device, so the bundle never resolves on this retry.
-        switch await renderCues(djBreak, renderer: fallback, userID: userID, stationID: stationID, bundled: bundled) {
+        switch await renderCues(djBreak, renderer: fallback, userID: userID, stationID: stationID, bundled: bundled,
+                                stopWhenDiscarded: nil) {
         case .success(let retry):
-            return cap.fitting(retry).map { ready(djBreak, $0) } ?? .skipped(.overBreakBudget)
+            return cap.fitting((retry.cues, retry.clips)).map { ready(djBreak, $0) } ?? .skipped(.overBreakBudget)
         case .failure(let skip): return .skipped(skip.reason)  // the retry's own reason (Fry, #158)
         }
     }
@@ -1034,9 +1111,20 @@ public actor DJBreakPreparer {
         return djBreak.cues.filter { included.contains($0.id) }
     }
 
+    /// Renders every cue in order. With `stopWhenDiscarded` (the first pass), it stops making
+    /// requests once the required clips already cannot fit, and returns `complete == false`, so
+    /// later cues are not charged for a pass that will be thrown away and retried on the last
+    /// on-device route (the remaining #293 / #646 spend fix):
+    /// - the required clips other than the closing line already exceed the main cap;
+    /// - or, when `cap.whole` is set, the required clips (opener and closing as rendered, still
+    ///   excluding optionals) already exceed that whole-break cap, gap included.
+    /// `BreakCap.fitting` can only drop optional lines from there, since clips only add seconds.
+    /// Optional lines do not trigger the stop: they can still be trimmed and the pass kept.
+    /// The retry runs with `stopWhenDiscarded: nil`.
     private static func renderCues(_ djBreak: DJBreak, renderer: VoiceRenderer, userID: String, stationID: String,
-                                   bundled: BundledClipResolver?) async
-        -> Result<(cues: [NarrationCue], clips: [RenderedClip]), Skip> {
+                                   bundled: BundledClipResolver?,
+                                   stopWhenDiscarded cap: BreakCap?) async
+        -> Result<(cues: [NarrationCue], clips: [RenderedClip], complete: Bool), Skip> {
         var cues: [NarrationCue] = []
         var clips: [RenderedClip] = []
         for var cue in djBreak.cues {
@@ -1067,13 +1155,27 @@ public actor DJBreakPreparer {
                 cue.audioCacheKey = clip.cacheKey
                 cues.append(cue)
                 clips.append(clip)
+                // Optional lines may still be trimmed by `BreakCap.fitting`, so they do not
+                // count toward either early stop.
+                if let cap {
+                    if measured(clips.filter { $0.cueID != cap.closingCueID && !cap.optional.contains($0.cueID) }) > cap.main {
+                        return .success((cues, clips, false))
+                    }
+                    // The whole-break cap includes the closing line and the pause before it.
+                    if let whole = cap.whole {
+                        let required = clips.filter { !cap.optional.contains($0.cueID) }
+                        if BreakCap.spokenSeconds(required, closingCueID: cap.closingCueID) > whole {
+                            return .success((cues, clips, false))
+                        }
+                    }
+                }
             case .failure(let failure):
                 // A render cut short by the deadline is a timeout, whichever side of the race
                 // (worker or timer) reports first.
                 return .failure(Skip(reason: Task.isCancelled ? .timedOut : skipReason(failure)))
             }
         }
-        return .success((cues, clips))
+        return .success((cues, clips, true))
     }
 
     static func skipReason(_ failure: VoiceRenderer.Failure) -> DJBreakSkipReason {
@@ -1088,19 +1190,23 @@ extension DJSessionPlan {
     /// `ordinaryCapReport` plus what the measured-audio cap left out: optional lines trimmed at
     /// render time, and ordinary breaks skipped as `.overBreakBudget` (music-only boundary).
     public func capReport(afterBreaks outcomes: [Int: DJBreakOutcome]) -> OrdinaryBreakCapReport {
+        capReport(afterBreaks: outcomes.mapValues(DJBreakCapOutcome.init))
+    }
+
+    /// The same report from the slim per-boundary values a session keeps (Sentinel's B1 on #603).
+    public func capReport(afterBreaks outcomes: [Int: DJBreakCapOutcome]) -> OrdinaryBreakCapReport {
         var report = ordinaryCapReport
         for djBreak in breaks where !djBreak.hasBriefing {
             let k = djBreak.afterTrack
-            if case .ready(let prepared)? = outcomes[k], let drop = prepared.droppedTimeCheck {
+            guard let outcome = outcomes[k] else { continue }
+            if let drop = outcome.droppedTimeCheck {
                 report.droppedTimeChecks[k] = drop
             }
-            switch outcomes[k] {
-            case .ready(let prepared)? where !prepared.trimmedCueIDs.isEmpty:
-                report.trimmedOptionalLines[k, default: 0] += prepared.trimmedCueIDs.count
-            case .skipped(.overBreakBudget)?:
+            if outcome.overBreakBudget {
                 report.trimmedOptionalLines[k] = nil
                 if !report.skippedOverCap.contains(k) { report.skippedOverCap.append(k) }
-            default: break
+            } else if outcome.trimmedCount > 0 {
+                report.trimmedOptionalLines[k, default: 0] += outcome.trimmedCount
             }
         }
         report.skippedOverCap.sort()
