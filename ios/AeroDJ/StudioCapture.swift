@@ -78,7 +78,8 @@ enum StudioCaptureScenario: String {
     /// The same 640 × 820 pt container with nothing playing, so Search Apple Music is the
     /// content column's first control.
     case duoWideEmpty
-    /// A side-by-side split. `AeroDJSplitExample` is `narrow`, `half` or `wide`.
+    /// A side-by-side split. `AeroDJSplitExample` is `narrow`, `half`, `wide`, `full`, or a
+    /// Duo-landscape slice (`duoLandscape320`, `duoLandscape410`, `duoLandscape500`).
     case splitView
     /// Folded phone container, then the unfolded Duo, in one launch. Playback, the
     /// scroll anchor and the selected station must survive the size-class change.
@@ -122,6 +123,8 @@ enum StudioCaptureScenario: String {
     /// its own navigation bar, a playing song and a break ready (the DJ-break pill). The rail, and
     /// after Collapse the pinned column, must keep Play/Skip and the scrubber inside it.
     case duoLandscape
+    /// #461 PR 1: Open-Duo Landscape (820 x 640) two-pane Station Tuner.
+    case duoLandscapeTune
     /// Build 51 (-Atlas): the same 820 × 640 pt container as a two-column split with the Stations
     /// sidebar open beside the player. The detail is regular width and ~500 pt wide: it keeps
     /// the rail (`FoldedColumnLayout.usesRailColumn`).
@@ -137,30 +140,42 @@ enum StudioCaptureScenario: String {
     case railDPortrait
     case railDPortraitSidebar
     case railDLandscapeSpread
+    /// #507 rest (-Nova): the L1 spread with the fold the system reports, margins included
+    /// (`RailDCaptureContainer.reportedFoldBand`, 352…416), instead of the centred band.
+    case railDLandscapeSpreadReportedFold
     case railDLandscapeCentred
     case railDLandscapeSidebar
     /// Echo (#558): the three landscape frames with the DJ on air (`breakReady` then
     /// `playbackStarted`, the pill's timer frozen as in `onAir`) and with the voice unavailable
     /// (the `speechFailed` caption, music playing). Debug-only extra shots, not required in CI.
+    /// #434: the open Duo upright with the DJ on air. The art hides and the orb takes its
+    /// frame, as on iPhone. The capture reports a flat hinge so the player takes the open-Duo
+    /// path the device takes (an iPad simulator reports none). -Nova
+    case railDPortraitOnAir
     case railDLandscapeSpreadOnAir
     case railDLandscapeCentredOnAir
     case railDLandscapeSidebarOnAir
     case railDLandscapeSpreadVoiceUnavailable
     case railDLandscapeCentredVoiceUnavailable
     case railDLandscapeSidebarVoiceUnavailable
+    /// #426 (-Sentinel): the "Shared with" review with a store whose backup exclusion never
+    /// verifies, so the include toggle shows the fail-closed alert. Debug-only shot, not required.
+    case sharedInboxSaveFailed
 
     /// The mockup D frames drawn in `RailDCaptureContainer`.
     var isRailDContainer: Bool {
         switch self {
         case .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
-             .railDLandscapeSpread, .railDLandscapeCentred, .railDLandscapeSidebar: true
+             .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
+             .railDLandscapeCentred, .railDLandscapeSidebar: true
         default: isRailDOnAir || isRailDVoiceUnavailable
         }
     }
 
     var isRailDOnAir: Bool {
         switch self {
-        case .railDLandscapeSpreadOnAir, .railDLandscapeCentredOnAir, .railDLandscapeSidebarOnAir: true
+        case .railDPortraitOnAir,
+             .railDLandscapeSpreadOnAir, .railDLandscapeCentredOnAir, .railDLandscapeSidebarOnAir: true
         default: false
         }
     }
@@ -176,6 +191,7 @@ enum StudioCaptureScenario: String {
     /// The mock frame an On Air or voice-unavailable variant is drawn in.
     var railDFrame: StudioCaptureScenario {
         switch self {
+        case .railDPortraitOnAir: .railDPortrait
         case .railDLandscapeSpreadOnAir, .railDLandscapeSpreadVoiceUnavailable: .railDLandscapeSpread
         case .railDLandscapeCentredOnAir, .railDLandscapeCentredVoiceUnavailable: .railDLandscapeCentred
         case .railDLandscapeSidebarOnAir, .railDLandscapeSidebarVoiceUnavailable: .railDLandscapeSidebar
@@ -198,15 +214,17 @@ enum StudioCaptureScenario: String {
             return PlaybackFixtures.stopped
         case .error:
             return PlaybackFixtures.recoverableError
-        case .duoWideReady, .duoWideSpeaking, .duoArrangement, .duoWideOnAir, .duoLandscape, .duoSidebar,
+        case .duoWideReady, .duoWideSpeaking, .duoArrangement, .duoWideOnAir, .duoLandscape, .duoLandscapeTune, .duoSidebar,
              .railDPhone, .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
-             .railDLandscapeSpread, .railDLandscapeCentred, .railDLandscapeSidebar:
+             .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
+             .railDLandscapeCentred, .railDLandscapeSidebar:
             // A playing song the listener can seek. The shared fixture leaves canSeek false,
             // which draws the scrubber as a non-interactive element.
             var playing = PlaybackFixtures.playing
             playing.canSeek = true
             return playing
-        case .railDLandscapeSpreadOnAir, .railDLandscapeCentredOnAir, .railDLandscapeSidebarOnAir:
+        case .railDPortraitOnAir,
+             .railDLandscapeSpreadOnAir, .railDLandscapeCentredOnAir, .railDLandscapeSidebarOnAir:
             var playing = PlaybackFixtures.playing
             playing.canSeek = true
             return playing
@@ -281,8 +299,10 @@ struct StudioCaptureView: View {
                 StationTapDuoContainer(dependencies: dependencies)
             } else if scenario == .duoWideReady || scenario == .duoWideEmpty || scenario == .duoWideSpeaking || scenario == .duoWideOnAir {
                 DuoWideCaptureContainer(scenario: scenario, studio: dependencies.studio)
-            } else if scenario == .duoLandscape || scenario == .duoSidebar {
+            } else if scenario == .duoLandscape || scenario == .duoLandscapeTune || scenario == .duoSidebar {
                 DuoOpenCaptureContainer(scenario: scenario, studio: dependencies.studio)
+            } else if scenario == .sharedInboxSaveFailed {
+                SharedInboxSaveFailedCapture()
             } else if scenario.isRailDContainer {
                 RailDCaptureContainer(scenario: scenario, studio: dependencies.studio)
             } else if scenario == .splitView {
@@ -367,11 +387,12 @@ struct StudioCaptureView: View {
                 await studio.connections.perform(.revoke, onSource: .calendar)
             case .playbackFailed:
                 studio.dj.send(.playbackFailed(afterTrack: 0))
-            case .breakReady, .duoWideReady, .duoArrangement, .duoLandscape, .duoSidebar,
+            case .breakReady, .duoWideReady, .duoArrangement, .duoLandscape, .duoLandscapeTune, .duoSidebar,
                  .railDPhone, .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
-                 .railDLandscapeSpread, .railDLandscapeCentred, .railDLandscapeSidebar:
+                 .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
+                 .railDLandscapeCentred, .railDLandscapeSidebar:
                 studio.dj.send(.breakReady(afterTrack: 0, includesBriefing: false, seconds: 30))
-            case .duoWideSpeaking, .onAir, .duoWideOnAir,
+            case .duoWideSpeaking, .onAir, .duoWideOnAir, .railDPortraitOnAir,
                  .railDLandscapeSpreadOnAir, .railDLandscapeCentredOnAir, .railDLandscapeSidebarOnAir:
                 // Freeze the pill's timer before it appears, so the PNG is deterministic.
                 StudioCaptureOnAir.frozenElapsed = StudioCaptureOnAir.capturedElapsed
@@ -410,6 +431,14 @@ struct StudioCaptureView: View {
                 captureRating = rating
             default:
                 break
+            }
+            // Build 54 (5), -Nova: the open-Duo device-window player shows the rating star, so
+            // the UI test can check it sits beside the title.
+            if captureRating == nil,
+               defaults.bool(forKey: RailDCaptureContainer.deviceWindowKey)
+                || chosen == .railDLandscapeSpreadReportedFold {
+                captureRating = await SongRatingController.fixture(songID: PlaybackFixtures.songs[0].id,
+                                                                    labelSeen: true)
             }
             if let segment = defaults.string(forKey: StudioCapture.segmentKey).flatMap(WorkspaceSegment.init) ?? scenario.segment {
                 StudioCaptureSegment.initial = segment
@@ -536,6 +565,9 @@ private struct DuoOpenCaptureContainer: View {
                         NavigationStack { player }
                     }
                     .navigationSplitViewStyle(.balanced)
+                } else if scenario == .duoLandscapeTune {
+                    TuneForm(studio: studio, onClose: {})
+                        .background(Color(.systemBackground))
                 } else {
                     NavigationStack { player }
                 }
@@ -768,6 +800,7 @@ private struct DuoContinuityCapture: View {
     @SceneStorage("aerodj.player.scrollAnchor") private var storedScrollAnchor = ""
     @SceneStorage("aerodj.continuity.station") private var continuityStation = ""
     @SceneStorage("aerodj.continuity.playback") private var continuityPlayback = ""
+    @SceneStorage("aerodj.continuity.anchorPhase") private var continuityAnchorPhase = ""
     @ObservedObject private var calls = PlaybackCallLog.shared
 
     private var containerSize: CGSize {
@@ -835,7 +868,10 @@ private struct DuoContinuityCapture: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("continuity.unfold")
             }
+            // The phase readout overlays the anchor readout, so the chrome's layout and
+            // the duo-continuity screenshots do not move.
             readout("continuity.anchor", storedScrollAnchor.isEmpty ? "none" : storedScrollAnchor)
+                .overlay { readout("continuity.anchorPhase", continuityAnchorPhase.isEmpty ? "none" : continuityAnchorPhase) }
             readout("continuity.station", continuityStation)
             readout("continuity.playback", continuityPlayback)
             readout("continuity.loads", "\(loads.count)")
@@ -1030,23 +1066,55 @@ private struct SplitViewCapture: View {
         return SplitViewLayout.sample(named: name)
     }
 
+    /// #574 review: `AeroDJSplitPre499Guard` draws the "before" shot with the old landscape
+    /// guard. Only the Duo-landscape slices use it.
+    private var pre499Guard: Bool {
+        UserDefaults.standard.bool(forKey: "AeroDJSplitPre499Guard")
+    }
+
+    private func isDuoLandscape(_ sample: SplitViewLayout.Sample) -> Bool {
+        SplitViewLayout.duoLandscapeSamples.contains(sample)
+    }
+
     var body: some View {
         if let sample {
             let measure = SplitMeasure(containerWidth: sample.width, containerHeight: sample.height,
                                        leading: sample.leading, trailing: sample.trailing)
+            let before = pre499Guard && isDuoLandscape(sample)
             ZStack {
                 Color(white: 0.14).ignoresSafeArea().accessibilityHidden(true)
-                splitScreen
-                    .environment(\.horizontalSizeClass, sample.hasRegularWidth ? .regular : .compact)
-                    .environment(\.splitMeasure, measure)
-                    .frame(width: CGFloat(sample.width), height: CGFloat(sample.height))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-                            .allowsHitTesting(false)
+                VStack(spacing: 8) {
+                    splitScreen
+                        .environment(\.splitPre499Guard, before)
+                        .environment(\.horizontalSizeClass, sample.hasRegularWidth ? .regular : .compact)
+                        .environment(\.splitMeasure, measure)
+                        // Before #499 the host did not adapt, and the system's own safe area
+                        // was the only inset. This container is the window, so that inset is
+                        // drawn here for the "before" shot only.
+                        .modifier(CaptureSystemInset(enabled: before, leading: sample.leading,
+                                                     trailing: sample.trailing))
+                        .frame(width: CGFloat(sample.width), height: CGFloat(sample.height))
+                        .overlay(alignment: .leading) {
+                            if isDuoLandscape(sample) { insetStrip(width: sample.leading) }
+                        }
+                        .overlay(alignment: .trailing) {
+                            if isDuoLandscape(sample) { insetStrip(width: sample.trailing) }
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("split.container")
+                    if isDuoLandscape(sample) {
+                        Text("\(Int(sample.width))×\(Int(sample.height)) · outer edge leading · "
+                             + (before ? "BEFORE (pre-#499 guard)" : "AFTER (#499, Rail D kept)"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .accessibilityIdentifier("split.captureCaption")
                     }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("split.container")
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             .overlay(alignment: .top) { switcher }
@@ -1086,6 +1154,18 @@ private struct SplitViewCapture: View {
                              studio: studio, isTestStation: true, timeSource: .fixture)
     }
 
+    /// Marks the window's inset on its side so the shot shows which edge is outer.
+    @ViewBuilder
+    private func insetStrip(width: Double) -> some View {
+        if width > 0.5 {
+            Rectangle()
+                .fill(Color.orange.opacity(0.28))
+                .frame(width: CGFloat(width))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
     private var switcher: some View {
         HStack(spacing: 8) {
             ForEach(SplitCaptureScreen.allCases) { item in
@@ -1108,6 +1188,29 @@ private struct SplitViewCapture: View {
         .padding(6)
         .background(.regularMaterial, in: Capsule())
         .padding(.top, 8)
+    }
+}
+
+/// The system safe area a pre-#499 window had: content inset on each side, with
+/// backgrounds that ignore the safe area still drawn under it.
+private struct CaptureSystemInset: ViewModifier {
+    var enabled: Bool
+    var leading: Double
+    var trailing: Double
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .safeAreaInset(edge: .leading, spacing: 0) {
+                    Color.clear.frame(width: CGFloat(leading)).allowsHitTesting(false).accessibilityHidden(true)
+                }
+                .safeAreaInset(edge: .trailing, spacing: 0) {
+                    Color.clear.frame(width: CGFloat(trailing)).allowsHitTesting(false).accessibilityHidden(true)
+                }
+        } else {
+            content
+        }
     }
 }
 

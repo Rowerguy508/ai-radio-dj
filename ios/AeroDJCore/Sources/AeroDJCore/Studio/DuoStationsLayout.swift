@@ -60,17 +60,29 @@ public enum StationsLayoutStyle: String, CaseIterable, Equatable, Sendable, Iden
 public enum DuoStationsLayout {
     // MARK: Gate
 
-    /// True only on the open Duo: compact width class and the same container test the player
-    /// uses for its Duo layout (`FoldedColumnLayout.controlPlacement == .duoHorizontal`), the
-    /// unfolded display upright (640 × 820) or sideways (820 × 640). Every iPhone (portrait or
-    /// landscape, Plus and Max included), the closed Duo and regular width are false, so they
-    /// keep today's Stations screen. Sizes are the whole container, safe area included.
+    /// True only on the open Duo: the same container test the player uses for its Duo layout
+    /// (`FoldedColumnLayout.controlPlacement == .duoHorizontal`), the unfolded display upright
+    /// (640 × 820) or sideways (820 × 640). Every iPhone (portrait or landscape, Plus and Max
+    /// included) and the closed Duo are false at either width class, so they keep today's
+    /// Stations screen. Sizes are the whole container, safe area included.
+    ///
+    /// Build 54 (owner: "I am not seeing any changes to the ui"): this used to need the compact
+    /// class, so an open Duo that reports regular width never drew these Stations. The width
+    /// class no longer gates it. Compact is exactly the old rule. Regular also needs the phone
+    /// idiom (`isPhoneIdiom`: only a foldable phone is ever this wide and tall) or a fold the
+    /// system reports (`hasFold`: a hinge sample or an active division from `FoldDivisionProbe`).
+    /// An iPad has neither, so every iPad window (full screen, Split View, Stage Manager) at
+    /// regular width keeps today's sidebar list. Size alone cannot tell them apart: an iPad
+    /// Split View slice (778 × 820, 790 × 834) is open-Duo sized. -Nova
     public static func usesOpenDuoStations(hasRegularWidth: Bool, containerWidth: Double,
-                                           containerHeight: Double) -> Bool {
-        guard !hasRegularWidth, containerWidth.isFinite, containerHeight.isFinite,
+                                           containerHeight: Double, hasFold: Bool = false,
+                                           isPhoneIdiom: Bool = false) -> Bool {
+        guard containerWidth.isFinite, containerHeight.isFinite,
               containerWidth > 0, containerHeight > 0 else { return false }
-        return FoldedColumnLayout.controlPlacement(containerWidth: containerWidth,
-                                                   containerHeight: containerHeight) == .duoHorizontal
+        guard FoldedColumnLayout.controlPlacement(containerWidth: containerWidth,
+                                                  containerHeight: containerHeight) == .duoHorizontal
+        else { return false }
+        return !hasRegularWidth || hasFold || isPhoneIdiom
     }
 
     // MARK: Geometry
@@ -117,29 +129,110 @@ public enum DuoStationsLayout {
     /// Gap above and below the rail glass (Rail D's closed screen: 8).
     public static var railVerticalInset: Double { RailDLayout.closedVerticalInset }
 
+    /// Build 54 (-Nova): on the device the status cluster (time, battery ring) is a column on
+    /// the trailing edge, a trailing safe-area inset (≈ 73 pt in the owner's @3x shots), and the
+    /// rail sat inside it, ≈ 90 pt from the window edge. The screen now spans the window's width
+    /// (`ignoresSafeArea` horizontally), so the rail is `RailDLayout.trailingInset` from the
+    /// window edge. Measured on physical Duo build 57 (`open-duo-player.png` `2853×2007` and
+    /// `closed-duo-stations.png` `1398×2034`): the status cluster (bed / time / battery ring /
+    /// Wi-Fi / dots) ends at ≈ 110 pt from the window top on open landscape (and ≈ 158 pt on
+    /// closed portrait, where the system toolbar starts at ≈ 172 pt). 124 pt clears the dots
+    /// with ≈ 14 pt breathing room in both orientations (-Nova).
+    public static let statusColumnClearance: Double = 124
+
+    /// Gap from the top of the safe area to the rail glass. `railVerticalInset` (8) with no
+    /// trailing unsafe column: every simulator capture and every window today, unchanged.
+    public static func railTopInset(trailingUnsafeWidth: Double) -> Double {
+        guard trailingUnsafeWidth.isFinite, trailingUnsafeWidth > 0.5 else { return railVerticalInset }
+        return max(railVerticalInset, statusColumnClearance)
+    }
+
+    /// Trailing inset for the closed-Duo Now Playing rail (`ClosedVerticalRail`).
+    /// On iPhone and every simulator capture (`trailingUnsafeWidth <= 0.5`), returns
+    /// `RailDLayout.trailingInset` (8 pt) so iPhone snapshots stay byte-identical.
+    /// On physical closed Duo (`trailingUnsafeWidth ≈ 84 pt`), centers the 56 pt rail
+    /// under the top-right status cluster (matching `closed-duo-stations.png`). -Nova
+    public static func closedRailTrailingInset(trailingUnsafeWidth: Double) -> Double {
+        guard trailingUnsafeWidth.isFinite, trailingUnsafeWidth > 0.5 else { return RailDLayout.trailingInset }
+        let centered = (trailingUnsafeWidth - RailDLayout.railWidth) / 2 + 6
+        return min(24, max(RailDLayout.trailingInset, centered))
+    }
+
+    /// Build 58 follow-up (-Nova): the window's trailing system inset (on the device, the status
+    /// column), read at the window root. The player's reader is laid out inside the safe area, so
+    /// its own trailing inset is 0 there. No device or orientation detection (owner): the trailing
+    /// inset when it is finite, more than half a point, and the leading inset is about 0 (#626:
+    /// an inset on both sides, as on iPhone landscape, is not a status column). Otherwise 0.
+    public static func trailingSystemInset(leading: Double, trailing: Double) -> Double {
+        guard leading.isFinite, trailing.isFinite, trailing > 0.5, leading <= 0.5 else { return 0 }
+        return trailing
+    }
+
     /// `foldMinX` / `foldMaxX`: a reported vertical division, if any. Otherwise the book pose
     /// keeps the centred `defaultFoldWidth` band clear anyway, so a flat open Duo never puts a
     /// tile under the hinge either.
+    ///
+    /// `leadingInset` (build 54, -Nova): the window's leading unsafe width. The screen spans the
+    /// window's width, so a status column on the leading edge (the Duo turned the other way)
+    /// moves the leading page in by that much. 0 everywhere today, which is the old geometry.
     public static func geometry(containerWidth: Double, containerHeight: Double,
-                                foldMinX: Double? = nil, foldMaxX: Double? = nil) -> Geometry {
+                                foldMinX: Double? = nil, foldMaxX: Double? = nil,
+                                leadingInset: Double = 0) -> Geometry {
         let width = max(0, containerWidth.isFinite ? containerWidth : 0)
         let height = max(0, containerHeight.isFinite ? containerHeight : 0)
+        let lead = leadingGutter + (leadingInset.isFinite ? max(0, leadingInset) : 0)
         let railMinX = max(0, width - RailDLayout.trailingInset - RailDLayout.railWidth)
         let railMaxX = max(0, width - RailDLayout.trailingInset)
         if width > height {
             var fold = Page(minX: (width - defaultFoldWidth) / 2, maxX: (width + defaultFoldWidth) / 2)
             if let foldMinX, let foldMaxX, foldMinX.isFinite, foldMaxX.isFinite,
-               foldMaxX >= foldMinX, foldMinX > leadingGutter, foldMaxX < railMinX {
+               foldMaxX >= foldMinX, foldMinX > lead, foldMaxX < railMinX {
                 fold = Page(minX: foldMinX, maxX: foldMaxX)
             }
-            let leading = Page(minX: leadingGutter, maxX: max(leadingGutter, fold.minX - foldGutter))
+            let leading = Page(minX: lead, maxX: max(lead, fold.minX - foldGutter))
             let trailingMin = fold.maxX + foldGutter
             let trailing = Page(minX: trailingMin, maxX: max(trailingMin, railMinX - bookRailGutter))
             return Geometry(pose: .book, pages: [leading, trailing], fold: fold,
                             railMinX: railMinX, railMaxX: railMaxX)
         }
-        let page = Page(minX: leadingGutter, maxX: max(leadingGutter, railMinX - portraitRailGutter))
+        let page = Page(minX: lead, maxX: max(lead, railMinX - portraitRailGutter))
         return Geometry(pose: .portrait, pages: [page], fold: nil, railMinX: railMinX, railMaxX: railMaxX)
+    }
+
+    /// #507 rest (-Nova): the narrowest book page that still holds a row of 44 pt targets, two
+    /// tile columns and the gap between them (104 pt). A narrower page is left empty.
+    public static var bookPageMinWidth: Double {
+        Double(tileColumns(pose: .book)) * StudioLayoutMetrics.touchTargetMin + tileGap
+    }
+
+    /// #507 rest (-Nova): the Stations pages around the fold the system reports, through the
+    /// player's gates (`FoldAwareness.bookPoseFold`). No book-pose fold (no reading, a closed or
+    /// fully open hinge, a horizontal laptop division, a phone-sized container) is exactly
+    /// `geometry(containerWidth:containerHeight:leadingInset:)`, today's centred band. A
+    /// reported fold gives `geometry` with that band, so a centred one draws the same pages as
+    /// before. A fold that leaves a page narrower than `bookPageMinWidth` leaves that page empty:
+    /// the other page is the only one (drawn as the upright single page) and `fold` stays set, so
+    /// no tile, row or header button is laid out on the crease. A band that reaches the rail is
+    /// not a fold this screen can avoid and keeps the centred band, as `geometry` does.
+    public static func bookGeometry(containerWidth: Double, containerHeight: Double,
+                                    hinge: FoldAwareness.HingeSample?, divisions: [FoldAwareness.Division],
+                                    leadingInset: Double = 0) -> Geometry {
+        let base = geometry(containerWidth: containerWidth, containerHeight: containerHeight,
+                            leadingInset: leadingInset)
+        guard base.pose == .book,
+              let division = FoldAwareness.bookPoseFold(containerWidth: containerWidth,
+                                                        containerHeight: containerHeight,
+                                                        hinge: hinge, divisions: divisions),
+              division.maxX < base.railMinX else { return base }
+        let width = max(0, containerWidth)
+        let fold = Page(minX: max(0, division.minX), maxX: min(width, division.maxX))
+        let lead = leadingGutter + (leadingInset.isFinite ? max(0, leadingInset) : 0)
+        let leading = Page(minX: lead, maxX: max(lead, fold.minX - foldGutter))
+        let trailingMin = max(lead, fold.maxX + foldGutter)
+        let trailing = Page(minX: trailingMin, maxX: max(trailingMin, base.railMinX - bookRailGutter))
+        let holds = [leading, trailing].filter { $0.width >= bookPageMinWidth }
+        return Geometry(pose: holds.count == 2 ? .book : .portrait, pages: holds, fold: fold,
+                        railMinX: base.railMinX, railMaxX: base.railMaxX)
     }
 
     // MARK: Content
@@ -180,6 +273,42 @@ public enum DuoStationsLayout {
         guard rows > 0, available.isFinite else { return minTileHeight }
         let fit = (available - tileGap * Double(rows - 1)) / Double(rows)
         return max(minTileHeight, fit.rounded(.down))
+    }
+
+    // MARK: A's grid at the window's bottom edge (build 56, 951 × 669 CI shots, -Nova)
+
+    /// A's header above the grid: the title row (52) and the subtitle line (40), as the mock.
+    public static let tileHeaderBlock: Double = 92
+    /// A's `.padding(6)` round the grid: room for the playing ring, which sits outside the tile.
+    public static let tileRingInset: Double = 6
+    /// Gap from the last tile row to the window's bottom edge: the side gutter (24), so the grid
+    /// has the same margin at the bottom as at the leading edge. Build 56 ran the second row to
+    /// 3 pt from the edge of the 951 × 669 window and the scroll view clipped it.
+    public static var tileGridBottomMargin: Double { leadingGutter }
+
+    /// A's tile height on a page `pageHeight` tall (the window less `railVerticalInset` above and
+    /// below, as `DuoStationsScreen` draws it) under a `headerBlock` header: `rows` rows from the
+    /// ring inset under the header down to `tileGridBottomMargin` above the window's bottom edge,
+    /// never under `minTileHeight`. 951 × 669 (page 653, header 92): 261, the rows end at 644 of
+    /// 669. 820 × 640: 247. Upright 640 × 820, three rows: 219.
+    public static func fittedTileHeight(pageHeight: Double, headerBlock: Double, rows: Int) -> Double {
+        guard pageHeight.isFinite, headerBlock.isFinite else { return minTileHeight }
+        let below = max(0, tileGridBottomMargin - railVerticalInset)
+        return tileHeight(available: pageHeight - headerBlock - tileRingInset - below, rows: rows)
+    }
+
+    /// The grid's padding under its ring inset, inside the scroll view: the page ends
+    /// `railVerticalInset` above the window's bottom edge, so a grid scrolled to its end also
+    /// keeps `tileGridBottomMargin` under the last row (8 + 6 + 10 = 24).
+    public static var tileGridBottomPadding: Double {
+        max(0, tileGridBottomMargin - railVerticalInset - tileRingInset)
+    }
+
+    /// The last row's bottom edge in window points: the page's top inset, the header, the ring
+    /// inset and `rows` rows with `tileGap` between them.
+    public static func lastTileRowMaxY(headerBlock: Double, tileHeight: Double, rows: Int) -> Double {
+        let count = Double(max(0, rows))
+        return railVerticalInset + headerBlock + tileRingInset + tileHeight * count + tileGap * max(0, count - 1)
     }
 
     // MARK: Daytime / After dark (B)
@@ -313,7 +442,8 @@ public enum DuoStationsLayout {
 
     public static func morePanelFrame(_ geometry: Geometry, containerWidth: Double) -> (width: Double, trailingGap: Double) {
         let trailingGap = max(0, containerWidth - geometry.railMinX + morePanelGap)
-        let pageMinX = geometry.pages.last?.minX ?? 0
+        // #507 rest: never leading of the fold, even when the leading page is the only one.
+        let pageMinX = max(geometry.pages.last?.minX ?? 0, geometry.fold.map { $0.maxX + foldGutter } ?? 0)
         let width = max(RailDLayout.controlSize, geometry.railMinX - morePanelGap - pageMinX)
         return (width, trailingGap)
     }
@@ -322,4 +452,23 @@ public enum DuoStationsLayout {
     public static var thumbnailSide: Double { RailDLayout.controlSize }
     public static let thumbnailArtSide: Double = 38
     public static let thumbnailArtRadius: Double = 12
+}
+
+/// Build 54 (Orion, -Nova): the hardware-model signal behind the app's `DeviceIdiom`. A device
+/// whose model identifier starts with "iPhone" counts as a phone even if it reports the pad
+/// idiom (the open Duo at the regular width class). Pure, so Linux tests it. The identifier is a
+/// hardware model string ("iPhone17,3"), not personal data.
+public enum DeviceModel {
+    /// "iPhone17,3" true; "iPad14,8", "arm64", "x86_64" and "" false.
+    public static func isPhoneModel(identifier: String) -> Bool {
+        identifier.hasPrefix("iPhone")
+    }
+
+    /// The simulator's `utsname.machine` is the host CPU ("arm64", "x86_64"), so there the
+    /// simulated model (`SIMULATOR_MODEL_IDENTIFIER`) is the identifier. On a device, `machine`.
+    public static func resolvedIdentifier(machine: String, simulatorModel: String?) -> String {
+        let hostCPUs: Set<String> = ["arm64", "x86_64", "i386"]
+        guard hostCPUs.contains(machine), let simulatorModel, !simulatorModel.isEmpty else { return machine }
+        return simulatorModel
+    }
 }

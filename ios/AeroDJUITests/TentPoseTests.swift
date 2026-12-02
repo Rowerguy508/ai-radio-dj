@@ -26,7 +26,7 @@ final class TentPoseTests: XCTestCase {
         if holdControls { app.launchArguments += ["-AeroDJTentHoldControls", "YES"] }
         if reduceMotion { app.launchArguments += ["-AeroDJReduceMotion", "YES"] }
         XCUIDevice.shared.orientation = .landscapeLeft
-        app.launch()
+        app.launchUntilAccessible(readyIdentifiers: ["capture.tentContainer", "capture.failed"], in: self)
         let loading = app.descendants(matching: .any)["capture.loading"]
         let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: loading)
         XCTAssertEqual(XCTWaiter().wait(for: [done], timeout: 20), .completed, "capture still loading\n\(app.debugDescription)")
@@ -82,7 +82,7 @@ final class TentPoseTests: XCTestCase {
 
         // No buttons on the face until it is touched; the lower half takes no touch.
         XCTAssertTrue(app.buttons["tent.showControls"].waitForExistence(timeout: 5))
-        XCTAssertGreaterThanOrEqual(app.buttons["tent.showControls"].frame.height, 44)
+        assertAtLeastPoints(app.buttons["tent.showControls"].frame.height, 44)
         XCTAssertFalse(app.buttons["tent.playPause"].exists, "transport hidden until a tap")
         XCTAssertFalse(any["tent.stationDial"].exists, "dial hidden until a tap")
         for button in app.buttons.allElementsBoundByIndex where button.identifier.hasPrefix("tent.") {
@@ -90,9 +90,11 @@ final class TentPoseTests: XCTestCase {
         }
         save(app, "duo-tent")
 
-        // One tap brings the controls up.
+        // One tap brings the controls up. The wait is 10 s, not 3 s: hosted Macs take about 4 s
+        // per exists check, so a 3 s wait could expire before the first poll (#602 run 45337381163).
         app.buttons["tent.showControls"].tap()
-        XCTAssertTrue(app.buttons["tent.playPause"].waitForExistence(timeout: 3), "a tap shows the transport")
+        XCTAssertTrue(app.buttons["tent.playPause"].waitForExistence(timeout: 10),
+                      "a tap shows the transport\n\(app.debugDescription)")
     }
 
     @MainActor
@@ -108,8 +110,8 @@ final class TentPoseTests: XCTestCase {
                                 ("queue", app.buttons["tent.queue"]), ("tune", app.buttons["tent.tune"]),
                                 ("back", app.buttons["tent.back"])] {
             XCTAssertTrue(element.waitForExistence(timeout: 5), "\(name) missing\n\(app.debugDescription)")
-            XCTAssertGreaterThanOrEqual(element.frame.width, 44, "\(name) \(element.frame)")
-            XCTAssertGreaterThanOrEqual(element.frame.height, 44, "\(name) \(element.frame)")
+            assertAtLeastPoints(element.frame.width, 44, "\(name) \(element.frame)")
+            assertAtLeastPoints(element.frame.height, 44, "\(name) \(element.frame)")
             XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(element.frame), "\(name) left the container")
             XCTAssertLessThan(element.frame.maxY, box.minY + 306, "\(name) is on the face, not the back half")
         }

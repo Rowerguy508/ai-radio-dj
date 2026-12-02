@@ -22,14 +22,15 @@ final class StudioScreenTests: XCTestCase {
                         restoreStationID: String? = nil,
                         musicAuthStatus: String? = nil,
                         orientation: UIDeviceOrientation = .portrait,
-                        splitExample: String? = nil) -> XCUIApplication {
+                        splitExample: String? = nil, splitPre499Guard: Bool = false) -> XCUIApplication {
         // Probe the layout before this test's own launch: the probe launches and terminates
         // its own app, so it must never run while the test's app is up.
         _ = isOpenLayout
         return startApp(segment: segment, scenario: scenario, largeText: largeText, dark: dark,
                         contentSize: contentSize, reduceMotion: reduceMotion,
                         restoreStationID: restoreStationID, musicAuthStatus: musicAuthStatus,
-                        orientation: orientation, splitExample: splitExample)
+                        orientation: orientation, splitExample: splitExample,
+                        splitPre499Guard: splitPre499Guard)
     }
 
     @MainActor
@@ -38,7 +39,7 @@ final class StudioScreenTests: XCTestCase {
                           restoreStationID: String? = nil,
                           musicAuthStatus: String? = nil,
                           orientation: UIDeviceOrientation = .portrait,
-                          splitExample: String? = nil) -> XCUIApplication {
+                          splitExample: String? = nil, splitPre499Guard: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES",
                                "-AeroDJResetContinuity", "YES"]
@@ -61,11 +62,19 @@ final class StudioScreenTests: XCTestCase {
         if let splitExample {
             app.launchArguments += ["-AeroDJSplitExample", splitExample]
         }
+        // DEBUG capture only (#574 review): the "before" shot uses the pre-#499 guard.
+        if splitPre499Guard {
+            app.launchArguments += ["-AeroDJSplitPre499Guard", "YES"]
+        }
         XCUIDevice.shared.orientation = orientation
-        app.launch()
+        let scenarioName = scenario ?? "playing"
+        app.launchUntilAccessible(readyIdentifiers: Self.accessibleIdentifiers(for: scenarioName), in: self)
+        // Fail by name before the loading/shell waits, so a capture.failed ready-hit
+        // is not reported as a 20 s missing-shell or still-loading timeout.
+        let failed = app.descendants(matching: .any)["capture.failed"]
+        if failed.exists { XCTFail(failed.label) }
         // The capture view loads the station before rendering. Never screenshot on a timer:
         // wait for loading to end, and fail by name if the capture could not set up.
-        let scenarioName = scenario ?? "playing"
         if scenarioName == "shell" {
             // Shell replaces capture.loading with capture.shell once auth is settled.
             // Waiting on the positive ready marker avoids a stale ProgressView match on iPad.
@@ -78,9 +87,42 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertEqual(XCTWaiter().wait(for: [done], timeout: 20), .completed,
                            "Studio capture still loading after 20 s (scenario \(scenarioName))\n\(visibleIdentifiers(app))\n\(app.debugDescription)")
         }
-        let failed = app.descendants(matching: .any)["capture.failed"]
-        if failed.exists { XCTFail(failed.label) }
         return app
+    }
+
+    /// Identifiers #655's launch helper can wait for after this scenario has loaded.
+    /// PlayingScreen is `layout.compact`, `layout.studio`, or `layout.studioStacked` depending
+    /// on the window and Dynamic Type, so those three are tried as an any-of.
+    /// Every list includes `capture.failed` so a failed capture is ready immediately and
+    /// the existing `capture.failed` check can fail by name, instead of a 30 s probe timeout.
+    private static func accessibleIdentifiers(for scenario: String) -> [String] {
+        let ready: [String]
+        switch scenario {
+        case "shell", "stationTap":
+            ready = ["capture.shell"]
+        case "stationTapDuo", "duoWideReady", "duoWideEmpty", "duoWideSpeaking",
+             "duoWideOnAir", "duoArrangement":
+            ready = ["capture.duoContainer"]
+        case "duoLandscape", "duoLandscapeTune", "duoSidebar":
+            ready = ["capture.duoOpenContainer"]
+        case "duoTent":
+            ready = ["capture.tentContainer"]
+        case "duoContinuity":
+            ready = ["continuity.container"]
+        case "stations":
+            ready = ["split.sidebar"]
+        case "splitView":
+            ready = ["split.container"]
+        case "resize", "resizeTune":
+            ready = ["layout.compact"]
+        default:
+            if scenario.hasPrefix("railD") {
+                ready = ["capture.railDContainer"]
+            } else {
+                ready = ["layout.compact", "layout.studio", "layout.studioStacked"]
+            }
+        }
+        return ready + ["capture.failed"]
     }
 
     /// Which layout this simulator's window gets, read from the app itself rather than the
@@ -100,7 +142,7 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(either.waitForExistence(timeout: 15),
                       "Neither layout.studio nor layout.compact appeared\n\(visibleIdentifiers(app))")
         let open = any["layout.studio"].exists || any["folded.systemBar"].waitForExistence(timeout: 5)
-        app.terminate()
+        app.terminateIfRunning()
         Self.probedOpenLayout = open
         return open
     }
@@ -329,7 +371,7 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertEqual(app.buttons["transport.playPause"].exists, c.transport, c.scenario)
             if c.scenario == "denied" { XCTAssertTrue(app.buttons["Open Settings"].exists) }
             save(app, "closed-state-\(c.scenario)")
-            app.terminate()
+            app.terminateIfRunning()
         }
     }
 
@@ -444,7 +486,7 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertEqual(app.buttons["transport.playPause"].exists, c.transport, c.scenario)
             if c.scenario == "denied" { XCTAssertTrue(app.buttons["Open Settings"].exists) }
             save(app, "\(prefix)-\(c.scenario)-dark")
-            app.terminate()
+            app.terminateIfRunning()
         }
     }
 
@@ -484,7 +526,7 @@ final class StudioScreenTests: XCTestCase {
         let trackFrame = try XCTUnwrap(settledFrame(of: track, "track column"))
         let contentFrame = try XCTUnwrap(settledFrame(of: content, "content column"))
         let barFrame = try XCTUnwrap(settledFrame(of: bar, "system bar") {
-            $0.width >= 44 && $0.width <= 80
+            $0.width >= 44 - framePointNoise && $0.width <= 80
         }, "system bar never settled: \(bar.frame)")
         let foldFrame = try XCTUnwrap(settledFrame(of: fold, "fold"))
 
@@ -526,8 +568,8 @@ final class StudioScreenTests: XCTestCase {
                                 ("queue", queue), ("sleep", sleep), ("dot", dot)] {
             XCTAssertGreaterThanOrEqual(element.frame.midX, barFrame.minX - 4, "\(name) left the symbol bar: \(frames)")
             XCTAssertLessThanOrEqual(element.frame.midX, barFrame.maxX + 4, "\(name) left the symbol bar: \(frames)")
-            XCTAssertGreaterThanOrEqual(element.frame.width, 44, "\(name) is under 44 pt wide: \(frames)")
-            XCTAssertGreaterThanOrEqual(element.frame.height, 44, "\(name) is under 44 pt tall: \(frames)")
+            assertAtLeastPoints(element.frame.width, 44, "\(name) is under 44 pt wide: \(frames)")
+            assertAtLeastPoints(element.frame.height, 44, "\(name) is under 44 pt tall: \(frames)")
             XCTAssertFalse(contentFrame.insetBy(dx: -1, dy: -1).contains(element.frame),
                            "\(name) is still in the content column: \(frames)")
         }
@@ -537,8 +579,8 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertGreaterThan(scrubber.frame.height, scrubber.frame.width, "D: the scrubber is vertical: \(frames)")
         XCTAssertGreaterThan(scrubber.frame.minY, sleep.frame.maxY, "D: the bar sits under Sleep: \(frames)")
         XCTAssertLessThan(scrubber.frame.maxY, dot.frame.minY + 1, "D: the bar sits above the live dot: \(frames)")
-        XCTAssertGreaterThanOrEqual(play.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(collapse.frame.height, 44)
+        assertAtLeastPoints(play.frame.width, 44)
+        assertAtLeastPoints(collapse.frame.height, 44)
         XCTAssertGreaterThanOrEqual(more.frame.minY, barFrame.minY + 40, "chrome starts below the status clearance")
         let dial = any["duo.stationDial"]
         let late = app.buttons["duo.station.late-night"]
@@ -550,7 +592,7 @@ final class StudioScreenTests: XCTestCase {
         let tune = app.buttons["transport.tune"]
         XCTAssertTrue(tune.waitForExistence(timeout: 5), "Tune stays in More\n\(app.debugDescription)")
         XCTAssertTrue(tune.isHittable, "Tune in More is not hittable")
-        XCTAssertGreaterThanOrEqual(tune.frame.height, 44, "Tune in More is under 44 pt")
+        assertAtLeastPoints(tune.frame.height, 44, "Tune in More is under 44 pt")
         assertMoreMenuInsideWindow(app)
         // A tap on the artwork column closes it without tuning.
         track.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
@@ -560,8 +602,10 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(timeline.waitForExistence(timeout: 5), "up-next timeline missing\n\(app.debugDescription)")
         XCTAssertGreaterThanOrEqual(timeline.frame.midX, contentFrame.minX - 4, "timeline stays in the content column")
         XCTAssertLessThanOrEqual(timeline.frame.midX, contentFrame.maxX + 4, "timeline stays in the content column")
-        XCTAssertTrue(timeline.label.contains("Morning Light"))
-        XCTAssertTrue(timeline.label.contains("DJ break after this song"))
+        // Build 58 (-Nova): Up Next lists only upcoming songs, never duplicating the
+        // currently playing track or the DJ break pill already shown above it.
+        XCTAssertFalse(timeline.label.contains("Morning Light"))
+        XCTAssertFalse(timeline.label.contains("DJ break after this song"))
         XCTAssertTrue(timeline.label.contains("Slow Burn"))
         timeline.tap()
         XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5), "tapping the timeline opens the queue")
@@ -578,6 +622,9 @@ final class StudioScreenTests: XCTestCase {
     /// container (compact) and unfolds to the 640×820 Duo (regular), which since #542 is the
     /// 2.0 rail layout. Playback, the selected station, the stored scroll anchor and the load
     /// count stay. Row 4 on screen is checked while folded; unfolded, row 4 must exist.
+    /// The stored-anchor readout is a predicate wait, not a delay: `ScrollAnchorMachine`
+    /// holds the id until the new scroller adopts it or the user scrolls, with no
+    /// main-queue turn. Unfold in this capture also disables the 0.45s animation.
     @MainActor
     func testOpeningThePhoneKeepsPlaybackScrollAndStation() throws {
         try XCTSkipUnless(isOpenLayout, "The unfolded 640 × 820 pt container needs an iPad-size simulator window")
@@ -601,9 +648,9 @@ final class StudioScreenTests: XCTestCase {
         let scrollTo = app.buttons["continuity.scrollToRow"]
         XCTAssertTrue(unfold.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(scrollTo.waitForExistence(timeout: 5))
-        XCTAssertGreaterThanOrEqual(unfold.frame.width, 44 - 0.01)
-        XCTAssertGreaterThanOrEqual(unfold.frame.height, 44 - 0.01)
-        XCTAssertGreaterThanOrEqual(scrollTo.frame.height, 44 - 0.01)
+        assertAtLeastPoints(unfold.frame.width, 44)
+        assertAtLeastPoints(unfold.frame.height, 44)
+        assertAtLeastPoints(scrollTo.frame.height, 44)
 
         let container = any["continuity.container"]
         XCTAssertTrue(container.waitForExistence(timeout: 5))
@@ -653,6 +700,11 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(any["continuity.scroller"].waitForExistence(timeout: 5),
                       "the rail layout has no continuity scroller\n\(app.debugDescription)")
         XCTAssertTrue(row.waitForExistence(timeout: 5), "row 4 is missing from the rail layout")
+        // #578 (-Nova): the stored id surviving is not enough. The unfolded shot on run
+        // 45339925855 showed rows 0-1 under the hero, so the rail column must scroll row 4 on.
+        let rowBack = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: row)
+        XCTAssertEqual(XCTWaiter().wait(for: [rowBack], timeout: 5), .completed,
+                       "row 4 is not on screen after unfolding: \(row.frame)\n\(app.debugDescription)")
         XCTAssertEqual(readout(app, "continuity.station"), "morning-calm")
         XCTAssertTrue(any["station.title"].label.contains("Morning Calm"))
         XCTAssertEqual(readout(app, "continuity.playback"), playback)
@@ -660,6 +712,66 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertEqual(readout(app, "continuity.loads"), loads, "opening the phone reloaded")
         assertCallsStayZero(app, "opening the phone must not search or play")
         save(app, "duo-continuity-unfolded")
+    }
+
+    /// Atlas on 42a53bc6: once the rebuilt scroller holds the stored id, a real swipe must
+    /// release the guard and be stored, whether or not a drag gesture fires. iOS 18+ reads
+    /// `onScrollPhaseChange`, iOS 17 the drag, and a move to another id releases on any OS.
+    /// Unfold with row 4 stored, wait until the guard holds it (adopted, or armed if the
+    /// scroller has not echoed it yet), swipe the rail's scroller, and the stored-anchor
+    /// readout must leave row 4. Predicate waits only, no delay.
+    @MainActor
+    func testASwipeAfterUnfoldingReleasesTheHeldScrollAnchor() throws {
+        try XCTSkipUnless(isOpenLayout, "The unfolded 640 × 820 pt container needs an iPad-size simulator window")
+        let app = launch(scenario: "duoContinuity")
+        let any = app.descendants(matching: .any)
+        XCTAssertTrue(any["layout.compact"].waitForExistence(timeout: 15), app.debugDescription)
+        let unfold = app.buttons["continuity.unfold"]
+        let scrollTo = app.buttons["continuity.scrollToRow"]
+        XCTAssertTrue(unfold.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(scrollTo.waitForExistence(timeout: 5))
+        scrollTo.tap()
+        let anchor = any["continuity.anchor"]
+        let phase = any["continuity.anchorPhase"]
+        XCTAssertTrue(phase.waitForExistence(timeout: 5), "anchor phase readout missing\n\(app.debugDescription)")
+        let stored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "continuity.row.4"),
+                                               object: anchor)
+        XCTAssertEqual(XCTWaiter().wait(for: [stored], timeout: 5), .completed,
+                       "row 4 was not stored: \(anchor.label)")
+
+        unfold.tap()
+        XCTAssertTrue(any["folded.trackColumn"].waitForExistence(timeout: 10),
+                      "the unfolded Duo is the rail layout\n\(app.debugDescription)")
+        // The id lands on the ScrollView and on a wrapping Other, so `any` matches twice
+        // and a swipe needs one element: query the scroll view itself.
+        let scroller = app.scrollViews["continuity.scroller"].firstMatch
+        XCTAssertTrue(scroller.waitForExistence(timeout: 5),
+                      "the rail layout has no continuity scroller\n\(app.debugDescription)")
+        // The fold arms the guard for the new scroller; adoption is the scroller echoing row 4.
+        let holding = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label IN %@", ["armed", "adopted"]),
+                                                object: phase)
+        XCTAssertEqual(XCTWaiter().wait(for: [holding], timeout: 5), .completed,
+                       "the guard is not holding row 4 after the fold: \(phase.label)")
+        let adopted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "adopted"), object: phase)
+        let adoptedResult = XCTWaiter().wait(for: [adopted], timeout: 5)
+        XCTContext.runActivity(named: "guard phase before the swipe: \(phase.label) (\(adoptedResult.rawValue))") { _ in }
+        XCTAssertEqual(anchor.label, "continuity.row.4", "the fold lost the stored anchor")
+
+        // Row 4 sits near the end of the rail column, so swipe toward the top: that
+        // always moves the top id, whatever the clamp at the bottom.
+        // At the top edge the scroll position can report no id, so the swipe may store
+        // none: that is the user's scroll kept, not dropped. Dropped means row 4 stays.
+        scroller.swipeDown()
+        let moved = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label != %@", "continuity.row.4"),
+            object: anchor)
+        XCTAssertEqual(XCTWaiter().wait(for: [moved], timeout: 5), .completed,
+                       "a swipe after the fold was dropped; anchor \(anchor.label), phase \(phase.label)")
+        let released = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "released"),
+                                                 object: phase)
+        XCTAssertEqual(XCTWaiter().wait(for: [released], timeout: 5), .completed,
+                       "the guard did not release after the swipe: \(phase.label)")
+        assertCallsStayZero(app, "scrolling the player must not search or play")
     }
 
     @MainActor
@@ -689,7 +801,7 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertTrue(dot.waitForExistence(timeout: 15), "\(scenario) live dot missing\n\(app.debugDescription)")
             XCTAssertEqual(dot.value as? String, "Off", "\(scenario) lit the dot: \(dot.label)")
             XCTAssertFalse(dot.label.localizedCaseInsensitiveContains("on air"), "\(scenario) \(dot.label)")
-            app.terminate()
+            app.terminateIfRunning()
         }
         let app = launch(scenario: "duoWideSpeaking")
         let any = app.descendants(matching: .any)
@@ -709,10 +821,10 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(skip.waitForExistence(timeout: 5), "skip missing from the speaking rail")
         XCTAssertGreaterThanOrEqual(play.frame.midX, barFrame.minX - 4, "play left the rail")
         XCTAssertGreaterThanOrEqual(skip.frame.midX, barFrame.minX - 4, "skip left the rail")
-        XCTAssertGreaterThanOrEqual(play.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(play.frame.height, 44)
-        XCTAssertGreaterThanOrEqual(skip.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(skip.frame.height, 44)
+        assertAtLeastPoints(play.frame.width, 44)
+        assertAtLeastPoints(play.frame.height, 44)
+        assertAtLeastPoints(skip.frame.width, 44)
+        assertAtLeastPoints(skip.frame.height, 44)
         if let content = settledFrame(of: any["folded.contentColumn"], "content column") {
             XCTAssertFalse(content.insetBy(dx: -1, dy: -1).contains(play.frame),
                            "play is still in the content column")
@@ -734,7 +846,7 @@ final class StudioScreenTests: XCTestCase {
         let app = launch(scenario: "duoWideSpeaking", largeText: true)
         let more = app.buttons["folded.more"]
         XCTAssertTrue(more.waitForExistence(timeout: 15), "More missing at large text\n\(app.debugDescription)")
-        XCTAssertGreaterThanOrEqual(more.frame.height, 44)
+        assertAtLeastPoints(more.frame.height, 44)
         more.tap()
         assertMoreMenuInsideWindow(app)
     }
@@ -749,8 +861,8 @@ final class StudioScreenTests: XCTestCase {
         let collapse = app.buttons["folded.collapse"]
         XCTAssertTrue(collapse.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(collapse.isHittable)
-        XCTAssertGreaterThanOrEqual(collapse.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(collapse.frame.height, 44)
+        assertAtLeastPoints(collapse.frame.width, 44)
+        assertAtLeastPoints(collapse.frame.height, 44)
         collapse.tap()
         let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: bar)
         XCTAssertEqual(XCTWaiter().wait(for: [gone], timeout: 5), .completed,
@@ -839,8 +951,8 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertFalse(rows.isEmpty, "More menu has no visible rows\n\(app.debugDescription)",
                        file: file, line: line)
         for row in rows {
-            XCTAssertGreaterThanOrEqual(row.frame.height, 44, "\(row.identifier) is under 44 pt",
-                                        file: file, line: line)
+            assertAtLeastPoints(row.frame.height, 44, "\(row.identifier) is under 44 pt",
+                                file: file, line: line)
             XCTAssertTrue(window.contains(row.frame),
                           "\(row.identifier) left the window \(row.frame) vs \(window)",
                           file: file, line: line)
@@ -923,8 +1035,8 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(frame), "\(name) is outside the container: \(detail)",
                           file: file, line: line)
             if name != "scrubber" {
-                XCTAssertGreaterThanOrEqual(frame.width, 44, "\(name) under 44 pt wide: \(detail)", file: file, line: line)
-                XCTAssertGreaterThanOrEqual(frame.height, 44, "\(name) under 44 pt tall: \(detail)", file: file, line: line)
+                assertAtLeastPoints(frame.width, 44, "\(name) under 44 pt wide: \(detail)", file: file, line: line)
+                assertAtLeastPoints(frame.height, 44, "\(name) under 44 pt tall: \(detail)", file: file, line: line)
             }
         }
     }
@@ -978,15 +1090,57 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(expand.waitForExistence(timeout: 5), "no way back to the rail\n\(app.debugDescription)")
         guard let expandFrame = settledFrame(of: expand, "Show rail") else { return }
         XCTAssertTrue(expand.isHittable)
-        XCTAssertGreaterThanOrEqual(expandFrame.width, 44, "Show rail is under 44 pt wide: \(expandFrame)")
-        XCTAssertGreaterThanOrEqual(expandFrame.height, 44, "Show rail is under 44 pt tall: \(expandFrame)")
+        assertAtLeastPoints(expandFrame.width, 44, "Show rail is under 44 pt wide: \(expandFrame)")
+        assertAtLeastPoints(expandFrame.height, 44, "Show rail is under 44 pt tall: \(expandFrame)")
         XCTAssertLessThan(expandFrame.midY, box.minY + box.height / 3, "Show rail is not in the top header row: \(expandFrame)")
         XCTAssertGreaterThan(expandFrame.midX, box.midX, "Show rail is not on the trailing side: \(expandFrame)")
         save(app, "open-rail-collapsed-landscape")
 
         expand.tap()
         XCTAssertTrue(bar.waitForExistence(timeout: 5), "Show rail did not bring the rail back\n\(app.debugDescription)")
-        app.terminate()
+        app.terminateIfRunning()
+    }
+
+    /// #461 PR 1 (-Nova): Open-Duo Landscape (820 x 640) Station Tuner renders two scrollable panes
+    /// (Sound left, DJ + Briefings + Recipes right) with a 32 pt center gutter straddling the
+    /// device midpoint (x = 410 pt) and a 56 pt trailing rail holding Close and Save (>= 44 pt).
+    @MainActor
+    func testDuoLandscapeStationTunerTwoPane() throws {
+        try XCTSkipUnless(isOpenLayout, "The 820 × 640 pt container needs an iPad-size simulator window")
+        let app = launch(scenario: "duoLandscapeTune")
+        let any = app.descendants(matching: .any)
+        guard let (_, box) = openDuoContainer(app) else { return }
+
+        // The "tune.twoPane" HStack fills the 820 x 640 container, so the accessibility tree folds it
+        // into capture.duoOpenContainer (run 45380997049). The DJ pane only renders in two-pane mode,
+        // so wait on it instead.
+        XCTAssertTrue(app.scrollViews["tune.pane.dj"].waitForExistence(timeout: 15), app.debugDescription)
+        let soundPane = app.scrollViews["tune.form"]
+        let djPane = app.scrollViews["tune.pane.dj"]
+        let rail = any["tune.rail"]
+        let closeButton = app.buttons["tune.rail.close"]
+        let saveButton = app.buttons["tune.rail.save"]
+
+        XCTAssertTrue(soundPane.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(djPane.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(rail.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(closeButton.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(saveButton.waitForExistence(timeout: 5), app.debugDescription)
+
+        // Gutter straddles the container midpoint (x = 410 pt on 820 pt wide Duo landscape).
+        let midX = box.midX
+        XCTAssertLessThanOrEqual(soundPane.frame.maxX, midX - 14,
+                                 "Sound pane crossed the fold gutter: maxX=\(soundPane.frame.maxX), midX=\(midX)")
+        XCTAssertGreaterThanOrEqual(djPane.frame.minX, midX + 14,
+                                    "DJ pane crossed the fold gutter: minX=\(djPane.frame.minX), midX=\(midX)")
+
+        // Touch target floor (>= 44 x 44 pt) on rail actions.
+        XCTAssertGreaterThanOrEqual(closeButton.frame.width, 43.5)
+        XCTAssertGreaterThanOrEqual(closeButton.frame.height, 43.5)
+        XCTAssertGreaterThanOrEqual(saveButton.frame.width, 43.5)
+        XCTAssertGreaterThanOrEqual(saveButton.frame.height, 43.5)
+
+        save(app, "duo-landscape-tuner")
     }
 
     /// Build 51 issue 2: with the Stations sidebar open the player fell back to the old centred
@@ -1012,7 +1166,7 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(barFrame.minX, sidebarFrame.maxX - 1, "the rail overlaps the sidebar")
         }
         save(app, "open-sidebar-rail")
-        app.terminate()
+        app.terminateIfRunning()
     }
 
     /// 640 × 820, nothing playing and playing. Every control in the content column is
@@ -1085,13 +1239,13 @@ final class StudioScreenTests: XCTestCase {
                 XCTAssertTrue(element.isHittable, "\(name) is not hittable in the rail: \(scenario) \(frame)")
                 XCTAssertGreaterThanOrEqual(frame.midX, barFrame.minX - 4, "\(name) left the rail in \(scenario)")
                 XCTAssertLessThanOrEqual(frame.midX, barFrame.maxX + 4, "\(name) left the rail in \(scenario)")
-                XCTAssertGreaterThanOrEqual(frame.width, 44, "\(name) is under 44 pt wide in \(scenario)")
-                XCTAssertGreaterThanOrEqual(frame.height, 44, "\(name) is under 44 pt tall in \(scenario)")
+                assertAtLeastPoints(frame.width, 44, "\(name) is under 44 pt wide in \(scenario)")
+                assertAtLeastPoints(frame.height, 44, "\(name) is under 44 pt tall in \(scenario)")
                 XCTAssertFalse(columnFrame.insetBy(dx: -1, dy: -1).contains(frame),
                                "\(name) is still in the content column in \(scenario)")
             }
         }
-        app.terminate()
+        app.terminateIfRunning()
     }
 
     /// The column id names one container. More than one match means the id was copied onto its controls.
@@ -1546,7 +1700,7 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertFalse(closedMenuItem(plain, "nowPlaying.rating", labelPrefix: "Rate song").exists,
                            "no rating controller, no ⋯ rating row")
         }
-        plain.terminate()
+        plain.terminateIfRunning()
 
         let app = launch(scenario: "ratingFirstTime")
         if !isOpenLayout {
@@ -1560,9 +1714,8 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(button.waitForExistence(timeout: 10), "rating button:\n\(app.debugDescription)")
         XCTAssertTrue(button.label.contains("not rated"), button.label)
         XCTAssertTrue(button.isHittable)
-        // Simulators report sub-point float noise (43.99999999999994 on iPhone Air), so allow 0.01 pt.
-        XCTAssertGreaterThanOrEqual(button.frame.width, 44 - 0.01, "44 pt tap target")
-        XCTAssertGreaterThanOrEqual(button.frame.height, 44 - 0.01, "44 pt tap target")
+        assertAtLeastPoints(button.frame.width, 44, "44 pt tap target")
+        assertAtLeastPoints(button.frame.height, 44, "44 pt tap target")
         XCTAssertTrue(shows(app, "Rate"), "first-time label")
         XCTAssertTrue(shows(app, "Morning Light, The Calm Collective"), "the labels stay one element")
         save(app, "rating-first-time")
@@ -1586,7 +1739,7 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(button.waitForExistence(timeout: 10))
         XCTAssertTrue(button.label.contains("Like it"), button.label)
         save(liked, "rating-liked")
-        liked.terminate()
+        liked.terminateIfRunning()
 
         let app = launch(scenario: "ratingNever")
         let toast = app.descendants(matching: .any)["nowPlaying.ratingToast"]
@@ -1817,7 +1970,7 @@ final class StudioScreenTests: XCTestCase {
         }
         let stop = app.buttons["duo.station.\(lateNight)"]
         XCTAssertTrue(stop.waitForExistence(timeout: 5), "Late Night dial stop missing\n\(app.debugDescription)")
-        XCTAssertGreaterThanOrEqual(stop.frame.height, 44, "dial stop under 44 pt: \(stop.frame)")
+        assertAtLeastPoints(stop.frame.height, 44, "dial stop under 44 pt: \(stop.frame)")
         stop.tap()
         waitLabel(started, lateNight, "the dial starts the tapped station's id")
         let title = any["station.title"]
@@ -1956,9 +2109,21 @@ final class StudioScreenTests: XCTestCase {
     @MainActor
     private func assertCallsStayZero(_ app: XCUIApplication, _ message: String) {
         let badge = app.descendants(matching: .any)["playback.calls"]
-        let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", "0/0"), object: badge)
+        XCTAssertTrue(badge.waitForExistence(timeout: 10), "\(message): playback call counter")
+        // An empty label means the badge is mid re-layout, not that a call happened.
+        let changed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND label != %@ AND label != %@", "0/0", ""),
+            object: badge
+        )
         let result = XCTWaiter().wait(for: [changed], timeout: 1)
         XCTAssertEqual(result, .timedOut, "\(message): \(badge.label)")
+        // The window must end on a real reading, so an empty label the whole time cannot pass.
+        let readable = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND label != %@", ""),
+            object: badge
+        )
+        XCTAssertEqual(XCTWaiter().wait(for: [readable], timeout: 10), .completed, "\(message): playback call counter label")
+        XCTAssertEqual(badge.label, "0/0", "\(message): \(badge.label)")
     }
 
     /// The selectable list row, not the title text inside it.
@@ -2047,6 +2212,99 @@ final class StudioScreenTests: XCTestCase {
         }
     }
 
+    /// #574 review shots: the Duo in landscape (820 × 640) split into 320, 410 and 500 pt
+    /// slices, outer edge leading (28 pt) and inner edge 0. "before" is the pre-#499 guard,
+    /// so the bar stays on the preferred (inner) side; "after" is the shipped decision.
+    /// Shots for the owner. The after shot asserts the decision readout, the same one
+    /// `testSplitViewKeepsEveryScreenInsideTheWindow` reads, and (#574 rework, owner: no compact
+    /// player here) that Now Playing keeps Rail D: the reskin with its rail on the trailing (right)
+    /// edge as on the closed Duo (owner, Nov 23), the column clear of the 28 pt inset, with
+    /// Play/Pause on the rail.
+    @MainActor
+    func testDuoLandscapeSplitSlicesBeforeAndAfter() throws {
+        try XCTSkipUnless(isOpenLayout, "Split widths need an iPad-size simulator window")
+        let slices: [(example: String, width: CGFloat, span: String)] = [
+            ("duoLandscape320", 320, "compactNarrow"),
+            ("duoLandscape410", 410, "compactNarrow"),
+            ("duoLandscape500", 500, "half"),
+        ]
+        for slice in slices {
+            for before in [true, false] {
+                try shootDuoLandscapeSlice(slice.example, width: slice.width, span: slice.span, before: before)
+            }
+        }
+    }
+
+    @MainActor
+    private func shootDuoLandscapeSlice(_ example: String, width: CGFloat, span: String, before: Bool) throws {
+        let height: CGFloat = 640
+        let app = launch(scenario: "splitView", splitExample: example, splitPre499Guard: before)
+        defer { app.terminate() }
+        let any = app.descendants(matching: .any)
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 5), "no window")
+        if window.frame.width + 8 < width || window.frame.height + 8 < height {
+            throw XCTSkip("window \(window.frame) cannot hold \(width) × \(height)")
+        }
+        XCTAssertTrue(any["split.container"].waitForExistence(timeout: 15), app.debugDescription)
+        let suffix = before ? "before" : "after"
+        let base = "split-duo-landscape-\(Int(width))x\(Int(height))"
+        // Now Playing is the capture's first screen. Wait for the transport, never a timer;
+        // a miss still saves the shot rather than failing the job.
+        _ = app.buttons["transport.playPause"].waitForExistence(timeout: 8)
+        if !before {
+            let decision = any["split.decision"]
+            let matched = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label == %@", "\(span) leading"), object: decision)
+            XCTAssertEqual(XCTWaiter().wait(for: [matched], timeout: 8), .completed,
+                           "\(example) after: decision \(decision.label), expected \(span) leading")
+            try assertDuoLandscapeSliceKeepsRailD(app, example: example, leading: 28)
+        }
+        save(app, "\(base)-\(suffix)")
+        let stations = app.buttons["split.show.stations"]
+        if stations.waitForExistence(timeout: 5) {
+            stations.tap()
+            _ = app.buttons["stations.settings"].waitForExistence(timeout: 8)
+            save(app, "\(base)-stations-\(suffix)")
+        }
+    }
+
+    /// #574 rework: the slice's Now Playing is Rail D (`folded.outer` + `folded.closedRail`), not
+    /// the phone column, with the rail on the trailing (right) edge as on the closed Duo (owner,
+    /// Nov 23: "flip it back to the right"), and the whole reskin inside the host's inset.
+    @MainActor
+    private func assertDuoLandscapeSliceKeepsRailD(_ app: XCUIApplication, example: String,
+                                                   leading: CGFloat) throws {
+        let any = app.descendants(matching: .any)
+        let container = any["split.container"]
+        XCTAssertTrue(any["folded.outer"].waitForExistence(timeout: 8),
+                      "\(example): Rail D reskin, not the phone column\n\(app.debugDescription)")
+        let rail = any["folded.closedRail"]
+        XCTAssertTrue(rail.waitForExistence(timeout: 5), "\(example): Rail D's rail")
+        let box = container.frame
+        try assertOuterEdge(rail, box: box, edge: "trailing", name: "\(example) rail")
+        if let frame = settledFrame(of: rail, "\(example) rail") {
+            XCTAssertGreaterThanOrEqual(frame.minX, box.minX + leading - 2,
+                                        "\(example): rail \(frame) under the \(leading) pt inset of \(box)")
+            XCTAssertTrue(box.insetBy(dx: -2, dy: -2).contains(frame), "\(example): rail \(frame) clipped by \(box)")
+            // Flush right like the closed Duo: within the rail's trailing inset plus slack.
+            XCTAssertLessThanOrEqual(box.maxX - frame.maxX, 24,
+                                     "\(example): rail \(frame) is not at the trailing edge of \(box)")
+            let title = any["folded.titleBlock"]
+            if title.exists {
+                XCTAssertLessThanOrEqual(title.frame.maxX, frame.minX + 2,
+                                         "\(example): title \(title.frame) is not left of the rail \(frame)")
+                XCTAssertGreaterThanOrEqual(title.frame.minX, box.minX + leading - 2,
+                                            "\(example): title \(title.frame) under the \(leading) pt inset")
+            }
+        }
+        let play = rail.buttons["transport.playPause"]
+        if play.waitForExistence(timeout: 5) {
+            try assertInside(play, box: box, leading: leading, trailing: 0, name: "\(example) play")
+        }
+        XCTAssertTrue(any["folded.titleBlock"].exists, "\(example): the title beside the rail")
+    }
+
     @MainActor
     private func assertSplit(_ sample: (name: String, width: CGFloat, height: CGFloat, leading: CGFloat,
                                        trailing: CGFloat, span: String, shot: String)) throws {
@@ -2070,8 +2328,8 @@ final class StudioScreenTests: XCTestCase {
         for screen in screens {
             let show = app.buttons["split.show.\(screen)"]
             XCTAssertTrue(show.waitForExistence(timeout: 5), screen)
-            XCTAssertGreaterThanOrEqual(show.frame.width, 44, screen)
-            XCTAssertGreaterThanOrEqual(show.frame.height, 44, screen)
+            assertAtLeastPoints(show.frame.width, 44, screen)
+            assertAtLeastPoints(show.frame.height, 44, screen)
             show.tap()
             let decision = any["split.decision"]
             XCTAssertTrue(decision.waitForExistence(timeout: 8), "\(screen) never resolved\n\(app.debugDescription)")
@@ -2088,7 +2346,7 @@ final class StudioScreenTests: XCTestCase {
                                   sideBar: sample.name != "narrow")
         }
         save(app, sample.shot)
-        app.terminate()
+        app.terminateIfRunning()
     }
 
     @MainActor
@@ -2172,8 +2430,8 @@ final class StudioScreenTests: XCTestCase {
                               name: String) throws {
         guard let frame = settledFrame(of: element, name) else { return }
         let detail = "\(name) \(frame) container \(box) insets \(leading),\(trailing)"
-        XCTAssertGreaterThanOrEqual(frame.width, 44, detail)
-        XCTAssertGreaterThanOrEqual(frame.height, 44, detail)
+        assertAtLeastPoints(frame.width, 44, detail)
+        assertAtLeastPoints(frame.height, 44, detail)
         XCTAssertGreaterThanOrEqual(frame.minX, box.minX + leading - 2, detail)
         XCTAssertLessThanOrEqual(frame.maxX, box.maxX - trailing + 2, detail)
         XCTAssertTrue(box.insetBy(dx: -2, dy: -2).contains(frame), "\(name) is clipped: \(detail)")

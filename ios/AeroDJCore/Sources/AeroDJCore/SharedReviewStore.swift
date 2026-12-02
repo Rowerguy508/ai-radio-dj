@@ -32,13 +32,24 @@ public struct SharedReviewRecord: Codable, Equatable, Sendable {
 /// no longer in the inbox are pruned, so retention follows the inbox.
 ///
 /// Sentinel's n2 (-Nova): the store's folder (`Review/`) is marked excluded from backup on every
-/// save, the same marker and read-back `FileAudioCache` uses (`BackupExclusionMarking`). If the
-/// mark fails or reads back unset, a content-free line is logged and the save still goes ahead:
-/// review decisions are never dropped because of the flag, and the next save tries again.
+/// save, the same marker and read-back `FileAudioCache` uses (`BackupExclusionMarking`).
+///
+/// #426 (-Sentinel): fails closed, like the voice cache (#416). If the mark throws or reads back
+/// unset, one content-free line is logged and the save throws
+/// `SharedReviewError.backupExclusionUnverified` before anything is written or moved. The caller
+/// keeps its previous state (`SharedInboxReview.update`), so the decision is not applied and the
+/// user is told; nothing new lands in a folder that may be backed up. A file already on disk is
+/// left as it was, and the next save tries the mark again. A change that only reduces exposure
+/// (exclude, delete, edit) is never blocked: `SharedInboxReview` removes the file instead
+/// (`removeSavedChoices`), so every item loads as pending.
 public struct SharedReviewStore: Sendable {
     public let file: URL
     let backupExclusion: any BackupExclusionMarking
     let backupExclusionLog: @Sendable (String) -> Void
+    /// Test seam (#424 n1, -Nova): the move used to set an unreadable store aside. Production
+    /// always uses `FileManager.default.moveItem`; tests swap it to prove a failed set-aside
+    /// leaves the previous `.unreadable` copy in place. No behavior change.
+    var setAsideMove: @Sendable (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }
 
     public init(file: URL, backupExclusion: any BackupExclusionMarking = FoundationBackupExclusion(),
                 backupExclusionLog: @escaping @Sendable (String) -> Void = SharedReviewStore.emitBackupExclusionFailure) {
@@ -55,7 +66,7 @@ public struct SharedReviewStore: Sendable {
     }
 
     /// Marks the folder excluded and reads it back. False (after the log line) on a throw or an
-    /// unset read-back; a nil read-back (Linux) counts as excluded. Never blocks the save.
+    /// unset read-back; a nil read-back (Linux) counts as excluded. A false result blocks the save (#426).
     @discardableResult
     func markFolderExcludedFromBackup() -> Bool {
         let directory = file.deletingLastPathComponent()
@@ -81,12 +92,20 @@ public struct SharedReviewStore: Sendable {
 
     public func save(_ records: [UUID: SharedReviewRecord]) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        markFolderExcludedFromBackup()
+        guard markFolderExcludedFromBackup() else { throw SharedReviewError.backupExclusionUnverified }
         try setAsideUnreadableFile()
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let keyed = Dictionary(uniqueKeysWithValues: records.map { ($0.key.uuidString, $0.value) })
         try ProtectedFile.write(encoder.encode(keyed), to: file)
+    }
+
+    /// #426 (-Sentinel): removes the saved choices so every item loads as pending. Used when a
+    /// change that reduces exposure can't be saved privately. Writes nothing. Set-aside
+    /// `.unreadable` copies are never loaded and are left alone.
+    public func removeSavedChoices() throws {
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        try FileManager.default.removeItem(at: file)
     }
 
     private func decodedFile() -> [String: SharedReviewRecord]? {
@@ -106,7 +125,7 @@ public struct SharedReviewStore: Sendable {
               decodedFile() == nil else { return }
         // Move aside under a fresh name first, so a failed move leaves every older copy in place.
         let fresh = file.appendingPathExtension("unreadable-\(UUID().uuidString)")
-        try fm.moveItem(at: file, to: fresh)
+        try setAsideMove(file, fresh)
         for old in unreadableCopies() where old.lastPathComponent != fresh.lastPathComponent {
             try? fm.removeItem(at: old)
         }

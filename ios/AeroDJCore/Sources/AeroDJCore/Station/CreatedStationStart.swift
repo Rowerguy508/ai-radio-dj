@@ -134,6 +134,9 @@ public final class CreatedStationStarter<Item: Sendable> {
     /// The station the last tap applied (Fry #213 nit 3). Cleared by `cancelPending()`
     /// and by a failed apply, so only a station that is still the listener's choice is skipped.
     public private(set) var currentRecipeID: UUID?
+    /// #304 R1 (-Atlas): a station intro was begun and the next natural boundary takes it
+    /// (`songBoundary`). Read-only.
+    public var hasBegunIntro: Bool { begunIntro != nil }
 
     /// - Parameters:
     ///   - readyTimeout: how long a tap waits for its first song before giving up (retry starts again).
@@ -235,12 +238,17 @@ public final class CreatedStationStarter<Item: Sendable> {
             return .notStarted(.notAvailableYet)
         }
         let alreadyCurrent = recipeID != nil && recipeID == currentRecipeID && liveRecipeID() == recipeID
+        // #298: a queue start from here on, while this tap applies or switches, is the listener's.
+        let epochBeforeApply = queueEpoch()
         if !alreadyCurrent {
             guard await apply() else {
                 if mine == tapGeneration { currentRecipeID = nil }
                 return .notApplied
             }
-            guard mine == tapGeneration else { return .notStarted(.superseded) }
+            guard mine == tapGeneration else {
+                keepListenerQueue(since: epochBeforeApply, queueEpoch: queueEpoch, playingStation: playingStation)
+                return .notStarted(.superseded)
+            }
             currentRecipeID = recipeID
         }
         let wasIdle = nothingQueued()
@@ -252,7 +260,10 @@ public final class CreatedStationStarter<Item: Sendable> {
         if !wasIdle {
             // A row tap switches now; the applied change would otherwise wait for the boundary.
             await switchNow()
-            guard mine == tapGeneration else { return .notStarted(.superseded) }
+            guard mine == tapGeneration else {
+                keepListenerQueue(since: epochBeforeApply, queueEpoch: queueEpoch, playingStation: playingStation)
+                return .notStarted(.superseded)
+            }
         }
         let config = active()
         guard let key = StationQueueKey(config) else { return .notStarted(.noStation) }
@@ -301,6 +312,17 @@ public final class CreatedStationStarter<Item: Sendable> {
             waited = true
             await sleep(pollInterval)
         }
+    }
+
+    /// #298 (-Atlas): this tap was superseded while it applied (or switched) its station. When the
+    /// listener's own queue started meanwhile (the queue changed and no station queue is playing),
+    /// that queue was attributed before this tap's recipe was staged, so it is attributed again to
+    /// the station committed now: the next boundary keeps the tapped songs instead of replacing
+    /// them with the station. A newer station start (a station queue is playing) is left alone.
+    private func keepListenerQueue(since epoch: Int, queueEpoch: @MainActor () -> Int,
+                                   playingStation: @MainActor () -> StationQueueKey?) {
+        guard queueEpoch() != epoch, playingStation() == nil else { return }
+        feed.listenerQueueKeptAfterStationTap()
     }
 
     /// The active station tapped again: playing is a no-op, paused resumes (Fry N4).

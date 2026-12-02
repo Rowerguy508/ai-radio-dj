@@ -220,6 +220,8 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
         // Sentinel's #414 follow-up (-Nova): same rule as `playTalkover`. A cue id mismatch
         // (including a single clip handed no id) still reports lines, with no ids, so no line
         // counts as aired (fail closed). Before, it was silently dropped and `.finished` counted all.
+        // #424 n2 (-Nova): this play() call site is app-only code with no Linux coverage. The routing
+        // itself is pinned by the TalkoverLineReporting tests in AeroDJCore; this wiring is covered only by iOS CI.
         let reporting = TalkoverLineReporting(cueIDs: cueIDs, clipCount: players.count)
         lineCueIDs = reporting.cueIDs
         if reporting.reportsLines { onPlayback?(.reportsLines(afterTrack: afterTrack)) }
@@ -365,7 +367,12 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
            lineCueIDs.indices.contains(index) {
             onPlayback?(.lineFinished(afterTrack: breakTrack, cueID: lineCueIDs[index]))
         }
-        if queue.isEmpty { finishBreak(.finished); return }
+        if queue.isEmpty {
+            #if DEBUG || AERODJ_P0_DIAG
+            recordAirPlayGapHandoff(.lastFinish)
+            #endif
+            finishBreak(.finished); return
+        }
         if !startNextClip() { finishBreak(.failed) }
     }
 
@@ -477,6 +484,42 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
         }
     }
 
+    /// #195 (-Fry): the break's state for `MediaServicesResetPlan`. Main actor.
+    var mediaServicesResetBreak: MediaServicesResetBreak {
+        if stopState.isPlaying { return .speaking }
+        return pendingPlay.handedOutTrack != nil ? .pending : .none
+    }
+
+    /// #195 (-Fry), Atlas's M2: the speaking break is a talk-over (ducked, music playing under it).
+    /// Read before the stop: the talk-over tail and the discard both clear `duckedFor`.
+    var mediaServicesResetTalkoverSpeaking: Bool {
+        MediaServicesResetPlan.isTalkoverSpeaking(clipSpeaking: stopState.isPlaying, breakTrack: breakTrack,
+                                                  duckedFor: duckedFor)
+    }
+
+    /// #195 (-Fry): after `mediaServicesWereResetNotification` every `AVAudioPlayer` is dead.
+    /// Drops all of them, so the next break decodes fresh players. Call after the break stop;
+    /// idle drops nothing that is speaking. A late delegate callback finds no player.
+    func discardPlayersAfterMediaServicesReset() {
+        // Sentinel's N1: a duck the observer released (or one left by a dead session) is gone,
+        // so the next talk-over cannot speak on a session that is no longer ducked.
+        releaseTalkoverDuck()
+        duckedFor = nil
+        for player in [clipPlayer, ackPlayer].compactMap({ $0 }) + queue + scriptPlayers {
+            player.delegate = nil
+            player.stop()
+        }
+        clipPlayer = nil
+        ackPlayer = nil
+        queue = []
+        scriptPlayers = []
+        lineCueIDs = []
+        resumeLines = []
+        ramps = [:]
+        rampTask?.cancel()
+        rampTask = nil
+    }
+
     private func haltAudio() {
         queue = []
         let player = clipPlayer
@@ -511,11 +554,17 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
             // The line is reported as started only once audio is really playing.
             if start() {
                 TalkoverAudioSession.noteImplicitActivation() // AVAudioPlayer.play activates the session
+                #if DEBUG || AERODJ_P0_DIAG
+                recordAirPlayGapHandoff(.firstPlay, outputLatency: AVAudioSession.sharedInstance().outputLatency)
+                #endif
                 self.log.notice("\(PlaybackLog.breakStart(after: self.breakTrack), privacy: .public)")
                 music.djStarted(line)
                 onPlayback?(.started(afterTrack: breakTrack))
                 startLevelMeter()
             } else {
+                #if DEBUG || AERODJ_P0_DIAG
+                recordAirPlayGapHandoff(outcome: .failed)
+                #endif
                 finishBreak(.failed)
             }
         }
@@ -525,6 +574,9 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
         let end = NarrationResumePolicy.narrationEnd(for: outcome)
         let decision = NarrationResumePolicy.decide(end, mayAutoResume: music.mayAutoResume, phase: music.audioState)
         music.completeNarration(decision)
+        #if DEBUG || AERODJ_P0_DIAG
+        recordAirPlayGapHandoff(.sessionOff)
+        #endif
         TalkoverAudioSession.noteReleased() // completeNarration deactivated the session
         DJRouteSession.endGapBreak(sessionShape) // #525: today's category again, before music resumes
         switch outcome {
@@ -557,6 +609,9 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
     /// Timeout and decode-error ends. Follows `BreakEndSequence`: the clip is silenced and its
     /// delegate cleared before `finishBreak`, which lets `completeNarration` release the session.
     private func endBreakSilencingClip(_ trigger: BreakEndTrigger, result: BreakPlayerOutcome) {
+        #if DEBUG || AERODJ_P0_DIAG
+        recordAirPlayGapHandoff(outcome: trigger == .timeout ? .timedOut : .failed)
+        #endif
         for step in BreakEndSequence.appSteps(for: trigger) {
             switch step {
             case .stopClip:
@@ -689,10 +744,13 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
         let decision = NarrationResumePolicy.decide(end, mayAutoResume: music.mayAutoResume, phase: music.audioState)
         // The unduck: the talk-over's own release sequence (deactivate with notify, then the
         // normal category). completeNarration then finds the session already inactive. Music
-        // was never paused, so nothing is resumed.
+        // was never paused, so nothing is resumed. Atlas's #195 blocker: after a media services
+        // reset the discard already unducked and cleared duckedFor, and the reset's resume may
+        // already be playing, so this tail must not deactivate again.
+        let tail = TalkoverTailRelease.decide(ownsDuck: duckedFor != nil)
         duckedFor = nil
-        TalkoverAudioSession.release(afterTrack: afterTrack, spoken: true)
-        music.completeNarration(decision)
+        if tail.releasesTalkoverSession { TalkoverAudioSession.release(afterTrack: afterTrack, spoken: true) }
+        music.completeNarration(decision, deactivate: tail.deactivatesAfterBreak)
         switch outcome {
         case .finished: onPlayback?(.finished(afterTrack: breakTrack))
         case .revoked: onPlayback?(.revoked(afterTrack: breakTrack))
@@ -998,6 +1056,26 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
             self.ackRender = nil
         }
     }
+
+    // MARK: #526 S0b (-Echo): DIAG-only handoff stamps.
+
+#if DEBUG || AERODJ_P0_DIAG
+    /// One hook for the AirPlay gap-break handoff row. Records a timestamp on the same
+    /// clock `P0EventTrace.record(_:at:)` uses. Talk-over (`duckedFor != nil`) is a no-op.
+    /// No await and no session call. `outputLatency` is passed in only from first `play()`,
+    /// never from clip-finish or `setActive(false)`. Compiled out of Release.
+    private func recordAirPlayGapHandoff(_ step: AirPlayGapHandoffTrace.Step? = nil,
+                                         outputLatency: TimeInterval? = nil,
+                                         outcome: AirPlayGapHandoffTrace.Outcome? = nil) {
+        guard duckedFor == nil else { return }
+        #if AERODJ_P0_DIAG
+        P0EventTraceHost.shared.talkover { trace, t in
+            if let outcome { trace.airPlayGapHandoffNote(outcome) }
+            if let step { _ = trace.airPlayGapHandoffMark(step, outputLatency: outputLatency, at: t) }
+        }
+        #endif
+    }
+#endif
 
     // MARK: AVAudioPlayerDelegate
 

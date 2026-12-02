@@ -18,6 +18,16 @@ enum StationsLayoutCaptureScenario: String, CaseIterable {
     case stationsLayoutCPortrait
     case stationsLayoutSettingsPhone
     case stationsLayoutSettingsDuo
+    /// Build 54 (-Nova): A at the regular width class, as the device reports it. The device
+    /// window from the owner's @3x shots (951 × 669, no fold override, then with one), and the
+    /// sim bands (820 × 640 book, 640 × 820 upright).
+    case stationsLayoutARegularDevice
+    case stationsLayoutARegularDeviceFold
+    case stationsLayoutABookRegular
+    case stationsLayoutAPortraitRegular
+    /// #507 rest (-Nova): A in the book pose with the fold the system reports, its margins
+    /// included: wider than the centred band and off the centre (352…416 at 820 × 640).
+    case stationsLayoutABookReportedFold
 
     static func requested(defaults: UserDefaults = .standard) -> StationsLayoutCaptureScenario? {
         defaults.string(forKey: StudioCapture.scenarioKey).flatMap(Self.init(rawValue:))
@@ -25,38 +35,87 @@ enum StationsLayoutCaptureScenario: String, CaseIterable {
 
     var style: StationsLayoutStyle? {
         switch self {
-        case .stationsLayoutABook, .stationsLayoutAPortrait: .tiles
+        case .stationsLayoutABook, .stationsLayoutAPortrait, .stationsLayoutABookReportedFold: .tiles
+        case .stationsLayoutARegularDevice, .stationsLayoutARegularDeviceFold,
+             .stationsLayoutABookRegular, .stationsLayoutAPortraitRegular: .tiles
         case .stationsLayoutBBook, .stationsLayoutBPortrait: .editorial
         case .stationsLayoutCBook, .stationsLayoutCPortrait: .featured
         case .stationsLayoutSettingsPhone, .stationsLayoutSettingsDuo: nil
         }
     }
 
+    /// Forces the hinge and a centred fold band (`FoldPoseOverride`).
     var isBook: Bool {
         self == .stationsLayoutABook || self == .stationsLayoutBBook || self == .stationsLayoutCBook
+            || self == .stationsLayoutARegularDeviceFold || self == .stationsLayoutABookRegular
+            || self == .stationsLayoutABookReportedFold
+    }
+
+    /// The width class the device reports on the open Duo (build 54). The others force compact.
+    var isRegular: Bool {
+        switch self {
+        case .stationsLayoutARegularDevice, .stationsLayoutARegularDeviceFold,
+             .stationsLayoutABookRegular, .stationsLayoutAPortraitRegular: true
+        default: false
+        }
+    }
+
+    /// The open Duo window measured from the owner's build 54 shots (2853 × 2007 px at @3x).
+    static let deviceWindowSize = CGSize(width: 951, height: 669)
+
+    /// #507 rest: the reported fold's band (`stationsLayoutABookReportedFold`), container points.
+    static let reportedFoldBand = FoldAwareness.Division(minX: 352, minY: 0, width: 64, height: 640, isActive: true)
+
+    /// A centred 28 pt band for this container: 396…424 at 820 pt (`RailDCaptureContainer.foldBand`).
+    /// `stationsLayoutABookReportedFold` forces `reportedFoldBand` instead.
+    var foldBand: FoldAwareness.Division {
+        if self == .stationsLayoutABookReportedFold { return Self.reportedFoldBand }
+        let width = Double(size.width)
+        let band = FoldedColumnLayout.duoFoldGutter
+        return FoldAwareness.Division(minX: (width - band) / 2, minY: 0, width: band,
+                                      height: Double(size.height), isActive: true)
     }
 
     var size: CGSize {
         switch self {
         case .stationsLayoutSettingsPhone: CGSize(width: 390, height: 844)
         case .stationsLayoutSettingsDuo: StudioCapture.duoWideContainerSize
+        case .stationsLayoutARegularDevice, .stationsLayoutARegularDeviceFold: Self.deviceWindowSize
+        case .stationsLayoutABookRegular: StudioCapture.duoTentContainerSize
+        case .stationsLayoutAPortraitRegular: StudioCapture.duoWideContainerSize
         default: isBook ? StudioCapture.duoTentContainerSize : StudioCapture.duoWideContainerSize
         }
     }
 }
 
-/// Fictional stations for the captures (the mock's eight). Fresh ids every launch, so the
-/// split's stored station id (`@SceneStorage`) from an earlier run can never restore one and
-/// push a player over the screen. UI tests find a station by its name in the label.
+/// Fictional stations for the captures (the mock's eight). UI tests find a station by its name
+/// in the label.
+///
+/// Build 56 (-Nova): fixed ids. A tile's colour is the station's own palette, seeded by its id
+/// (`StationArtStyle.station`, FNV-1a, stable across launches), and these ids used to be fresh
+/// `UUID()`s every launch, so each shot drew a different palette (Morning Calm green in one
+/// 951 × 669 shot, purple in the next). The fresh ids also kept an earlier run's stored station
+/// (`@SceneStorage`) from restoring and pushing a player over the screen; `noRestoreID` keeps
+/// that guarantee with fixed ids (see `StationsLayoutCaptureView`).
 enum StationsLayoutFixtures {
     struct Entry {
         let station: Station
         let daypart: DuoStationsLayout.Daypart
     }
 
-    private static let ids: [UUID] = (0..<8).map { _ in UUID() }
+    private static let ids: [UUID] = [
+        "5A7E1A70-0000-4000-8000-000000000001", "5A7E1A70-0000-4000-8000-000000000002",
+        "5A7E1A70-0000-4000-8000-000000000003", "5A7E1A70-0000-4000-8000-000000000004",
+        "5A7E1A70-0000-4000-8000-000000000005", "5A7E1A70-0000-4000-8000-000000000006",
+        "5A7E1A70-0000-4000-8000-000000000007", "5A7E1A70-0000-4000-8000-000000000008",
+    ].map { UUID(uuidString: $0)! }
 
     static func id(_ n: Int) -> UUID { ids[n - 1] }
+
+    /// Debug restore id (`-AeroDJRestoreStationID`, read by `StationSplitRoot.storedStationRaw`)
+    /// registered for these captures: a valid id that is no fixture station, so the split never
+    /// restores a stored station here, whatever an earlier run stored. A tap still opens one.
+    static let noRestoreID = "5A7E1A70-0000-4000-8000-000000000000"
 
     static let entries: [Entry] = [
         Entry(station: Station(id: id(1), name: "Morning Calm", description: "The Slow Start · with Ada"), daypart: .daytime),
@@ -98,10 +157,10 @@ struct StationsLayoutCaptureView: View {
             Color(white: 0.14).ignoresSafeArea().accessibilityHidden(true)
             if ready {
                 screen
-                    .environment(\.horizontalSizeClass, .compact)
+                    .environment(\.horizontalSizeClass, scenario.isRegular ? .regular : .compact)
                     .environment(\.foldPoseOverride, scenario.isBook
                                  ? FoldPoseOverride(hinge: .init(status: .partiallyOpen, angleDegrees: 150),
-                                                    divisions: [RailDCaptureContainer.foldBand])
+                                                    divisions: [scenario.foldBand])
                                  : nil)
                     .frame(width: size.width, height: size.height)
                     .clipShape(shape)
@@ -118,6 +177,9 @@ struct StationsLayoutCaptureView: View {
             if scenario.style == nil {
                 UserDefaults.standard.removeObject(forKey: StationsLayoutStyle.defaultsKey)
             }
+            // Before the split exists: fixed fixture ids must never be restored from an earlier
+            // run. The registration domain only, never written to disk; a launch argument still wins.
+            UserDefaults.standard.register(defaults: ["AeroDJRestoreStationID": StationsLayoutFixtures.noRestoreID])
             ready = true
         }
     }

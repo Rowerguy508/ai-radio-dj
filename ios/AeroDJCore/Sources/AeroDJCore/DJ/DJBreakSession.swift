@@ -54,6 +54,13 @@ public final class DJBreakSession {
     private var deliveredBriefing: Set<UUID> = []
     /// Index of the song playing now; breaks after it may be replanned, its own may not.
     private var playing: Int?
+    /// Time left in the playing song, as last reported by `songStarted` or `songSeeked`,
+    /// and when that snapshot was taken. `paidVoiceAccessChanged` subtracts
+    /// `now() - snapshotAt` so a grant mid-song does not use a stale remaining (#267, Fry).
+    /// A pause under-counts elapsed, which is the safe direction (less likely to start a
+    /// cloud render that cannot finish before the boundary).
+    private var playingRemaining: Duration?
+    private var playingRemainingSnapshotAt: Date?
     private var changeTask: Task<Void, Never>?
     private var observing = false
     /// The break handed to the player at the last natural boundary, until its audio ends.
@@ -79,6 +86,13 @@ public final class DJBreakSession {
     /// must subtract that time or the render deadline lands past the real boundary
     /// (build 22 P0: the afterTrack 0 break ran into `notReadyAtBoundary`, -Fry).
     private var pendingSongStart: (index: Int, remaining: Duration, heldAt: Date)?
+    /// #304 (-Fry): songs that started with no usable duration. The app already logged
+    /// `durationUnknown` at song start; their boundary reports that same reason, not `notPlanned`.
+    private var durationUnknownSongs: Set<Int> = []
+    /// #304 (-Fry, Echo's #116 finding): a no-duration song start that arrived while tap-first
+    /// queue setup was pending. `queueStarted` clears `durationUnknownSongs` (old-queue marks
+    /// must drop), so this one is re-inserted after it, the way `pendingSongStart` is replayed.
+    private var pendingDurationUnknownSong: Int?
     /// True while `beginQueueInBackground`'s task has not finished `queueStarted`.
     private var queueSetupPending = false
     /// Bumped on every begin/cancel so a cancelled setup cannot clear a newer one.
@@ -96,6 +110,11 @@ public final class DJBreakSession {
     /// Empty when that opener gave the time. A station change within 30 minutes of the last
     /// time check records `.spacing` here; the line itself is not planned.
     private var openerTimeOmissions: [Int: DJOpenerTimeCheckOmission] = [:]
+    /// Planning-time ordinary-break cap report for the current queue, shifted to queue indices (#329).
+    private var plannedCapReport = OrdinaryBreakCapReport()
+    /// Render-time outcomes taken at `naturalBoundary`, merged via `DJSessionPlan.capReport(afterBreaks:)` (#329).
+    /// Only what that report reads (Sentinel's B1 on #603): never the prepared break, its cue text or its audio.
+    private var breakOutcomes: [Int: DJBreakCapOutcome] = [:]
     /// Show opener on a new station (-Fry, #358, for Echo's #359): the `StationQueueKey` of the station
     /// the last queue was started for (outer nil: no queue yet). This is the value the feed records
     /// for every queue start (`StationQueueKey(committedDisplayed)`), and `queueStarted` reopens the
@@ -242,6 +261,7 @@ public final class DJBreakSession {
         queueSetupTask?.cancel()
         queueSetupTask = nil
         pendingSongStart = nil
+        pendingDurationUnknownSong = nil
         // A newer tap captures fresh sources; prior mid-setup withdrawals do not apply to it.
         // Withdrawals from here on (including during `play`) do apply.
         pendingWithdrawnIntegrations = []
@@ -274,6 +294,10 @@ public final class DJBreakSession {
                                     stationID: stationID)
             guard !Task.isCancelled, generation == self.queueSetupGeneration else { return }
             self.queueSetupPending = false
+            if let index = self.pendingDurationUnknownSong {
+                self.pendingDurationUnknownSong = nil
+                self.durationUnknownSongs.insert(index)
+            }
             if let pending = self.pendingSongStart {
                 self.pendingSongStart = nil
                 let held = max(0, self.now().timeIntervalSince(pending.heldAt))
@@ -293,6 +317,7 @@ public final class DJBreakSession {
         queueSetupPending = false
         reservedStation = nil
         pendingSongStart = nil
+        pendingDurationUnknownSong = nil
         pendingWithdrawnIntegrations = []
     }
 
@@ -302,6 +327,7 @@ public final class DJBreakSession {
         queueSetupTask?.cancel()
         queueSetupTask = nil
         pendingSongStart = nil
+        pendingDurationUnknownSong = nil
         queueSetupGeneration += 1
         queueSetupPending = false
         reservedStation = nil
@@ -392,6 +418,7 @@ public final class DJBreakSession {
         // isn't one); there is no queue-change case, so the nearest non-revoke reason is used.
         if let live = onAir { requestStop(afterTrack: live.afterTrack, .interruption) }
         if stationIntroToAir != nil { stationIntroWasNotAired() }
+        durationUnknownSongs = []
         await preparer.cancelAll()
         guard !Task.isCancelled else { return }
         if briefing != nil { await station.handle(.briefingWillPlan) }
@@ -442,6 +469,8 @@ public final class DJBreakSession {
         playing = nil
         breaks = [:]
         preparedDayParts = [:]
+        plannedCapReport = OrdinaryBreakCapReport()
+        breakOutcomes = [:]
         // Same key the feed gives a new queue (`queueStarted(for: committedDisplayed)`). A save
         // since the reservation makes it uncertain, which fails closed (intros dropped).
         let committed = StationQueueKey(station.committedDisplayed)
@@ -562,19 +591,20 @@ public final class DJBreakSession {
         case unknown
     }
 
-    /// Stale "up next" (-Fry): true when the song after this boundary may not be the planned
-    /// `tracks[k + 1]`, because the station queue feed may hand off a new queue here. Mirrors
-    /// `StationQueueFeed.takeForBoundary` (a hand-off needs a seeded active station whose key
-    /// differs from the playing queue's) and fails closed: a change promoted at this boundary,
-    /// or a queue whose station is unknown, counts as a change. Commentary, energy, genres,
-    /// moods, personality and briefing edits never change the key, so they never count.
+    /// Stale "up next" (-Fry, #301 -Echo): true when the song after this boundary may not be the
+    /// planned `tracks[k + 1]`, because the station queue feed may hand off a new queue here.
+    /// Mirrors `StationQueueFeed.takeForBoundary`: a hand-off needs a seeded active station whose
+    /// key differs from the playing queue's — including a reported seedless queue (`.known(nil)`),
+    /// which the feed replaces once the new seeded station is built. Fails closed on a change
+    /// promoted at this boundary or an unknown queue station. Commentary, energy, genres, moods,
+    /// personality and briefing edits never change the key, so they never count.
     nonisolated static func nextSongMayChange(queue: QueueStation, before: StationQueueKey?,
                                               after: StationQueueKey?) -> Bool {
         if before != after { return true }
         guard let after else { return false }          // no seeds: the feed keeps the queue
         switch queue {
         case .unknown: return true
-        case .known(nil): return false                 // the feed adopts the key, no hand-off
+        case .known(nil): return true                  // #301: reported seedless queue hands off once built
         case .known(let key?): return key != after
         }
     }
@@ -608,14 +638,33 @@ public final class DJBreakSession {
         await preparer.prepare(djBreak, deadline: deadline, onDeviceOnly: onDeviceOnly || Self.speaksOnDeviceOnly(station.active))
     }
 
+    /// #304: song `index` started with no usable duration (`PlaybackLog.songStartSkipReason`
+    /// returned `durationUnknown`, and the app logged it). Nothing is planned or prepared; the
+    /// song's boundary records `durationUnknown` in `lastNoBreak`, so the app does not log a
+    /// second, misleading `notPlanned` line for the same missed break.
+    /// While tap-first queue setup is pending (#116), the mark is held and applied after
+    /// `queueStarted`, so the new queue's first song still logs only once.
+    public func songStartedWithoutDuration(index: Int) {
+        playing = index
+        if queueSetupPending {
+            pendingDurationUnknownSong = index
+            if pendingSongStart?.index == index { pendingSongStart = nil }
+            return
+        }
+        durationUnknownSongs.insert(index)
+    }
+
     /// Song `index` started with `remaining` time left. Starts rendering its break, if one is
     /// planned and there is time to render before the boundary.
     /// When background queue setup has not finished planning yet, the start is held and
     /// replayed once `beginQueueInBackground` completes — the song itself is already playing.
     public func songStarted(index: Int, remaining: Duration) async {
         playing = index
+        durationUnknownSongs.remove(index)
+        notePlayingRemaining(remaining)
         // Queue identity not applied yet (tap played first; break prep still in flight).
         if queueSetupPending {
+            if pendingDurationUnknownSong == index { pendingDurationUnknownSong = nil }
             pendingSongStart = (index, remaining, now())
             return
         }
@@ -651,6 +700,7 @@ public final class DJBreakSession {
             if pendingSongStart?.index == index { pendingSongStart = (index, remaining, now()) }
             return
         }
+        notePlayingRemaining(remaining)
         guard playing == index, breaks[index] != nil,
               let deadline = DJBreakPreparer.deadline(remainingInSong: remaining),
               await preparer.mayRearm(afterTrack: index) else { return }
@@ -680,8 +730,8 @@ public final class DJBreakSession {
         await station.handle(.songBoundary(afterTrack: k))
         let stationAfter = StationQueueKey(station.active)
         let nextMayChange = Self.nextSongMayChange(queue: queueStation, before: stationBefore, after: stationAfter)
-        // The feed adopts a seeded key for a queue that started without one (no hand-off).
-        if queueStation == .known(nil), let stationAfter { queueStation = .known(stationAfter) }
+        // #301: do not adopt `stationAfter` onto `.known(nil)`; the session takes on the new key
+        // only when the feed actually hands off and `queueStarted` runs.
         // The change stream is async; apply a cadence change here so the next song's break
         // is planned with it before `songStarted(index: k + 1)` arrives.
         replanIfCadenceChanged(after: k)
@@ -701,7 +751,11 @@ public final class DJBreakSession {
             }
         }
         let taken = await preparer.takeBreak(afterTrack: k)
-        if case .skipped(let reason) = taken { lastNoBreak = (reason, cadencePlanned) }
+        let durationUnknown = durationUnknownSongs.remove(k) != nil
+        if case .skipped(let reason) = taken {
+            breakOutcomes[k] = DJBreakCapOutcome(.skipped(reason))
+            lastNoBreak = (durationUnknown && reason == .notPlanned ? .durationUnknown : reason, cadencePlanned)
+        }
         guard case .ready(let ready) = taken else { return nil }
         // #445 (-Atlas): prepared for another time of day (paused in the morning, resumed in the
         // afternoon): not handed out, music plays at once. The break is forgotten (it never aired,
@@ -777,12 +831,17 @@ public final class DJBreakSession {
             afterTrack: k, cues: cues, clips: ready.clips.filter { kept.contains($0.cueID) },
             attributions: ready.attributions.filter { kept.contains($0.key) },
             // Kept only if the closing cue survived; the hooks recompute from the kept clips.
-            talkOverCueID: ready.talkOverCueID.flatMap { kept.contains($0) ? $0 : nil })
-        if prepared != ready, let check = ready.timeCheck, kept.contains(check.cueID) {
-            // The time-check line survived: keep what a resume re-checks it with (#379 N1).
-            prepared.timeCheck = check
-            prepared.timeCheckAirTime = ready.timeCheckAirTime
+            talkOverCueID: ready.talkOverCueID.flatMap { kept.contains($0) ? $0 : nil },
+            trimmedCueIDs: ready.trimmedCueIDs)
+        if prepared != ready {
+            prepared.droppedTimeCheck = ready.droppedTimeCheck
+            if let check = ready.timeCheck, kept.contains(check.cueID) {
+                // The time-check line survived: keep what a resume re-checks it with (#379 N1).
+                prepared.timeCheck = check
+                prepared.timeCheckAirTime = ready.timeCheckAirTime
+            }
         }
+        breakOutcomes[k] = DJBreakCapOutcome(.ready(prepared))
         deliveredBriefing.formUnion(prepared.cues.filter(\.isContent).map(\.id))
         // The writer's id is the planned break's first cue, even if a later filter dropped it.
         if let id = breaks[k]?.cues.first?.id { handedBreak = (k, id) }
@@ -791,6 +850,17 @@ public final class DJBreakSession {
         handedOutPersonal = personal.isEmpty ? nil : (k, personal, false)
         onAir = (k, Set(prepared.cues.compactMap(\.sourceItemID)), ready.includesBriefing)
         return prepared
+    }
+
+    /// Planning- and render-time ordinary-break cap report for the current queue (#329).
+    /// Merges `plannedCapReport` with render-time trims, `.overBreakBudget` skips, and dropped
+    /// time checks via `DJSessionPlan.capReport(afterBreaks:)`.
+    public var ordinaryCapReport: OrdinaryBreakCapReport {
+        var plan = DJSessionPlan(
+            breaks: breaks.values.sorted { $0.afterTrack < $1.afterTrack },
+            briefingReport: NarrationScheduleReport(entries: []))
+        plan.ordinaryCapReport = plannedCapReport
+        return plan.capReport(afterBreaks: breakOutcomes)
     }
 
     /// DJ talk-over (-Fry): whether boundary `k`'s break is rendered, without taking it. The
@@ -899,6 +969,8 @@ public final class DJBreakSession {
         breaks = [:]
         breakDayParts = [:]
         preparedDayParts = [:]
+        plannedCapReport = OrdinaryBreakCapReport()
+        breakOutcomes = [:]
         playing = nil
         onAir = nil
         handedOutPersonal = nil
@@ -927,6 +999,12 @@ public final class DJBreakSession {
             briefing = NarrationHandoff(cues: b.cues.filter { !mentions($0) },
                                         maxSpokenSeconds: b.maxSpokenSeconds, experienceSeconds: b.experienceSeconds)
         }
+        // Sentinel's B1 on #603: a handed-out break's personal lines for these items are not kept
+        // for the ledger either. (`breakOutcomes` holds no cue text or audio by construction.)
+        if var aired = handedOutPersonal {
+            aired.cues.removeAll(where: mentions)
+            handedOutPersonal = aired.cues.isEmpty ? nil : aired
+        }
         guard let first = breaks.filter({ $0.value.cues.contains(where: mentions) }).keys.min() else { return }
         replan(from: first, keepingThrough: first - 1)
     }
@@ -939,6 +1017,7 @@ public final class DJBreakSession {
         if let live = onAir, !live.sources.isEmpty {
             ids.formUnion(live.sources)
         }
+        ids.formUnion(handedOutPersonal?.cues.compactMap(\.sourceItemID) ?? [])
         purge(sourceItemIDs: ids)
         return ids
     }
@@ -953,6 +1032,53 @@ public final class DJBreakSession {
         cancelBackgroundQueueSetup()
         changeTask?.cancel()
         changeTask = nil
+    }
+
+    // MARK: Paid voice / 18+ age access
+
+    /// Age, Pro, or paid-voice consent changed. Call it after `PaidVoiceAgeStore.record(isAdult:)`
+    /// or `clear()`, and after a consent change. If access is now denied, prepared cloud breaks
+    /// are dropped as `.paidVoiceRevoked`. A grant: the playing song's break, if it was prepared
+    /// on-device only because the gate denied, is prepared again when at least
+    /// `paidVoiceUpgradeLead` remains, so the next boundary can use the cloud voice without a
+    /// relaunch (#267). With less time left, the on-device break is kept.
+    public func paidVoiceAccessChanged() async {
+        let dropped = await preparer.dropCloudVoiceBreaks()
+        guard dropped.isEmpty else {
+            guard !queueSetupPending else { return }
+            let current = playing ?? -1
+            replan(from: current + 1, keepingThrough: current)
+            return
+        }
+        await preparePlayingBreakAgainAfterGrant()
+    }
+
+    /// The cloud route's timeout plus the boundary margin, so a re-prepare has a fair chance
+    /// to finish (`PremiumVoiceRoutes.timeout` is 16 s; plus 4 s is the 20 s lead in #267).
+    static let paidVoiceUpgradeLead: Duration = PremiumVoiceRoutes.timeout + .seconds(4)
+
+    /// Snapshot remaining minus elapsed time on `now`. Nil if nothing is playing.
+    /// Under-counts while paused (the clock still advances), which is the safe direction.
+    private func playingRemainingNow() -> Duration? {
+        guard let remaining = playingRemaining, let at = playingRemainingSnapshotAt else { return nil }
+        let elapsed = max(0, now().timeIntervalSince(at))
+        return remaining - .seconds(elapsed)
+    }
+
+    private func notePlayingRemaining(_ remaining: Duration) {
+        playingRemaining = remaining
+        playingRemainingSnapshotAt = now()
+    }
+
+    private func preparePlayingBreakAgainAfterGrant() async {
+        guard !queueSetupPending, let k = playing, let remaining = playingRemainingNow(),
+              let djBreak = breaks[k],
+              let deadline = DJBreakPreparer.deadline(remainingInSong: remaining),
+              deadline >= Self.paidVoiceUpgradeLead,
+              await preparer.releaseBreakPreparedWhileDenied(afterTrack: k) else { return }
+        if await prepareBreak(djBreak, deadline: deadline, onDeviceOnly: false) {
+            preparedDayParts[k] = breakDayParts[k]
+        }
     }
 
     // MARK: Station changes
@@ -1083,8 +1209,13 @@ public final class DJBreakSession {
         writer.forgetPlannedBreaks(breaks.filter { $0.key > kept }.map(\.value))
         breaks = breaks.filter { $0.key <= kept }
         breakDayParts = breakDayParts.filter { $0.key <= kept }
-        // Omissions belong to the plan just written. Breaks we are about to replace drop theirs.
+        // Omissions and cap reports belong to the plan just written. Breaks we are about to replace drop theirs.
         openerTimeOmissions = openerTimeOmissions.filter { $0.key <= kept }
+        plannedCapReport.trimmedOptionalLines = plannedCapReport.trimmedOptionalLines.filter { $0.key <= kept }
+        plannedCapReport.skippedOverCap.removeAll { $0 > kept }
+        plannedCapReport.droppedTimeChecks = plannedCapReport.droppedTimeChecks.filter { $0.key <= kept }
+        plannedCapReport.omittedOpenerTimeChecks = plannedCapReport.omittedOpenerTimeChecks.filter { $0.key <= kept }
+        breakOutcomes = breakOutcomes.filter { $0.key <= kept }
         guard first < tracks.count - 1 else { return }
         let lastBreak = breaks.keys.max()
         let spokenBriefing = deliveredBriefing.union(breaks.values.flatMap(\.briefingCueIDs))
@@ -1115,10 +1246,25 @@ public final class DJBreakSession {
             shifted.catalogFactCues = b.catalogFactCues   // #199 provenance
             breaks[k] = shifted
             breakDayParts[k] = dayPart
+            if let count = plan.ordinaryCapReport.trimmedOptionalLines[b.afterTrack] {
+                plannedCapReport.trimmedOptionalLines[k] = count
+            }
+            if let drop = plan.ordinaryCapReport.droppedTimeChecks[b.afterTrack] {
+                plannedCapReport.droppedTimeChecks[k] = drop
+            }
             if let reason = plan.ordinaryCapReport.omittedOpenerTimeChecks[b.afterTrack] {
                 openerTimeOmissions[k] = reason
+                plannedCapReport.omittedOpenerTimeChecks[k] = reason
             }
         }
+        for skipped in plan.ordinaryCapReport.skippedOverCap {
+            let k = skipped + offset
+            if let lastBreak, k - lastBreak <= cadence.minSongsBetweenBreaks { continue }
+            if !plannedCapReport.skippedOverCap.contains(k) {
+                plannedCapReport.skippedOverCap.append(k)
+            }
+        }
+        plannedCapReport.skippedOverCap.sort()
     }
 
     /// Test hook: the `remaining` the last non-held `songStarted` prepared with.
@@ -1127,6 +1273,10 @@ public final class DJBreakSession {
     var plannedBoundaries: [Int] { breaks.keys.sorted() }
     /// Test hook: the planned breaks by boundary (what `replan` wrote).
     var testPlannedBreaks: [Int: DJBreak] { breaks }
+    /// Test hook (Sentinel's B1 on #603): what the session keeps per taken break for the cap report.
+    var testBreakOutcomes: [Int: DJBreakCapOutcome] { breakOutcomes }
+    /// Test hook (Sentinel's B1 on #603): personal cue ids still held for the aired-line ledger.
+    var testHandedOutPersonalCueIDs: [UUID] { handedOutPersonal?.cues.map(\.id) ?? [] }
     /// Test hook (#358): why a planned opener left the time out, by boundary.
     var testOpenerTimeOmissions: [Int: DJOpenerTimeCheckOmission] { openerTimeOmissions }
     /// Test hook: the phrase bank the session's writer plans with.

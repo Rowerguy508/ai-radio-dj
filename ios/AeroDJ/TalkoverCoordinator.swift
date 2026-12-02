@@ -239,6 +239,8 @@ final class TalkoverCoordinator {
     private var ratingCut = StationRatingTalkoverCut()
     /// #525: `routeChangeNotification` marks the next talk-over for the route re-check.
     private let routeChanges = DJRouteChangeObserver()
+    /// #195 (-Fry): rebuilds the voice players and the category after a media services reset.
+    private let mediaReset = MediaServicesResetObserver()
 
     init(music: MusicKitService, interlude: InterludePlaybackAdapter, djSession: DJBreakSession,
          defaults: UserDefaults = .standard,
@@ -257,6 +259,7 @@ final class TalkoverCoordinator {
     func start() {
         guard ticker == nil else { return }
         routeChanges.start()
+        mediaReset.start(coordinator: self, music: music, interlude: interlude)
         ticker = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 let interval = self?.tick() ?? 1.0
@@ -352,6 +355,10 @@ final class TalkoverCoordinator {
         apply(action, afterTrack: index)
     }
 
+    /// #304 R1 (-Atlas): whether this coordinator holds song k's boundary. Read-only, unlike
+    /// `claimsBoundary`, which is the boundary itself.
+    func ownsBoundary(_ k: Int) -> Bool { book.owns(key(k)) }
+
     /// The natural end of song k, synchronously from the binder. True: this coordinator owns
     /// the boundary; the binder must not hand out or take a break, and awaits `boundary(k)`.
     func claimsBoundary(_ k: Int) -> Bool {
@@ -410,7 +417,10 @@ final class TalkoverCoordinator {
         handedOut = nil
         guard let h = held, h.afterTrack == k else {
             interlude.abandonHandOut()
-            music.logBreakSkipped(after: k, reason: PlaybackLog.noBreakReason(djSession.lastNoBreak))
+            // #304: a no-duration song's skip was logged once at song start.
+            if let reason = PlaybackLog.boundarySkipToLog(djSession.lastNoBreak) {
+                music.logBreakSkipped(after: k, reason: reason)
+            }
             music.skipInterlude()
             return
         }
@@ -421,6 +431,9 @@ final class TalkoverCoordinator {
         guard !line.isEmpty, !clips.isEmpty else {
             interlude.abandonHandOut()
             djSession.playbackFailed(afterTrack: k)
+            // #304 (-Fry, Echo's finding): log the skip like PlayerView's handed-out path does,
+            // so an empty line or no clips is not a silent missed break.
+            music.logBreakSkipped(after: k, reason: PlaybackLog.handedOutReason(.emptyLine))
             music.skipInterlude()
             return
         }
@@ -457,6 +470,8 @@ final class TalkoverCoordinator {
         let token = generation
         run = nil // a finished run for an earlier boundary
         book.claim(key(k))
+        // #304 R1 (-Atlas): this boundary now has work: a queued next song is trimmed at once.
+        music.boundaryWorkWasArmed(afterTrack: k)
         taking = Task { @MainActor [weak self] in
             await self?.take(k, token: token)
             self?.taking = nil
@@ -480,7 +495,10 @@ final class TalkoverCoordinator {
         if let counts = StationRatingBreakNarrowing.droppedCounts(taken, excluding: djSession.excludedSongIDs) {
             trace(.narrowed(counts, k))   // Echo's #396 room N1: counts only
         }
-        guard let prepared = StationRatingBreakNarrowing.narrowed(taken, excluding: djSession.excludedSongIDs) else {
+        guard let ratingFiltered = StationRatingBreakNarrowing.narrowed(taken, excluding: djSession.excludedSongIDs),
+              let prepared = BreakHandoffPolicy.filteringUnplayableNext(
+                  ratingFiltered, unplayableNextTrackID: music.unplayableNextTrackID(after: k)
+              ) else {
             djSession.talkoverDropped(afterTrack: k)
             return // owned: the boundary skips, as when the session drops everything
         }
@@ -518,6 +536,9 @@ final class TalkoverCoordinator {
             if song?.index == k, !music.isPlaying { cancelRun(.userStop) }
             return
         }
+        // #304 R1 (-Atlas): the queued next song (if any) is gone before the duck starts, so the
+        // voice never talks over it. Usually already trimmed at the claim; this is the last gate.
+        music.boundaryWorkWasArmed(afterTrack: k)
         guard interlude.duckForTalkover(afterTrack: k) else {
             // The duck did not activate (or the system holds playback): the gap break takes it.
             if var r = run, r.cancelled == nil, r.phase != .done {
@@ -623,6 +644,21 @@ final class TalkoverCoordinator {
         cancelRun(cancel)
         // A revoke drops the held break: it must not be narrated later in the gap.
         if cancel == .revoked, let h = held, afterTrack == nil || afterTrack == h.afterTrack { drop(h.afterTrack) }
+    }
+
+    /// #195 N1 (-Fry): a run armed for this song, duck window included, whose voice has not started.
+    var hasArmedTalkover: Bool {
+        guard let r = run, r.cancelled == nil else { return false }
+        return r.phase == .armed
+    }
+
+    /// #195 N1 (-Fry): a media services reset in the arm/duck window. The run is cancelled as a
+    /// route removal (its predecoded players are dead) and its duck is released. The held break
+    /// has not aired, so it still airs once in the gap. `stillArmed` then ends the arm task.
+    func cancelArmedTalkoverAfterMediaReset() {
+        guard hasArmedTalkover else { return }
+        cancelRun(.routeRemoved)
+        interlude.releaseTalkoverDuck()
     }
 
     private func cancelRun(_ reason: TalkoverCancel) {

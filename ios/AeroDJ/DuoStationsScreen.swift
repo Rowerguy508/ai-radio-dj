@@ -164,6 +164,11 @@ struct DuoStationsScreen: View {
     let onSharedInbox: (() -> Void)?
 
     @Environment(\.foldPoseOverride) private var foldOverride
+    /// #507 rest: the system's hinge and divisions in this screen's own points
+    /// (`FoldDivisionProbe`). Empty on SDKs without the API. Only the open Duo draws this screen,
+    /// so no iPhone or closed-Duo layout reads them.
+    @State private var foldHinge: FoldAwareness.HingeSample?
+    @State private var foldDivisions: [FoldAwareness.Division] = []
     /// The rail's ⋯ panel, as on the player (`FoldedPlayer.moreOpen`).
     @State private var moreOpen = false
 
@@ -178,11 +183,22 @@ struct DuoStationsScreen: View {
         GeometryReader { proxy in
             let width = Double(proxy.size.width)
             let height = Double(proxy.size.height)
-            let fold = verticalFold(leadingInset: Double(proxy.safeAreaInsets.leading))
-            let geometry = DuoStationsLayout.geometry(containerWidth: width, containerHeight: height,
-                                                      foldMinX: fold?.minX, foldMaxX: fold?.maxX)
+            // Build 54: the reader spans the window's width (see `ignoresSafeArea` below), so its
+            // origin is the window's leading edge and a reported division needs no shift.
+            // #507 rest: the player's book-pose gates (`FoldAwareness.bookPoseFold`) on the
+            // capture's forced pose or the probe's reading. No book-pose fold is today's centred
+            // band. A status column on the leading edge (the Duo turned the other way) moves the
+            // leading page in; 0 in every capture.
+            let geometry = DuoStationsLayout.bookGeometry(containerWidth: width, containerHeight: height,
+                                                          hinge: effectiveFoldHinge,
+                                                          divisions: effectiveFoldDivisions,
+                                                          leadingInset: Double(proxy.safeAreaInsets.leading))
             let inset = CGFloat(DuoStationsLayout.railVerticalInset)
             let pageHeight = max(0, proxy.size.height - inset * 2)
+            // Below the trailing status column when there is one; `inset` everywhere else.
+            let railTop = CGFloat(DuoStationsLayout.railTopInset(
+                trailingUnsafeWidth: Double(proxy.safeAreaInsets.trailing)))
+            let railHeight = max(0, proxy.size.height - railTop - inset)
             ZStack(alignment: .topLeading) {
                 FoldedStyle.background
                     .ignoresSafeArea()
@@ -196,16 +212,23 @@ struct DuoStationsScreen: View {
                     DuoStationsRail(nowPlaying: nowPlaying, playing: playingStation, actions: actions,
                                     dj: dj, scrubber: railScrubber, isShown: isShown, moreOpen: $moreOpen,
                                     onOpenPlayer: onOpenPlayer, onOpenWorkspace: openWorkspace)
-                        .frame(width: CGFloat(RailDLayout.railWidth), height: pageHeight)
+                        .frame(width: CGFloat(RailDLayout.railWidth), height: railHeight)
                         .padding(.leading, CGFloat(geometry.railMinX))
-                        .padding(.top, inset)
+                        .padding(.top, railTop)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
             .overlay {
-                if moreOpen { morePanel(geometry, width: width, height: Double(pageHeight), top: inset) }
+                if moreOpen { morePanel(geometry, width: width, height: Double(railHeight), top: railTop) }
+            }
+            // Same frame as the pages, so a division arrives in the points `geometry` uses.
+            .background {
+                FoldDivisionProbe(hinge: $foldHinge, divisions: $foldDivisions)
             }
         }
+        // Build 54 (-Nova): flush to the window's trailing edge, not the safe area's. Vertical
+        // safe areas still apply. In every capture the horizontal insets are 0, so nothing moves.
+        .ignoresSafeArea(.container, edges: .horizontal)
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("stations.duo.\(style.rawValue)")
@@ -252,12 +275,14 @@ struct DuoStationsScreen: View {
         }
     }
 
-    /// A reported vertical division in this view's points (Studio captures force one; the
-    /// device's comes through the same environment once the probe reports it). Nil keeps the
-    /// centred band.
-    private func verticalFold(leadingInset: Double) -> DuoStationsLayout.Page? {
-        guard let division = foldOverride?.divisions.first(where: { $0.isActive && $0.isVertical }) else { return nil }
-        return DuoStationsLayout.Page(minX: division.minX - leadingInset, maxX: division.maxX - leadingInset)
+    /// The capture's forced pose (`FoldPoseOverride`), else the probe's reading. Nil and empty on
+    /// this SDK, which keeps the centred band.
+    private var effectiveFoldHinge: FoldAwareness.HingeSample? {
+        foldOverride.map { $0.hinge } ?? foldHinge
+    }
+
+    private var effectiveFoldDivisions: [FoldAwareness.Division] {
+        foldOverride?.divisions ?? foldDivisions
     }
 
     @ViewBuilder
@@ -412,6 +437,34 @@ struct DuoStationMark: View {
     }
 }
 
+/// `DuoStationMark` from a `StationRef` (the player's snapshot has no `Station`): the same
+/// fill and monogram rules. The player rail's now-playing thumbnail (build 54 follow-up). -Nova
+struct DuoStationRefMark: View {
+    let ref: StationRef
+    let side: CGFloat
+    let radius: CGFloat
+
+    var body: some View {
+        let style = StationArtStyle.station(ref)
+        let glyph = side * 0.38
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(AeroDJPalette.backing(forLightText: style.color(0)))
+            if style.monogram == "♪" {
+                Image(systemName: "music.note").font(.system(size: glyph * 1.1, weight: .bold))
+            } else {
+                Text(style.monogram)
+                    .font(.system(size: glyph, weight: .heavy, design: .rounded))
+                    .minimumScaleFactor(0.5)
+                    .lineLimit(1)
+            }
+        }
+        .foregroundStyle(.white)
+        .frame(width: side, height: side)
+        .accessibilityHidden(true)
+    }
+}
+
 /// The station's monogram as a glyph (a drawn music note when there is nothing to abbreviate).
 struct DuoStationGlyph: View {
     let station: Station
@@ -484,14 +537,17 @@ struct DuoStationsTiles: View {
     let header: DuoStationsHeaderActions
     let onSelect: (Station.ID) -> Void
 
-    /// Title (52) plus the subtitle line (40), as the mock.
-    private static let headerBlock: Double = 92
+    /// Title (52) plus the subtitle line (40), as the mock (`DuoStationsLayout.tileHeaderBlock`).
+    private static var headerBlock: Double { DuoStationsLayout.tileHeaderBlock }
 
     var body: some View {
         let pages = DuoStationsLayout.pageSplit(stations, pose: geometry.pose)
         let columns = DuoStationsLayout.tileColumns(pose: geometry.pose)
         let rows = geometry.pose == .book ? 2 : 3
-        let tileHeight = DuoStationsLayout.tileHeight(available: pageHeight - Self.headerBlock, rows: rows)
+        // Build 56 (-Nova): two rows (three upright) plus the 24 pt side gutter under the last
+        // row fit the window; the 951 × 669 shots ran the second row into the bottom edge.
+        let tileHeight = DuoStationsLayout.fittedTileHeight(pageHeight: pageHeight, headerBlock: Self.headerBlock,
+                                                            rows: rows)
         ZStack(alignment: .topLeading) {
             ForEach(Array(geometry.pages.enumerated()), id: \.offset) { index, page in
                 VStack(alignment: .leading, spacing: 0) {
@@ -506,10 +562,11 @@ struct DuoStationsTiles: View {
                             }
                         }
                         // Room for the playing ring, which sits outside the tile.
-                        .padding(6)
-                        .padding(.bottom, 8)
+                        .padding(CGFloat(DuoStationsLayout.tileRingInset))
+                        // Scrolled to its end, the last row keeps the 24 pt bottom margin too.
+                        .padding(.bottom, CGFloat(DuoStationsLayout.tileGridBottomPadding))
                     }
-                    .padding(.horizontal, -6)
+                    .padding(.horizontal, -CGFloat(DuoStationsLayout.tileRingInset))
                     .scrollIndicators(.hidden)
                 }
                 .duoPage(page, height: pageHeight)
@@ -550,8 +607,14 @@ struct DuoStationsTiles: View {
                 shape.fill(DuoStationsStyle.fill(station))
                 HStack(alignment: .top) {
                     DuoStationGlyph(station: station, size: 30)
+                        .frame(minWidth: 0, alignment: .leading)
                     Spacer(minLength: 8)
-                    if isPlaying { DuoStationsPlayingChip() }
+                    // Keep "Playing" whole; the monogram scales down when the tile is tight. -Nova
+                    if isPlaying {
+                        DuoStationsPlayingChip()
+                            .fixedSize()
+                            .layoutPriority(1)
+                    }
                 }
                 .padding(18)
                 VStack(alignment: .leading, spacing: 5) {

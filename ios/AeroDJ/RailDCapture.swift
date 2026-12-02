@@ -25,9 +25,66 @@ struct RailDCaptureContainer: View {
     /// The fold band at 820 pt: 396…424, the same as `FoldedColumnLayout.duoHorizontal`.
     static let foldBand = FoldAwareness.Division(minX: 396, minY: 0, width: 28, height: 640, isActive: true)
 
+    /// Build 54 (-Nova): `-AeroDJRailDDeviceWindow YES` draws the landscape frames at the open
+    /// Duo's measured window (951 × 669 pt, the owner's @3x shots) with a centred fold band.
+    static let deviceWindowKey = "AeroDJRailDDeviceWindow"
+    static let deviceWindowSize = CGSize(width: 951, height: 669)
+
+    /// #507 rest (-Nova): the fold the system reports in book pose, margins included, for
+    /// `railDLandscapeSpreadReportedFold`. A scenario, not launch arguments, as on Stations
+    /// (`StationsLayoutCaptureScenario.reportedFoldBand`): the argument override never reached
+    /// the player on iOS CI (run 45154494478 drew the centred band).
+    static let reportedFoldBand = FoldAwareness.Division(minX: 352, minY: 0, width: 64, height: 640, isActive: true)
+
+    /// Build 58 follow-up (-Nova): `-AeroDJCaptureClosedStatusColumn YES` gives the closed-Duo frame
+    /// the device's trailing status column: the container's trailing safe area grows by this much
+    /// (so the player's reader ends where the column starts, as on the device, and its own inset
+    /// reads 0), and the player gets the same width through `trailingSystemInset`, the value
+    /// `StationSplitRoot` derives from the window. Other frames and launches are unchanged.
+    static let closedStatusColumnKey = "AeroDJCaptureClosedStatusColumn"
+    static let closedStatusColumnWidth: Double = 73
+
+    /// #626 (-Nova): the status-column launch exposes the art card to XCUITest (as the on-air
+    /// captures do), so `testClosedDuoRailTucksUnderTheStatusColumn` can check the rail sits right
+    /// of the art. Everywhere else the card stays hidden from accessibility (run 45546301685: no
+    /// `folded.artCard.*` in the tree). Accessibility only; no pixel changes.
+    static var exposesArtCard: Bool { UserDefaults.standard.bool(forKey: closedStatusColumnKey) }
+
+    /// The injected column width for this scenario: 0 unless the launch asks for it on the closed Duo.
+    static func closedStatusColumn(for scenario: StudioCaptureScenario) -> Double {
+        guard scenario.railDFrame == .railDDuoClosed,
+              UserDefaults.standard.bool(forKey: closedStatusColumnKey) else { return 0 }
+        return closedStatusColumnWidth
+    }
+
     static func frame(for scenario: StudioCaptureScenario) -> Frame {
+        sizedFrame(for: scenario)
+    }
+
+    private static func sizedFrame(for scenario: StudioCaptureScenario) -> Frame {
+        let frame = baseFrame(for: scenario)
+        guard UserDefaults.standard.bool(forKey: deviceWindowKey),
+              frame.size == StudioCapture.duoTentContainerSize else { return frame }
+        let size = deviceWindowSize
+        let band = FoldedColumnLayout.duoFoldGutter
+        let fold = frame.fold.map { pose in
+            FoldPoseOverride(hinge: pose.hinge,
+                             divisions: pose.divisions.isEmpty ? [] : [
+                                FoldAwareness.Division(minX: (Double(size.width) - band) / 2, minY: 0, width: band,
+                                                       height: Double(size.height), isActive: true),
+                             ])
+        }
+        return Frame(size: size, sizeClass: frame.sizeClass, sidebar: frame.sidebar, fold: fold)
+    }
+
+    private static func baseFrame(for scenario: StudioCaptureScenario) -> Frame {
         let portrait = StudioCapture.duoWideContainerSize
         let landscape = StudioCapture.duoTentContainerSize
+        if scenario == .railDPortraitOnAir {
+            // #434: a flat hinge, so the player takes the open-Duo path (portrait stays portrait).
+            return Frame(size: portrait, sizeClass: .compact, sidebar: nil,
+                         fold: FoldPoseOverride(hinge: .init(status: .fullyOpen, angleDegrees: 180), divisions: []))
+        }
         switch scenario.railDFrame {
         case .railDDuoClosed:
             return Frame(size: CGSize(width: 390, height: 844), sizeClass: .compact, sidebar: nil, fold: nil)
@@ -37,6 +94,10 @@ struct RailDCaptureContainer: View {
             return Frame(size: landscape, sizeClass: .regular, sidebar: nil,
                          fold: FoldPoseOverride(hinge: .init(status: .partiallyOpen, angleDegrees: 150),
                                                 divisions: [foldBand]))
+        case .railDLandscapeSpreadReportedFold:
+            return Frame(size: landscape, sizeClass: .regular, sidebar: nil,
+                         fold: FoldPoseOverride(hinge: .init(status: .partiallyOpen, angleDegrees: 150),
+                                                divisions: [reportedFoldBand]))
         case .railDLandscapeCentred:
             return Frame(size: landscape, sizeClass: .regular, sidebar: nil,
                          fold: FoldPoseOverride(hinge: .init(status: .fullyOpen, angleDegrees: 180), divisions: []))
@@ -71,7 +132,13 @@ struct RailDCaptureContainer: View {
                     }
                     .navigationSplitViewStyle(.balanced)
                 } else {
-                    NavigationStack { player }
+                    // #626 (-Nova): the safe-area band goes on the player inside the stack. Padded
+                    // outside it, the band never reached the player's reader (run 45466062310: the
+                    // reader stayed 390 wide, `extend` came on top, and the rail drew off-screen).
+                    NavigationStack {
+                        player.modifier(ClosedStatusColumnInset(width: Self.closedStatusColumn(for: scenario)))
+                    }
+                    .modifier(ClosedStatusColumnCapture(width: Self.closedStatusColumn(for: scenario)))
                 }
             }
             .environment(\.horizontalSizeClass, frame.sizeClass)
@@ -96,6 +163,54 @@ struct RailDCaptureContainer: View {
                           DuoStationSwitch.Stop(id: "late-night", name: "Late Night"),
                       ],
                       onOpenStation: { _ in })
+    }
+}
+
+/// The closed Duo's status column in a capture (`RailDCaptureContainer.closedStatusColumnKey`),
+/// on the player itself: a trailing safe-area band of `width` (so the player's reader ends where
+/// the column starts, as under the device's window) and the same width in `trailingSystemInset`.
+/// `width == 0` returns the content as is, so every other capture keeps its pixels.
+private struct ClosedStatusColumnInset: ViewModifier {
+    let width: Double
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if width > 0.5 {
+            content
+                .safeAreaPadding(.trailing, CGFloat(width))
+                .environment(\.trailingSystemInset, width)
+        } else {
+            content
+        }
+    }
+}
+
+/// The stand-in for the device's time and battery ring at the top of the status column
+/// (`ClosedStatusColumnInset` makes the band). `width == 0` returns the content as is.
+private struct ClosedStatusColumnCapture: ViewModifier {
+    let width: Double
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if width > 0.5 {
+            content
+                .overlay(alignment: .topTrailing) {
+                    VStack(spacing: 6) {
+                        Text(verbatim: "12:58")
+                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                        Image(systemName: "battery.75percent")
+                            .font(.system(size: 17))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: CGFloat(width))
+                    .padding(.top, 12)
+                    .ignoresSafeArea(.container, edges: .trailing)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+        } else {
+            content
+        }
     }
 }
 #endif

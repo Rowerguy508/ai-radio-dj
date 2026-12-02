@@ -231,6 +231,8 @@ public final class StationQueueFeed<Item: Sendable> {
     public private(set) var queueStartReported = false
     private var observedKey: StationQueueKey?
     private var observing = false
+    /// The station `follow` follows (#298: `listenerQueueKeptAfterStationTap`).
+    private weak var followedStation: StationConfigurationModel?
     /// #204: the last hand-off, until its start reports. A failed start puts it back.
     private var pendingHandOff: PendingHandOff?
     /// The trigger of the hand-off just returned and not yet finished (#332, -Fry): lets the player
@@ -244,6 +246,9 @@ public final class StationQueueFeed<Item: Sendable> {
         let items: [Item]
         let previousKey: StationQueueKey?
         let previousReported: Bool
+        /// The opener this hand-off recorded, if any. `take` and `fastStartBegan` set it;
+        /// a refill leaves it nil (it does not call `rememberOpened`).
+        let openerID: String?
     }
 
     /// - Parameters:
@@ -407,6 +412,14 @@ public final class StationQueueFeed<Item: Sendable> {
         }
     }
 
+    /// Testing only: set this station's cached openers. The app writes them through `prepare`,
+    /// which also replaces the staged list with the same build, so a test that needs a cached
+    /// song that is not in the current staged list uses this.
+    func seedCachedOpeners(_ items: [Item], for configuration: StationConfiguration) {
+        guard let key = StationQueueKey(configuration) else { return }
+        rememberOpeners(items, for: key)
+    }
+
     private func rememberArtists(of picks: [StationCandidate]) {
         if spacingArtists.count + picks.count > Self.maxSpacingArtists { spacingArtists = [:] }
         for pick in picks { spacingArtists[pick.id] = pick.artistKey }
@@ -444,8 +457,9 @@ public final class StationQueueFeed<Item: Sendable> {
     }
 
     /// #454: one playable song to start `configuration` with, as fast as possible, or nil.
-    /// In order: the staged queue's first song; a song from this station's last build (no catalog
+    /// In order: a song from the staged queue; a song from this station's last build (no catalog
     /// call); else the FIRST seed alone, core songs only (`.only`), and a few picks made playable.
+    /// Staged and cached lookups both skip a recent opener when another song is available (#476).
     /// Screened against the current never/tired exclusions and the songs just played. Never touches
     /// playback, `staged` or `playingKey`; the full build runs separately (`prepare`).
     public func firstSong(for configuration: StationConfiguration) async -> Item? {
@@ -492,9 +506,14 @@ public final class StationQueueFeed<Item: Sendable> {
         return candidates[Int(rng.next() % UInt64(candidates.count))]
     }
 
+    /// The first song that is not one of the station's recent openers, else the first.
+    private func firstAvailableOpener(_ items: [Item], key: StationQueueKey) -> Item? {
+        items.first { !isRecentOpener($0, key: key) } ?? items.first
+    }
+
     /// The first screened song that is not one of the station's recent openers (else the first).
     private func pickOpener(_ items: [Item], key: StationQueueKey, seedIndex: Int) -> Item? {
-        guard let song = items.first(where: { !isRecentOpener($0, key: key) }) ?? items.first else { return nil }
+        guard let song = firstAvailableOpener(items, key: key) else { return nil }
         if let id = songID(song) { lookedUpOpenerSeed[key] = (id, seedIndex) }
         return song
     }
@@ -521,11 +540,25 @@ public final class StationQueueFeed<Item: Sendable> {
         lookedUpOpenerSeed[key] = nil
     }
 
-    /// The first song available without a catalog call: the staged queue's, else a cached opener.
+    /// The first song available without a catalog call: the staged queue when it still has a
+    /// song after screening, else a cached opener. Both paths use `firstAvailableOpener`, so a
+    /// recent opener is skipped when another song is available, and a one-song (or all-recent)
+    /// list still opens with the first. An empty screened staged list falls through to the cache
+    /// (#594), as it did before the paths were unified.
     private func readyFirstSong(for key: StationQueueKey) -> Item? {
-        if let ready = staged, ready.key == key, let song = screened(ready.items, for: key).first { return song }
-        let allowed = cachedOpeners[key]?.filter { mayOpen(with: $0, key: key) } ?? []
-        return allowed.first { !isRecentOpener($0, key: key) } ?? allowed.first
+        let stagedSongs: [Item]
+        if let ready = staged, ready.key == key {
+            stagedSongs = screened(ready.items, for: key)
+        } else {
+            stagedSongs = []
+        }
+        let candidates: [Item]
+        if !stagedSongs.isEmpty {
+            candidates = stagedSongs
+        } else {
+            candidates = cachedOpeners[key]?.filter { mayOpen(with: $0, key: key) } ?? []
+        }
+        return firstAvailableOpener(candidates, key: key)
     }
 
     private func hasReadyFirstSong(for key: StationQueueKey) -> Bool { readyFirstSong(for: key) != nil }
@@ -537,7 +570,8 @@ public final class StationQueueFeed<Item: Sendable> {
     public func fastStartBegan(with song: Item, active: StationConfiguration) -> Bool {
         guard let key = StationQueueKey(active) else { return false }
         pendingHandOff = PendingHandOff(trigger: .idleStart, key: key, revision: currentRatings(for: key).revision,
-                                        items: [], previousKey: playingKey, previousReported: queueStartReported)
+                                        items: [], previousKey: playingKey, previousReported: queueStartReported,
+                                        openerID: songID(song))
         playingKey = key
         queueStartReported = true
         rememberOpened(song, key: key)
@@ -607,6 +641,17 @@ public final class StationQueueFeed<Item: Sendable> {
         if let songCount, songCount <= refillLead { prefetch(committed) }
     }
 
+    /// #298 (-Atlas): a song or search tap started the listener's queue while a station row tap was
+    /// still applying its recipe, so `queueStarted` gave that queue the station committed before the
+    /// recipe was staged. The later tap wins: the queue now belongs to the station committed now
+    /// (including the change the station tap staged), so the next natural boundary keeps the tapped
+    /// songs, the tapped station stays selected, and a later idle Play starts it. Never touches
+    /// playback or `staged`. No-op before `follow`.
+    public func listenerQueueKeptAfterStationTap() {
+        guard let station = followedStation else { return }
+        queueStarted(for: station.committedDisplayed)
+    }
+
     /// The one call at a natural boundary, after the break, before the next song loads. `queue` is
     /// the playing queue and `finishedIndex` the song that just ended. Returns the queue to start
     /// instead of loading `queue[finishedIndex + 1]`, or `nil` to load it exactly as today:
@@ -648,7 +693,8 @@ public final class StationQueueFeed<Item: Sendable> {
         }
         // Fry nit 1 (PR B): a failed start restores the screened list, never the unscreened build.
         pendingHandOff = PendingHandOff(trigger: .refill, key: key, revision: ready.revision, items: allowed,
-                                        previousKey: playingKey, previousReported: queueStartReported)
+                                        previousKey: playingKey, previousReported: queueStartReported,
+                                        openerID: nil)
         staged = nil
         playingKey = key
         // Echo (PR B): the last song is NOT screened. It is the song the DJ's break at this boundary
@@ -677,6 +723,14 @@ public final class StationQueueFeed<Item: Sendable> {
     /// active station's music settings changed since the playing queue started and its queue is
     /// staged; `nil` keeps the current queue (today's behavior). `playbackMayStart` false (a held
     /// start) always keeps the current queue: the existing deferral rules run unchanged.
+    /// #304 R1 (-Atlas): whether `takeForBoundary` would try a station switch at the next natural
+    /// boundary (the active station is not the playing queue's). Read-only: no build, no log, and
+    /// it does not adopt a key the way `take` does for a queue whose start was never reported.
+    public func stationSwitchPending(active: StationConfiguration) -> Bool {
+        guard let key = StationQueueKey(active), key != playingKey else { return false }
+        return playingKey != nil || queueStartReported
+    }
+
     public func takeForBoundary(active: StationConfiguration, playbackMayStart: Bool) -> [Item]? {
         take(.songBoundary, active: active, playbackMayStart: playbackMayStart, requireChange: true)
     }
@@ -713,7 +767,8 @@ public final class StationQueueFeed<Item: Sendable> {
         }
         // Fry nit 1 (PR B): a failed start restores the screened list, never the unscreened build.
         pendingHandOff = PendingHandOff(trigger: trigger, key: key, revision: ready.revision, items: items,
-                                        previousKey: playingKey, previousReported: queueStartReported)
+                                        previousKey: playingKey, previousReported: queueStartReported,
+                                        openerID: items.first.flatMap { songID($0) })
         staged = nil
         playingKey = key
         if let first = items.first { rememberOpened(first, key: key) }
@@ -725,6 +780,9 @@ public final class StationQueueFeed<Item: Sendable> {
     /// back: the playing queue keeps its own station (`playingKey`) and the station's songs are
     /// staged again (unless a newer build is already staged), so the next boundary or Play retries.
     /// `.started` and `.superseded` keep the hand-off. A queue start reported since (a tap) wins.
+    /// A failed start also drops `openerID` when it is still `recentOpeners.last` (#476 / #594):
+    /// that song never opened the station, so a retry's `firstSong` can still start with it.
+    /// A refill leaves `openerID` nil, so a failed refill does not evict the real last opener.
     public func handOffFinished(_ result: StationHandOffResult) {
         guard let handOff = pendingHandOff else { return }
         pendingHandOff = nil
@@ -732,7 +790,17 @@ public final class StationQueueFeed<Item: Sendable> {
         playingKey = handOff.previousKey
         queueStartReported = handOff.previousReported
         if staged == nil { staged = (handOff.key, handOff.revision, handOff.items) }
+        forgetOpened(handOff.openerID, key: handOff.key)
         log(.handOffFailed(handOff.trigger))
+    }
+
+    /// Drops `id` from opener memory only when it is still the most recent opener of `key`.
+    /// Safer than removing that ID wherever it sits: if a newer opener was recorded while this
+    /// hand-off was pending, memory is left alone rather than pulled from the middle.
+    private func forgetOpened(_ id: String?, key: StationQueueKey) {
+        guard let id, var recent = recentOpeners[key], recent.last == id else { return }
+        recent.removeLast()
+        recentOpeners[key] = recent.isEmpty ? nil : recent
     }
 
     private func keep(_ trigger: StationQueueTrigger, _ reason: StationQueueKeepReason) -> [Item]? {
@@ -748,6 +816,7 @@ public final class StationQueueFeed<Item: Sendable> {
     public func follow(_ station: StationConfigurationModel) {
         guard !observing else { return }
         observing = true
+        followedStation = station
         track(station)
     }
 

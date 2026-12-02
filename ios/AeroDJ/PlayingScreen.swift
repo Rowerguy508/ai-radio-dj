@@ -38,11 +38,16 @@ struct PlayingScreen: View {
     #if DEBUG
     @SceneStorage("aerodj.continuity.station") private var continuityStation = ""
     @SceneStorage("aerodj.continuity.playback") private var continuityPlayback = ""
+    /// The scroll guard's phase, for the continuity test's adoption wait.
+    @SceneStorage("aerodj.continuity.anchorPhase") private var continuityAnchorPhase = ""
     #endif
     @State private var showWorkspace = false
     /// Collapse on the unfolded rail shows the centred column. The container size stays,
     /// and nothing starts or stops. A real fold clears it.
     @State private var duoCollapsed = false
+    /// Lives above the placement switch. Each scroller names itself, so a fold
+    /// arms the machine on the first `scrollPosition` write, with no clock.
+    @State private var scrollAnchorMachine = DisplayContinuity.ScrollAnchorMachine()
     /// One search session above the compact/Studio switch so a fold cannot wipe results.
     @StateObject private var studioSearch = StudioSearchModel()
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -78,22 +83,15 @@ struct PlayingScreen: View {
         return CGSize(width: splitMeasure.containerWidth, height: splitMeasure.containerHeight)
     }
 
-    private var scrollAnchor: Binding<String?> {
+    private var scrollAnchorStored: Binding<String?> {
         Binding(
             get: { storedScrollAnchor.isEmpty ? nil : storedScrollAnchor },
-            set: { next in
-                let stored = next ?? ""
-                #if DEBUG
-                // The continuity probe scrolls to a row, then the placement switch
-                // builds a new scroll view. That view's first layout pass reports
-                // the art id. Keep the row so the new view scrolls back to it.
-                if storedScrollAnchor.hasPrefix("continuity.row."), !stored.hasPrefix("continuity.row.") {
-                    return
-                }
-                #endif
-                if stored != storedScrollAnchor { storedScrollAnchor = stored }
-            }
+            set: { storedScrollAnchor = $0 ?? "" }
         )
+    }
+
+    private var scrollHandle: PlayerScrollAnchorHandle {
+        PlayerScrollAnchorHandle(stored: scrollAnchorStored, machine: $scrollAnchorMachine)
     }
 
     #if DEBUG
@@ -169,6 +167,9 @@ struct PlayingScreen: View {
             .onChange(of: playbackToken, initial: true) { _, token in
                 continuityPlayback = token
             }
+            .onChange(of: scrollAnchorMachine.phaseName, initial: true) { _, name in
+                continuityAnchorPhase = name
+            }
             #endif
         }
         .overlay(alignment: .topLeading) {
@@ -206,7 +207,10 @@ struct PlayingScreen: View {
         .modifier(TentPoseGate(player: tentPlayer))
         .sheet(isPresented: $showWorkspace) {
             NavigationStack {
-                workspace
+                WorkspaceView(studio: studio, content: content, snapshot: snapshot, actions: actions,
+                              search: search, studioSearch: studioSearch, segment: $segment,
+                              onClose: { showWorkspace = false },
+                              outerHorizontalInset: StudioLayoutMetrics.edgeInset)
                     .environment(\.artStation, currentStation)
                     .padding(.horizontal, CGFloat(StudioLayoutMetrics.edgeInset))
                     .navigationTitle(heading.header.name)
@@ -238,7 +242,8 @@ struct PlayingScreen: View {
                 hasRegularWidth: horizontalSizeClass == .regular,
                 containerWidth: width,
                 containerHeight: Double(routeHeight),
-                accessibilityTextSize: typeSize.isAccessibilitySize
+                accessibilityTextSize: typeSize.isAccessibilitySize,
+                isPhoneIdiom: DeviceIdiom.isPhone
             ).controlPlacement ?? .phoneBottom
             // Build 51 (-Atlas): the Stations sidebar open on the open Duo leaves a regular,
             // window-tall detail too narrow for the two halves. It keeps the rail: the centred
@@ -249,11 +254,19 @@ struct PlayingScreen: View {
                                                      containerHeight: Double(routeHeight))
             // The 01-folded reskin draws back and ⋯ itself. FoldedPlayer.body picks its body
             // with the same rule (FoldedOuterLayout.usesOuterReskin: phone width and a track,
-            // never height), so the bar and the body cannot disagree.
-            let showsTrack: Bool = { if case .track = content { return true } else { return false } }()
+            // never height), so the bar and the body cannot disagree. #434: Idle and Starting
+            // are in the folded player too (`FoldedOuterLayout.reskinShows`).
+            let showsTrack = FoldedOuterLayout.reskinShows(content)
             // A split host draws FoldedPlayer.splitMeasured, which has no reskin, so it keeps the bar.
-            let usesOuterReskin = splitCanvas == nil && !railColumn
-                && FoldedOuterLayout.usesOuterReskin(containerWidth: width, showsTrack: showsTrack)
+            // #574 rework (owner: no compact player on the Duo's landscape split): the 320 / 410 /
+            // 500 × 640 slices are the exception. splitMeasured draws the reskin's Rail D there
+            // (`SplitViewLayout.keepsRailD`, with a track), so back and ⋯ move in as on the phone.
+            let splitKeepsRailD = showsTrack && splitCanvas != nil && splitMeasure.map {
+                SplitViewLayout.keepsRailD(containerWidth: $0.containerWidth, containerHeight: $0.containerHeight,
+                                           leadingInset: $0.leading, trailingInset: $0.trailing)
+            } == true
+            let usesOuterReskin = splitKeepsRailD || (splitCanvas == nil && !railColumn
+                && FoldedOuterLayout.usesOuterReskin(containerWidth: width, showsTrack: showsTrack))
             let hasRail = placement == .duoHorizontal || railColumn
             let showsRail = hasRail && !duoCollapsed
             let movesMoreIntoThePlayer = placement != .phoneBottom || usesOuterReskin || railColumn
@@ -283,7 +296,7 @@ struct PlayingScreen: View {
                          splitBarEdge: barEdge,
                          layoutSize: splitCanvas,
                          splitHost: splitCanvas == nil ? nil : splitMeasure,
-                         scrollAnchor: scrollAnchor)
+                         scrollHandle: scrollHandle)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("layout.compact")
                 .foldedToolbar(heading.header, reviewCount: dj.reviewCount,
@@ -330,7 +343,8 @@ struct PlayingScreen: View {
         DisplayContinuity.layout(hasRegularWidth: horizontalSizeClass == .regular,
                                  containerWidth: containerWidth,
                                  containerHeight: containerHeight,
-                                 accessibilityTextSize: typeSize.isAccessibilitySize)
+                                 accessibilityTextSize: typeSize.isAccessibilitySize,
+                                 isPhoneIdiom: DeviceIdiom.isPhone)
     }
 
     private var studioIdentity: String {
