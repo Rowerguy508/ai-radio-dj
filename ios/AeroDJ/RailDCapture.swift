@@ -29,6 +29,8 @@ struct RailDCaptureContainer: View {
     /// Duo's measured window (951 × 669 pt, the owner's @3x shots) with a centred fold band.
     static let deviceWindowKey = "AeroDJRailDDeviceWindow"
     static let deviceWindowSize = CGSize(width: 951, height: 669)
+    /// Continuity v2: the closed Duo turned sideways (owner b61 shot 2, 2034 × 1398 px at @3x).
+    static let closedLandscapeSize = CGSize(width: 678, height: 466)
 
     /// #507 rest (-Nova): the fold the system reports in book pose, margins included, for
     /// `railDLandscapeSpreadReportedFold`. A scenario, not launch arguments, as on Stations
@@ -66,8 +68,13 @@ struct RailDCaptureContainer: View {
         closedStatusColumn(for: scenario) > 0.5 && UserDefaults.standard.bool(forKey: hidesTestStationTagKey)
     }
 
+    /// Continuity v2 (-Nova): the closed Duo sideways' status column, about 84 pt in the owner's
+    /// build 61 shot 2 (the system back sat in it). Always on in `railDDuoClosedLandscape`.
+    static let closedLandscapeStatusColumnWidth: Double = 84
+
     /// The injected column width for this scenario: 0 unless the launch asks for it on the closed Duo.
     static func closedStatusColumn(for scenario: StudioCaptureScenario) -> Double {
+        if scenario == .railDDuoClosedLandscape { return closedLandscapeStatusColumnWidth }
         guard scenario.railDFrame == .railDDuoClosed,
               UserDefaults.standard.bool(forKey: closedStatusColumnKey) else { return 0 }
         return closedStatusColumnWidth
@@ -104,6 +111,16 @@ struct RailDCaptureContainer: View {
         switch scenario.railDFrame {
         case .railDDuoClosed:
             return Frame(size: CGSize(width: 390, height: 844), sizeClass: .compact, sidebar: nil, fold: nil)
+        case .railDDuoClosedLandscape:
+            return Frame(size: closedLandscapeSize, sizeClass: .compact, sidebar: nil, fold: nil)
+        case .railDBookPortrait:
+            // A reported hinge and a vertical band down the middle: the open Duo held as a book.
+            let band = FoldedColumnLayout.duoFoldGutter
+            return Frame(size: portrait, sizeClass: .compact, sidebar: nil,
+                         fold: FoldPoseOverride(hinge: .init(status: .partiallyOpen, angleDegrees: 150),
+                                                divisions: [FoldAwareness.Division(
+                                                    minX: (Double(portrait.width) - band) / 2, minY: 0, width: band,
+                                                    height: Double(portrait.height), isActive: true)]))
         case .railDPortraitSidebar:
             return Frame(size: portrait, sizeClass: .regular, sidebar: 290, fold: nil)
         case .railDLandscapeSpread:

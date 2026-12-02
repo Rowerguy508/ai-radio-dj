@@ -10,10 +10,17 @@ import UIKit
 /// rail-d-duo-closed-status-column-ax5 (AX5 overflow follow-up),
 /// rail-d-duo-closed-status-column-ax3 (owner, Nov 27: names wrap at large text), rail-d-duo-open-portrait,
 /// rail-d-duo-open-portrait-sidebar, rail-d-duo-open-landscape-spread,
-/// rail-d-duo-open-landscape-centred, rail-d-duo-open-landscape-sidebar. Not required:
-/// rail-d-duo-open-landscape-book-collapsed (#548, the spread's frame with the rail collapsed),
+/// rail-d-duo-open-landscape-centred, rail-d-duo-open-landscape-sidebar, and continuity v2's
+/// rail-d-duo-closed-landscape-status-column and rail-d-duo-open-book. Not required:
 /// rail-d-duo-open-landscape-book-reported-fold and rail-d-duo-open-landscape-book-more-ax (#507 rest,
 /// a wider off-centre fold).
+///
+/// Continuity v2 (owner b61, confirmed Dec 2 2026, -Nova): wherever the player has a hinge (the
+/// open Duo), it draws the closed Duo's look: shot 1's header with Back, the 40 pt title row with
+/// the star beside it, Up next capped at 3 rows with the chips 16 pt under it, and the closed
+/// rail starting with ⋯ (no MC thumbnail, no Collapse). #548's collapsed book column is gone with
+/// Collapse, so `rail-d-duo-open-landscape-book-collapsed` is no longer taken. iPad frames with
+/// no hinge (`rail-d-duo-open-portrait`, the sidebar frames) keep their layout.
 /// A frame bigger than the simulator window is skipped, as in `AppWideLayoutTests`.
 final class RailDLayoutTests: XCTestCase {
     private static let closed = CGSize(width: 390, height: 844)
@@ -27,6 +34,14 @@ final class RailDLayoutTests: XCTestCase {
     private static let railEdgeInset: CGFloat = 8
     /// `RailDCaptureContainer.closedStatusColumnWidth`: the closed Duo's status column (≈ 73 pt).
     private static let statusColumn: CGFloat = 73
+    /// Continuity v2: `RailDCaptureContainer.closedLandscapeSize` and
+    /// `closedLandscapeStatusColumnWidth`, the closed Duo turned sideways.
+    private static let closedLandscape = CGSize(width: 678, height: 466)
+    private static let closedLandscapeStatusColumn: CGFloat = 84
+    /// `DuoStationsLayout.statusColumnClearance`: the rail's top under the status cluster.
+    private static let statusColumnClearance: CGFloat = 124
+    /// `DuoUpNextTimeline.visibleRowLimit`.
+    private static let upNextRowLimit = 3
 
     override func setUp() {
         continueAfterFailure = false
@@ -97,6 +112,56 @@ final class RailDLayoutTests: XCTestCase {
         assertNoHorizontalBar(app)
         try assertClosedChip(app, rail: rail)
         save(app, "rail-d-duo-closed-status-column", container: any["capture.railDContainer"])
+    }
+
+    /// Continuity v2 (owner b61 shot 2, confirmed Dec 2 2026, -Nova): the closed Duo turned
+    /// sideways (678 × 466 pt) with its trailing status column (84 pt). The closed reskin, not
+    /// the centred column: shot 1's column (Back in the header, art, the title with the star
+    /// beside it), the page beside it with Up next (at most 3 rows) and the station chips 16 pt
+    /// under it, and the closed rail in the status column, tucked under the status cluster as on
+    /// the open Duo (#626). The header's Back replaces the system one.
+    @MainActor
+    func testClosedDuoLandscapeStatusColumn() throws {
+        let app = try launch("railDDuoClosedLandscape", container: Self.closedLandscape, orientation: .landscapeLeft)
+        let any = app.descendants(matching: .any)
+        XCTAssertTrue(any["folded.outerLandscape"].waitForExistence(timeout: 15),
+                      "the closed reskin sideways\n\(app.debugDescription)")
+        XCTAssertFalse(any["folded.wideColumn"].exists, "not the centred column")
+        let box = try settledContainer(app, size: Self.closedLandscape)
+        let rail = try assertRail(app, id: "folded.closedRail", hasCollapse: false)
+        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail), "rail \(rail) left the container \(box)")
+        let columnMinX = box.maxX - Self.closedLandscapeStatusColumn
+        XCTAssertGreaterThanOrEqual(rail.minX, columnMinX - 3, "rail \(rail) is not in the status column of \(box)")
+        // Tucked under the status cluster: the rail starts `statusColumnClearance` below the top.
+        XCTAssertGreaterThanOrEqual(rail.minY, box.minY + Self.statusColumnClearance - 4,
+                                    "rail \(rail) is not under the status cluster")
+        assertNoHorizontalBar(app)
+        let back = app.buttons["folded.back"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 5), "Back in the header\n\(app.debugDescription)")
+        XCTAssertEqual(back.label, "Back")
+        assertAtLeastPoints(back.frame.width, 44, "Back \(back.frame)")
+        assertAtLeastPoints(back.frame.height, 44, "Back \(back.frame)")
+        XCTAssertLessThan(back.frame.minX, box.midX, "Back is leading")
+        let title = try assertChipLinesUpWithTitle(app)
+        // Owner (Dec 2): the star stays beside the title (as the centred column had it), not in ⋯.
+        let star = app.buttons["nowPlaying.rating"].firstMatch
+        if star.waitForExistence(timeout: 5) {
+            XCTAssertLessThanOrEqual(star.frame.minX - title.maxX, 24, "the star \(star.frame) is not beside the title \(title)")
+            XCTAssertLessThan(star.frame.maxX, rail.minX, "the star \(star.frame) is in the rail")
+            assertAtLeastPoints(star.frame.width, 44, "star \(star.frame)")
+            assertAtLeastPoints(star.frame.height, 44, "star \(star.frame)")
+        }
+        let upNext = any["duo.upNext"]
+        XCTAssertTrue(upNext.waitForExistence(timeout: 5), "Up next missing\n\(app.debugDescription)")
+        let next = try XCTUnwrap(settledFrame(of: upNext, "Up next"))
+        XCTAssertGreaterThanOrEqual(next.minX, title.maxX - 1, "Up next \(next) sits beside the column \(title)")
+        XCTAssertLessThanOrEqual(next.maxX, rail.minX + 1, "Up next \(next) runs under the rail \(rail)")
+        assertUpNextCapped(upNext)
+        let dial = any.matching(identifier: "duo.stationDial").firstMatch
+        XCTAssertTrue(dial.waitForExistence(timeout: 5), "the station chips\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(dial.frame.minY, next.maxY + 8, "the chips \(dial.frame) overlap Up next \(next)")
+        XCTAssertLessThanOrEqual(dial.frame.maxX, rail.minX + 1, "the chips run under the rail")
+        save(app, "rail-d-duo-closed-landscape-status-column", container: any["capture.railDContainer"])
     }
 
     /// AX5 overflow follow-up (Orion to the owner, from closed-ax5_iPhone-Duo on iOS
@@ -246,12 +311,40 @@ final class RailDLayoutTests: XCTestCase {
         let app = try launch("railDPortraitOnAir", container: Self.portrait, orientation: .portrait)
         let box = try settledContainer(app, size: Self.portrait)
         let any = app.descendants(matching: .any)
-        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: false)
+        try assertOpenDuoContinuity(app, rail: rail)
         XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
         XCTAssertTrue(any["dj.onAir"].waitForExistence(timeout: 10), "On Air missing\n\(app.debugDescription)")
         assertOrbOnlyArtCard(app)
         save(app, "rail-d-duo-open-portrait-onair",
              container: app.descendants(matching: .any)["capture.railDContainer"])
+    }
+
+    /// Continuity v2 (owner b61 shot 3, -Nova): the open Duo upright in book pose (640 × 820, a
+    /// reported hinge, the fold down the middle). The closed Duo's look: the column (header with
+    /// Back, art, the title with the star beside it) before the fold, Up next (at most 3 rows) and
+    /// the chips after it, the closed rail starting with ⋯ under the status cluster.
+    @MainActor
+    func testOpenBookPortrait() throws {
+        let app = try launch("railDBookPortrait", container: Self.portrait, orientation: .portrait)
+        let box = try settledContainer(app, size: Self.portrait)
+        let any = app.descendants(matching: .any)
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: false)
+        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
+        assertNoHorizontalBar(app)
+        try assertOpenDuoContinuity(app, rail: rail)
+        let foldMin = box.minX + (Self.portrait.width - 28) / 2
+        let foldMax = box.minX + (Self.portrait.width + 28) / 2
+        let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"))
+        XCTAssertLessThanOrEqual(track.maxX, foldMin + 1, "the column \(track) ends before the fold")
+        let title = try assertChipLinesUpWithTitle(app)
+        XCTAssertLessThanOrEqual(title.maxX, foldMin + 1, "the title \(title) ends before the fold")
+        let upNext = any["duo.upNext"]
+        XCTAssertTrue(upNext.waitForExistence(timeout: 5), "Up next missing\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(upNext.frame.minX, foldMax - 1, "Up next \(upNext.frame) is after the fold")
+        assertUpNextCapped(upNext)
+        assertNothingInteractiveOnTheFold(app, box: box, foldMin: foldMin, foldMax: foldMax)
+        save(app, "rail-d-duo-open-book", container: any["capture.railDContainer"])
     }
 
     @MainActor
@@ -267,18 +360,21 @@ final class RailDLayoutTests: XCTestCase {
         let app = try launch("railDLandscapeSpread", container: Self.landscape, orientation: .landscapeLeft)
         let box = try settledContainer(app, size: Self.landscape)
         let any = app.descendants(matching: .any)
-        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: false)
         XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
         assertNoHorizontalBar(app)
+        try assertOpenDuoContinuity(app, rail: rail)
         let title = try assertChipLinesUpWithTitle(app)
         let foldMin = box.minX + Self.foldMinX
         let foldMax = box.minX + Self.foldMaxX
-        // L1: the art in the leading half, the type after the fold.
+        // Continuity v2 (owner b61 shot 4): the closed Duo's column (art, then the title under
+        // it) in the leading half; Up next and the chips after the fold.
         let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"))
         XCTAssertLessThanOrEqual(track.maxX, foldMin + 1, "the art column ends before the fold")
-        XCTAssertGreaterThanOrEqual(title.minX, foldMax - 1, "the title starts after the fold")
+        XCTAssertLessThanOrEqual(title.maxX, foldMin + 1, "the title \(title) sits under the art, before the fold")
         XCTAssertTrue(any["duo.upNext"].exists, "Up next in the trailing half")
         XCTAssertGreaterThanOrEqual(any["duo.upNext"].frame.minX, foldMax - 1)
+        assertUpNextCapped(any["duo.upNext"])
         // Nothing interactive on the fold.
         assertNothingInteractiveOnTheFold(app, box: box, foldMin: foldMin, foldMax: foldMax, top: track.minY)
         save(app, "rail-d-duo-open-landscape-spread",
@@ -290,16 +386,18 @@ final class RailDLayoutTests: XCTestCase {
         let app = try launch("railDLandscapeCentred", container: Self.landscape, orientation: .landscapeLeft)
         let box = try settledContainer(app, size: Self.landscape)
         let any = app.descendants(matching: .any)
-        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: false)
         XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
         assertNoHorizontalBar(app)
+        try assertOpenDuoContinuity(app, rail: rail)
         // Build 54 (4), -Nova: the open Duo (a hinge is reported) is the L1 spread even flat. L2
         // centred the art and title across the fold and pushed Up next past the bottom edge.
         let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"))
         XCTAssertLessThanOrEqual(track.maxX, box.minX + Self.foldMinX + 1, "the art column ends before the fold")
         let chip = any["dj.ready"]
         XCTAssertTrue(chip.waitForExistence(timeout: 5), "DJ chip missing\n\(app.debugDescription)")
-        XCTAssertGreaterThanOrEqual(chip.frame.minX, box.minX + Self.foldMaxX - 1, "the chip sits after the fold")
+        // Continuity v2: the DJ chip sits under the title in the art's column, before the fold.
+        XCTAssertLessThanOrEqual(chip.frame.maxX, box.minX + Self.foldMinX + 1, "the chip sits before the fold")
         XCTAssertGreaterThanOrEqual(any["duo.upNext"].frame.minX, box.minX + Self.foldMaxX - 1)
         save(app, "rail-d-duo-open-landscape-centred",
              container: app.descendants(matching: .any)["capture.railDContainer"])
@@ -324,8 +422,8 @@ final class RailDLayoutTests: XCTestCase {
 
     /// #507 rest (-Nova): book pose with the fold the system reports, margins included: wider than
     /// the centred band and off the centre (352…416 at 820 × 640, `railDLandscapeSpreadReportedFold`).
-    /// The player (art) ends before it; the title, the DJ chip, Up next, the star and the full rail
-    /// start after it; nothing hittable sits on it; the targets stay 44 pt.
+    /// Continuity v2: the column (art, title with the star beside it, the DJ chip) ends before it;
+    /// Up next and the rail start after it; nothing hittable sits on it; the targets stay 44 pt.
     @MainActor
     func testOpenLandscapeSpreadReportedFold() throws {
         let foldMinX: CGFloat = 352
@@ -337,22 +435,24 @@ final class RailDLayoutTests: XCTestCase {
                              orientation: .landscapeLeft, extra: ["-AeroDJForcePhoneIdiom", "YES"])
         let box = try settledContainer(app, size: Self.landscape)
         let any = app.descendants(matching: .any)
-        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: false)
         XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
         assertNoHorizontalBar(app)
+        try assertOpenDuoContinuity(app, rail: rail)
         let title = try assertChipLinesUpWithTitle(app)
         let foldMin = box.minX + foldMinX
         let foldMax = box.minX + foldMinX + foldWidth
         let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"))
         XCTAssertLessThanOrEqual(track.maxX, foldMin + 1, "the art column \(track) ends before the fold")
-        XCTAssertGreaterThanOrEqual(title.minX, foldMax - 1, "the title \(title) starts after the fold")
+        // Continuity v2: the title (and the star beside it) under the art, before the fold.
+        XCTAssertLessThanOrEqual(title.maxX, foldMin + 1, "the title \(title) ends before the fold")
         XCTAssertGreaterThanOrEqual(rail.minX, foldMax - 1, "the rail \(rail) is after the fold")
         let upNext = any["duo.upNext"]
         XCTAssertTrue(upNext.waitForExistence(timeout: 5), "Up next missing\n\(app.debugDescription)")
         XCTAssertGreaterThanOrEqual(upNext.frame.minX, foldMax - 1, "Up next \(upNext.frame) is after the fold")
         let star = app.buttons["nowPlaying.rating"].firstMatch
         XCTAssertTrue(star.waitForExistence(timeout: 5), "the star is missing\n\(app.debugDescription)")
-        XCTAssertGreaterThanOrEqual(star.frame.minX, foldMax - 1, "the star \(star.frame) is after the fold")
+        XCTAssertLessThanOrEqual(star.frame.maxX, foldMin + 1, "the star \(star.frame) sits beside the title, before the fold")
         assertAtLeastPoints(star.frame.width, 44, "star \(star.frame)")
         assertAtLeastPoints(star.frame.height, 44, "star \(star.frame)")
         assertNothingInteractiveOnTheFold(app, box: box, foldMin: foldMin, foldMax: foldMax, top: track.minY)
@@ -382,9 +482,9 @@ final class RailDLayoutTests: XCTestCase {
 
     /// `fold`: the forced band in container points (#507 rest), checked with
     /// `assertNothingInteractiveOnTheFold` below the header row. Nil (flat) skips that check.
-    /// #507 rest (-Nova): the rail's ⋯ panel in book pose at accessibility text. It grows inward
-    /// as its rows wrap; it stops at the content column, after the reported fold (352…416), and
-    /// every row stays a 44 pt target.
+    /// #507 rest (-Nova): the rail's ⋯ in book pose at accessibility text. Continuity v2: ⋯ is the
+    /// closed rail's system menu (Tune, Connections; the star stays beside the title), no longer
+    /// the custom panel. Its rows open inward of the rail, after the reported fold (352…416).
     @MainActor
     func testOpenLandscapeBookPoseMoreMenuAtAccessibilityTextStaysOffTheFold() throws {
         let foldMax: CGFloat = 416
@@ -398,13 +498,10 @@ final class RailDLayoutTests: XCTestCase {
         let more = rail.buttons.matching(identifier: "folded.more").firstMatch
         XCTAssertTrue(more.waitForExistence(timeout: 5), "⋯ missing from the rail\n\(app.debugDescription)")
         more.tap()
-        let menu = any["folded.moreMenu"]
-        XCTAssertTrue(menu.waitForExistence(timeout: 5), "⋯ panel missing\n\(app.debugDescription)")
-        let panel = try XCTUnwrap(settledFrame(of: menu, "⋯ panel"))
-        XCTAssertGreaterThanOrEqual(panel.minX, box.minX + foldMax - 1, "the panel \(panel) reaches the fold")
-        XCTAssertLessThanOrEqual(panel.maxX, rail.frame.minX + 1, "the panel opens inward of the rail")
-        let rows = menu.buttons.matching(NSPredicate(format: "NOT (identifier ENDSWITH %@)", ".label"))
-            .allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
+        XCTAssertFalse(any["folded.moreMenu"].exists, "the custom ⋯ panel is gone on the open Duo")
+        let tune = app.buttons["transport.tune"].firstMatch
+        XCTAssertTrue(tune.waitForExistence(timeout: 5), "Tune missing from ⋯\n\(app.debugDescription)")
+        let rows = [tune, app.buttons["more.connections"].firstMatch].filter { $0.exists && $0.isHittable }
         XCTAssertFalse(rows.isEmpty, "no rows\n\(app.debugDescription)")
         for row in rows {
             assertAtLeastPoints(row.frame.height, 44, "\(row.identifier) \(row.frame)")
@@ -431,21 +528,16 @@ final class RailDLayoutTests: XCTestCase {
         XCTAssertGreaterThan(rail.frame.minX, box.midX, "the rail is on the trailing page")
         // Build 54 follow-up: 8 pt from the window's trailing edge, as on Stations.
         assertRailEdgeInset(rail.frame, trailingEdge: box.maxX)
-        // The now-playing thumbnail in the top slot, still Collapse (the chevron's action).
-        let thumb = app.buttons["folded.collapse"]
-        XCTAssertTrue(thumb.exists, "thumbnail missing\n\(app.debugDescription)")
-        assertAtLeastPoints(thumb.frame.width, 44, "thumbnail \(thumb.frame)")
-        assertAtLeastPoints(thumb.frame.height, 44, "thumbnail \(thumb.frame)")
-        XCTAssertLessThanOrEqual(thumb.frame.minY, rail.frame.minY + 12, "the thumbnail is the top slot")
-        XCTAssertEqual(thumb.label, "Collapse")
-        XCTAssertTrue((thumb.value as? String)?.hasPrefix("Now playing") ?? false,
-                      "thumbnail value \(String(describing: thumb.value))")
+        // Continuity v2 (owner Q2): no MC thumbnail or Collapse; ⋯ is the rail's top slot and
+        // Back is the header's.
+        try assertOpenDuoContinuity(app, rail: rail.frame)
         let play = app.buttons["transport.playPause"]
         XCTAssertTrue(play.exists)
         assertAtLeastPoints(play.frame.height, 44)
         assertAtLeastPoints(play.frame.width, 44)
         // Build 54 (4): Up next on the second page, opposite the art, wholly inside the window
-        // (never clipped at the bottom edge), leading of the rail, under the DJ-break pill.
+        // (never clipped at the bottom edge), leading of the rail. Continuity v2: the DJ-break
+        // pill sits under the title in the art's column; Up next tops the second page.
         let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"))
         let upNext = any["duo.upNext"]
         XCTAssertTrue(upNext.waitForExistence(timeout: 5), "Up next missing\n\(app.debugDescription)")
@@ -457,16 +549,17 @@ final class RailDLayoutTests: XCTestCase {
         assertAtLeastPoints(next.height, 44)
         let pill = any["dj.ready"]
         XCTAssertTrue(pill.waitForExistence(timeout: 5), "the DJ-break pill is gone\n\(app.debugDescription)")
-        XCTAssertGreaterThanOrEqual(next.minY, pill.frame.maxY - 1, "Up next sits under the DJ-break pill")
-        XCTAssertGreaterThanOrEqual(pill.frame.minX, box.midX, "the pill is on the second page")
-        // Build 54 (5): the title, chip and Up next share one leading edge; the star sits right
-        // after the title block (8 pt in the layout; asserted within 24 pt), top-aligned with it.
+        XCTAssertLessThanOrEqual(pill.frame.maxX, track.maxX + 1, "the pill \(pill.frame) is in the art's column \(track)")
+        XCTAssertGreaterThanOrEqual(next.minY, track.minY, "Up next \(next) starts under the page top")
+        assertUpNextCapped(upNext)
+        // Build 54 (5): the title and chip share one leading edge; the star sits right after the
+        // title (8 pt in the layout; asserted within 24 pt), top-aligned with it. Continuity v2:
+        // both in the art's column, so Up next no longer shares the title's leading edge.
         let title = try assertChipLinesUpWithTitle(app)
-        // XCUI reports Up next's frame at its text, which sits the card's 12 pt horizontal
-        // padding (DuoUpNextList) inside the glass; the card's edge is what lines up with the title.
+        XCTAssertLessThanOrEqual(title.maxX, track.maxX + 1, "the title \(title) sits under the art in \(track)")
+        // XCUI reports Up next's frame at its text, the card's 12 pt horizontal padding
+        // (DuoUpNextList) inside the glass.
         let upNextCardInset: CGFloat = 12
-        XCTAssertEqual(next.minX - upNextCardInset, title.minX, accuracy: 1,
-                       "Up next's card (text \(next) less \(upNextCardInset) pt) lines up with the title \(title)")
         // Build 56 (951 × 669 shots, -Nova): the right column stops at least 16 pt
         // (`RailDLayout.openSpreadRailGutter`) short of the rail glass; it ran into it (≈ 2 pt).
         // The glass is 56 pt, 8 pt in from the window edge (asserted above); `folded.systemBar` is
@@ -525,46 +618,23 @@ final class RailDLayoutTests: XCTestCase {
              container: app.descendants(matching: .any)["capture.railDContainer"])
     }
 
-    /// #548, owner's Nov 17 9:53 AM call: the open Duo in book pose with the rail collapsed
-    /// keeps Rail D. The column moves to the leading side of the fold with the closed screen's
-    /// rail (`folded.closedRail`) beside it; the song position is the rail's vertical bar and the
-    /// column has no progress bar. Same frame as the spread (820 x 640, fold 396…424), then
-    /// Collapse. Show rail brings the full rail back. -Nova
+    /// #548 retired by continuity v2 (owner Q2, Dec 2 2026): the open Duo's rail is the closed
+    /// rail, so there is no Collapse and no collapsed book column. The book pose keeps the
+    /// column before the fold with Back in its header; nothing interactive sits on the fold.
+    /// No shot (rail-d-duo-open-landscape-book-collapsed is no longer taken). -Nova
     @MainActor
-    func testOpenLandscapeBookPoseCollapsed() throws {
+    func testOpenLandscapeBookPoseHasNoCollapse() throws {
         let app = try launch("railDLandscapeSpread", container: Self.landscape, orientation: .landscapeLeft)
         let box = try settledContainer(app, size: Self.landscape)
         let any = app.descendants(matching: .any)
-        let collapse = app.buttons["folded.collapse"]
-        XCTAssertTrue(collapse.waitForExistence(timeout: 10), "Collapse missing\n\(app.debugDescription)")
-        collapse.tap()
-        XCTAssertTrue(any["folded.bookColumn"].waitForExistence(timeout: 10),
-                      "the collapsed book pose is not the book column\n\(app.debugDescription)")
-        XCTAssertFalse(any["folded.systemBar"].exists, "the full rail is still up")
-        let rail = try assertRail(app, id: "folded.closedRail", hasCollapse: false)
-        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
-        assertNoHorizontalBar(app)
-        let column = try XCTUnwrap(settledFrame(of: any["folded.bookColumn.column"], "book column"))
-        let bar = any["playback.progress"].frame
-        XCTAssertGreaterThanOrEqual(bar.minX, column.maxX - 1, "the song-position bar \(bar) is in the column \(column)")
-        XCTAssertGreaterThanOrEqual(rail.minX, column.maxX - 1, "the rail is trailing of the column")
-        let foldMin = box.minX + Self.foldMinX
-        let foldMax = box.minX + Self.foldMaxX
-        XCTAssertLessThanOrEqual(column.maxX, foldMin + 1, "the column ends before the fold")
-        XCTAssertLessThanOrEqual(rail.maxX, foldMin + 1, "the rail ends before the fold")
-        let expand = app.buttons["folded.expandRail"]
-        XCTAssertTrue(expand.waitForExistence(timeout: 5), "Show rail missing\n\(app.debugDescription)")
-        XCTAssertTrue(expand.isHittable)
-        assertAtLeastPoints(expand.frame.width, 44)
-        assertAtLeastPoints(expand.frame.height, 44)
-        // Nothing interactive on the fold.
-        assertNothingInteractiveOnTheFold(app, box: box, foldMin: foldMin, foldMax: foldMax)
-        save(app, "rail-d-duo-open-landscape-book-collapsed",
-             container: app.descendants(matching: .any)["capture.railDContainer"])
-        // Show rail: back to the L1 spread with the full rail.
-        expand.tap()
-        XCTAssertTrue(any["folded.systemBar"].waitForExistence(timeout: 10), "Show rail did not bring the rail back")
-        XCTAssertFalse(any["folded.bookColumn"].exists)
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: false)
+        try assertOpenDuoContinuity(app, rail: rail)
+        XCTAssertFalse(any["folded.bookColumn"].exists, "no collapsed book column")
+        XCTAssertFalse(app.buttons["folded.expandRail"].exists, "no Show rail")
+        let back = app.buttons["folded.back"].firstMatch
+        XCTAssertLessThanOrEqual(back.frame.maxX, box.minX + Self.foldMinX + 1, "Back \(back.frame) is in the art's column")
+        assertNothingInteractiveOnTheFold(app, box: box, foldMin: box.minX + Self.foldMinX,
+                                          foldMax: box.minX + Self.foldMaxX)
     }
 
     // MARK: DJ states (Echo, #558): debug-only extra shots, not required in ios.yml
@@ -619,7 +689,9 @@ final class RailDLayoutTests: XCTestCase {
             XCTAssertTrue(any["folded.railColumn"].waitForExistence(timeout: 10),
                           "the sidebar-open detail is not the rail column\n\(app.debugDescription)")
         }
-        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
+        // Continuity v2: the open-Duo frames (a hinge) draw the closed rail, no Collapse; the
+        // sidebar frames keep the rail column and its chevron.
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: layout == .sidebar)
         XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
         assertNoHorizontalBar(app)
         let state = onAir
@@ -663,6 +735,48 @@ final class RailDLayoutTests: XCTestCase {
         let chip = try XCTUnwrap(settledFrame(of: app.descendants(matching: .any)["dj.ready"], "chip"), file: file, line: line)
         XCTAssertLessThanOrEqual(chip.maxX, rail.minX + 1, "the chip \(chip) runs under the rail \(rail)", file: file, line: line)
         XCTAssertLessThan(chip.height, 44, "the DJ chip wrapped: \(chip)", file: file, line: line)
+    }
+
+    /// Continuity v2 (owner Q2, HIG): the open Duo's rail is the closed rail. ⋯ is its top
+    /// control, no MC thumbnail and no Collapse; Back is in shot 1's header, leading of the rail,
+    /// labelled "Back"; every rail control has a VoiceOver label; the star stays beside the title
+    /// (a 44 pt target), never in ⋯.
+    @MainActor
+    private func assertOpenDuoContinuity(_ app: XCUIApplication, rail: CGRect,
+                                         file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertFalse(app.buttons["folded.collapse"].exists, "no Collapse / MC thumbnail on the open Duo",
+                       file: file, line: line)
+        let more = app.buttons["folded.more"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5), "⋯ missing\n\(app.debugDescription)", file: file, line: line)
+        for id in ["folded.more", "transport.playPause", "transport.skip", "queue.affordance", "folded.sleepTimer"] {
+            let control = app.buttons[id].firstMatch
+            XCTAssertFalse(control.label.isEmpty, "\(id) has no VoiceOver label", file: file, line: line)
+            XCTAssertLessThanOrEqual(more.frame.minY, control.frame.minY + 1,
+                                     "⋯ \(more.frame) is not above \(id) \(control.frame)", file: file, line: line)
+        }
+        let back = app.buttons["folded.back"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 5), "Back in the header\n\(app.debugDescription)", file: file, line: line)
+        XCTAssertEqual(back.label, "Back", file: file, line: line)
+        XCTAssertLessThanOrEqual(back.frame.maxX, rail.minX, "Back \(back.frame) is in the header, not the rail",
+                                 file: file, line: line)
+        assertAtLeastPoints(back.frame.width, 44, "Back \(back.frame)", file: file, line: line)
+        assertAtLeastPoints(back.frame.height, 44, "Back \(back.frame)", file: file, line: line)
+        let star = app.buttons["nowPlaying.rating"].firstMatch
+        if star.waitForExistence(timeout: 5) {
+            XCTAssertLessThan(star.frame.maxX, rail.minX, "the star \(star.frame) is beside the title, not in the rail",
+                              file: file, line: line)
+            assertAtLeastPoints(star.frame.width, 44, "star \(star.frame)", file: file, line: line)
+            assertAtLeastPoints(star.frame.height, 44, "star \(star.frame)", file: file, line: line)
+        }
+    }
+
+    /// Continuity v2 (owner b61 shot 3): Up next shows at most `DuoUpNextTimeline.visibleRowLimit`
+    /// rows. The card is one element whose label joins its rows with ". " (`DuoUpNextList`).
+    @MainActor
+    private func assertUpNextCapped(_ upNext: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        let rows = upNext.label.components(separatedBy: ". ").filter { !$0.isEmpty }
+        XCTAssertLessThanOrEqual(rows.count, Self.upNextRowLimit, "Up next shows \(rows.count) rows: \(upNext.label)",
+                                 file: file, line: line)
     }
 
     /// Every rail control hittable, at least 44 × 44 and inside the rail; the vertical bar in
