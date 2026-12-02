@@ -140,6 +140,9 @@ enum StudioCaptureScenario: String {
     case railDPortrait
     case railDPortraitSidebar
     case railDLandscapeSpread
+    /// #507 rest (-Nova): the L1 spread with the fold the system reports, margins included
+    /// (`RailDCaptureContainer.reportedFoldBand`, 352…416), instead of the centred band.
+    case railDLandscapeSpreadReportedFold
     case railDLandscapeCentred
     case railDLandscapeSidebar
     /// Echo (#558): the three landscape frames with the DJ on air (`breakReady` then
@@ -163,7 +166,8 @@ enum StudioCaptureScenario: String {
     var isRailDContainer: Bool {
         switch self {
         case .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
-             .railDLandscapeSpread, .railDLandscapeCentred, .railDLandscapeSidebar: true
+             .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
+             .railDLandscapeCentred, .railDLandscapeSidebar: true
         default: isRailDOnAir || isRailDVoiceUnavailable
         }
     }
@@ -212,7 +216,8 @@ enum StudioCaptureScenario: String {
             return PlaybackFixtures.recoverableError
         case .duoWideReady, .duoWideSpeaking, .duoArrangement, .duoWideOnAir, .duoLandscape, .duoLandscapeTune, .duoSidebar,
              .railDPhone, .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
-             .railDLandscapeSpread, .railDLandscapeCentred, .railDLandscapeSidebar:
+             .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
+             .railDLandscapeCentred, .railDLandscapeSidebar:
             // A playing song the listener can seek. The shared fixture leaves canSeek false,
             // which draws the scrubber as a non-interactive element.
             var playing = PlaybackFixtures.playing
@@ -384,7 +389,8 @@ struct StudioCaptureView: View {
                 studio.dj.send(.playbackFailed(afterTrack: 0))
             case .breakReady, .duoWideReady, .duoArrangement, .duoLandscape, .duoLandscapeTune, .duoSidebar,
                  .railDPhone, .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
-                 .railDLandscapeSpread, .railDLandscapeCentred, .railDLandscapeSidebar:
+                 .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
+                 .railDLandscapeCentred, .railDLandscapeSidebar:
                 studio.dj.send(.breakReady(afterTrack: 0, includesBriefing: false, seconds: 30))
             case .duoWideSpeaking, .onAir, .duoWideOnAir, .railDPortraitOnAir,
                  .railDLandscapeSpreadOnAir, .railDLandscapeCentredOnAir, .railDLandscapeSidebarOnAir:
@@ -428,7 +434,9 @@ struct StudioCaptureView: View {
             }
             // Build 54 (5), -Nova: the open-Duo device-window player shows the rating star, so
             // the UI test can check it sits beside the title.
-            if captureRating == nil, defaults.bool(forKey: RailDCaptureContainer.deviceWindowKey) {
+            if captureRating == nil,
+               defaults.bool(forKey: RailDCaptureContainer.deviceWindowKey)
+                || chosen == .railDLandscapeSpreadReportedFold {
                 captureRating = await SongRatingController.fixture(songID: PlaybackFixtures.songs[0].id,
                                                                     labelSeen: true)
             }
@@ -792,6 +800,7 @@ private struct DuoContinuityCapture: View {
     @SceneStorage("aerodj.player.scrollAnchor") private var storedScrollAnchor = ""
     @SceneStorage("aerodj.continuity.station") private var continuityStation = ""
     @SceneStorage("aerodj.continuity.playback") private var continuityPlayback = ""
+    @SceneStorage("aerodj.continuity.anchorPhase") private var continuityAnchorPhase = ""
     @ObservedObject private var calls = PlaybackCallLog.shared
 
     private var containerSize: CGSize {
@@ -859,7 +868,10 @@ private struct DuoContinuityCapture: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("continuity.unfold")
             }
+            // The phase readout overlays the anchor readout, so the chrome's layout and
+            // the duo-continuity screenshots do not move.
             readout("continuity.anchor", storedScrollAnchor.isEmpty ? "none" : storedScrollAnchor)
+                .overlay { readout("continuity.anchorPhase", continuityAnchorPhase.isEmpty ? "none" : continuityAnchorPhase) }
             readout("continuity.station", continuityStation)
             readout("continuity.playback", continuityPlayback)
             readout("continuity.loads", "\(loads.count)")

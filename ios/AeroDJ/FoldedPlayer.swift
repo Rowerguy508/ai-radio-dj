@@ -131,8 +131,11 @@ struct FoldedPlayer: View {
     /// readers never see a split measurement.
     var splitHost: SplitMeasure? = nil
     /// Owned by `PlayingScreen`, above the layout switch. A placement change
-    /// rebuilds the scroll view and reads this same anchor back.
-    var scrollAnchor: Binding<String?> = .constant(Optional<String>.none)
+    /// rebuilds the scroll view; the handle arms on that scroller's first write.
+    var scrollHandle = PlayerScrollAnchorHandle(
+        stored: .constant(Optional<String>.none),
+        machine: .constant(DisplayContinuity.ScrollAnchorMachine())
+    )
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -148,6 +151,8 @@ struct FoldedPlayer: View {
     /// Build 54 follow-up: the open-Duo window as `StationSplitRoot` measured it (nil elsewhere,
     /// including every capture without the split).
     @Environment(\.openDuoWindow) private var openDuoWindow
+    /// Build 58 follow-up: the window's trailing system inset, read at the root (0 where none).
+    @Environment(\.trailingSystemInset) private var trailingSystemInset
 
     private var effectiveFoldHinge: FoldAwareness.HingeSample? {
         foldPoseOverride.map { $0.hinge } ?? foldHinge
@@ -211,11 +216,18 @@ struct FoldedPlayer: View {
                     // rule to hide the system back and move ⋯ in. Other states keep compactBody.
                     if FoldedOuterLayout.usesOuterReskin(containerWidth: Double(geo.size.width),
                                                          showsTrack: FoldedOuterLayout.reskinShows(content)) {
-                        // Build 58 (-Nova): on physical closed Duo (`safeAreaInsets.trailing > 0`),
-                        // extend into the trailing status column so the rail sits flush on the right
-                        // edge directly below the status cluster (matching `closed-duo-stations`).
-                        // On iPhone (`safeAreaInsets.trailing == 0`), `extend == 0` (byte-identical).
-                        let trailingUnsafe = Double(geo.safeAreaInsets.trailing)
+                        // Build 58 (-Nova): on physical closed Duo, extend into the trailing status
+                        // column so the rail sits directly below the status cluster (matching
+                        // `closed-duo-stations`). This reader is laid out inside the safe area, so on
+                        // the device its own trailing inset is 0 and the column comes from the window
+                        // (`trailingSystemInset`, ≈ 73 pt), read at the window root. Owner's call: a
+                        // deliberate exception wherever there is a trailing system inset. The reader
+                        // ends where the inset starts, so widening by `extend` and pulling the trailing
+                        // edge out by `extend` puts the outer body's trailing edge on the window edge.
+                        // iPhone portrait and every simulator portrait window: both 0, `extend == 0`
+                        // (byte-identical). iPhone landscape never reaches this branch: its reader is
+                        // at least 500 pt wide (`FoldedColumnLayout.isWide`), so not `.phoneBottom`.
+                        let trailingUnsafe = max(Double(geo.safeAreaInsets.trailing), trailingSystemInset)
                         if trailingUnsafe > 0.5 {
                             let extend = CGFloat(trailingUnsafe)
                             let outerSize = CGSize(width: geo.size.width + extend, height: geo.size.height)
@@ -231,7 +243,8 @@ struct FoldedPlayer: View {
                     centredColumnBody(in: geo.size)
                 case .duoHorizontal:
                     if showsUnfoldedRail {
-                        wideBody(in: geo.size, readerMinY: geo.frame(in: .global).minY)
+                        wideBody(in: geo.size, readerMinY: geo.frame(in: .global).minY,
+                                 placementHeight: (placementSize ?? geo.size).height)
                     } else {
                         // Build 51: the collapsed rail pins the transport; the scrolling centred
                         // column left Play and Skip below the 820 × 640 window.
@@ -325,7 +338,7 @@ struct FoldedPlayer: View {
             // Same collapse rule as phoneBody (#479): a collapsed rail shows the centred column,
             // with the transport pinned (build 51).
             if showsUnfoldedRail {
-                wideBody(in: size)
+                wideBody(in: size, placementHeight: decision.height)
             } else {
                 pinnedColumnBody(in: size, foldAware: true, placementHeight: decision.height)
                     .onAppear { moreOpen = false }
@@ -382,7 +395,7 @@ struct FoldedPlayer: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollContentBackground(.hidden)
-        .scrollPosition(id: scrollAnchor)
+        .playerScrollPosition(scrollHandle, scrollerID: "compactUpper")
         .modifier(ContinuityScrollerID(enabled: continuityProbe))
     }
 
@@ -423,7 +436,7 @@ struct FoldedPlayer: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollContentBackground(.hidden)
-        .scrollPosition(id: scrollAnchor)
+        .playerScrollPosition(scrollHandle, scrollerID: "centredColumn")
         .frame(width: size.width, height: size.height)
     }
 
@@ -445,20 +458,23 @@ struct FoldedPlayer: View {
     /// the rail. The rail's top is the Stations rail's (`openDuoWindow.railTop`, global), the
     /// thumbnail replaces the chevron, and the day-wash panel that stopped short of the rail is
     /// gone. Full-screen iPads and the split host keep the old body.
-    private func wideBody(in readerSize: CGSize, readerMinY: CGFloat? = nil) -> some View {
+    private func wideBody(in readerSize: CGSize, readerMinY: CGFloat? = nil,
+                          placementHeight: CGFloat? = nil) -> some View {
+        let foldHeight = Double(placementHeight ?? readerSize.height)
         // The phone idiom or a reported hinge (no iPad has either), at an open-Duo size.
         let openDuo = FoldedColumnLayout.usesOpenDuoRail(containerWidth: Double(readerSize.width),
-                                                         containerHeight: Double(readerSize.height))
+                                                         containerHeight: foldHeight)
             && (DeviceIdiom.isPhone || effectiveFoldHinge != nil)
         let window: OpenDuoWindowMetrics? = openDuo ? openDuoWindow : nil
         let extend: CGFloat = window.map { max(0, $0.trailingInset) } ?? 0
         let size = CGSize(width: readerSize.width + extend, height: readerSize.height)
-        let base = FoldAwareness.resolve(containerWidth: Double(size.width),
-                                         containerHeight: Double(size.height),
+        let fold = FoldAwareness.resolve(containerWidth: Double(size.width),
+                                         containerHeight: foldHeight,
                                          hinge: effectiveFoldHinge,
                                          divisions: effectiveFoldDivisions,
                                          artMin: Double(FoldedStyle.artMinSide),
-                                         artMax: Double(FoldedStyle.artMaxSide)).metrics
+                                         artMax: Double(FoldedStyle.artMaxSide))
+        let base = fold.metrics
         let layout = openDuo
             ? FoldedColumnLayout.DuoHorizontal(edgeInset: base.edgeInset, leftWidth: base.leftWidth,
                                                foldGutter: base.foldGutter,
@@ -481,7 +497,7 @@ struct FoldedPlayer: View {
         let found: RailDLayout.OpenArrangement = heroTrack == nil
             ? .portrait
             : RailDLayout.openArrangement(containerWidth: Double(size.width),
-                                          containerHeight: Double(size.height),
+                                          containerHeight: foldHeight,
                                           hinge: effectiveFoldHinge,
                                           divisions: effectiveFoldDivisions)
         // Build 54 (4), -Nova: the open Duo in landscape is always the L1 spread, art on the
@@ -507,7 +523,9 @@ struct FoldedPlayer: View {
         .padding(.trailing, -extend)
         .overlay {
             if moreOpen, !systemBar, layout.barWidth > 0 {
-                railMorePanel(in: size)
+                // #507 rest: in book pose the panel grows inward no further than the content
+                // column, so a wrapped row (large text) never reaches the fold. Nil elsewhere.
+                railMorePanel(in: size, leadingLimit: fold.isBookPose ? layout.contentMinX : nil)
             }
         }
         .modifier(SplitLeadingBar(enabled: splitBarEdge == .leading))
@@ -535,22 +553,26 @@ struct FoldedPlayer: View {
                         if spread, let track = heroTrack {
                             spreadArtColumn(track: track, leftWidth: layout.leftWidth, height: size.height,
                                             isOnAir: orb.card == .talking)
+                                .scrollTargetLayout()
                         } else {
-                            VStack(alignment: .leading, spacing: 0) {
-                                RailDStationHeader(name: heading.header.name)
-                                upper(artSide: CGFloat(min(layout.artSide, layout.leftWidth)), centered: false,
-                                      includesStatus: true, keepArtVisible: orb.card != .talking,
-                                      includesSearch: false,
-                                      titleSize: openTitleSize(column: layout.leftWidth), compactStatus: true)
-                            }
+                            // #578 (-Nova): `upper` is the scroll target layout, with the station
+                            // header inside it. A wrapper VStack around header and `upper` hid the
+                            // art, title and continuity row ids from `scrollPosition`: after
+                            // unfolding the guard stayed armed and the column stayed at the top
+                            // (iPad Studio job, run 45647330548, row 4 at y 1422).
+                            upper(artSide: CGFloat(min(layout.artSide, layout.leftWidth)), centered: false,
+                                  includesStatus: true, keepArtVisible: orb.card != .talking,
+                                  includesSearch: false,
+                                  titleSize: openTitleSize(column: layout.leftWidth), compactStatus: true,
+                                  stationHeader: heading.header.name)
+                                .scrollTargetLayout()
                         }
                     }
                     .frame(width: CGFloat(layout.leftWidth), alignment: .leading)
-                    .scrollTargetLayout()
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollContentBackground(.hidden)
-                .scrollPosition(id: scrollAnchor)
+                .playerScrollPosition(scrollHandle, scrollerID: "openHalves")
                 .modifier(ContinuityScrollerID(enabled: continuityProbe))
                 .frame(width: CGFloat(layout.leftWidth), height: size.height, alignment: .topLeading)
                 .background { if showsWash { dayWash.accessibilityHidden(true) } }
@@ -610,7 +632,7 @@ struct FoldedPlayer: View {
             FoldedArtCard(track: track, station: station, isOnAir: isOnAir,
                           side: side, namespace: artworkNamespace, speechLevel: speechLevel)
                 .frame(maxWidth: .infinity)
-                .id(DisplayContinuity.artAnchor)
+                .playerScrollAnchor(DisplayContinuity.artAnchor)
             Spacer(minLength: CGFloat(RailDLayout.spreadArtVerticalInset))
         }
         .frame(minHeight: height)
@@ -748,11 +770,11 @@ struct FoldedPlayer: View {
                                 }
                                 .animation(.easeInOut(duration: FoldedArtCardLayers.crossfadeSeconds),
                                            value: gapOrb != nil)
-                                .id(DisplayContinuity.artAnchor)
+                                .playerScrollAnchor(DisplayContinuity.artAnchor)
                             FoldedTitleBlock(track: track, isTestStation: isTestStation, centered: true,
                                              displaySize: CGFloat(RailDLayout.openTitlePointSize))
                                 .padding(.top, CGFloat(FoldedColumnLayout.Spacing.artToTitle))
-                                .id(DisplayContinuity.titleAnchor)
+                                .playerScrollAnchor(DisplayContinuity.titleAnchor)
                         }
                     }
                     .frame(width: CGFloat(playerWidth))
@@ -783,7 +805,7 @@ struct FoldedPlayer: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .scrollContentBackground(.hidden)
-            .scrollPosition(id: scrollAnchor)
+            .playerScrollPosition(scrollHandle, scrollerID: "openCentred")
             .frame(width: CGFloat(playerWidth), height: size.height, alignment: .top)
             .background { if showsWash { dayWash.accessibilityHidden(true) } }
 
@@ -814,8 +836,10 @@ struct FoldedPlayer: View {
     }
 
     /// The rail's ⋯ panel over the player, inside the safe box, inward of the rail.
-    private func railMorePanel(in size: CGSize) -> some View {
-        let menu = DuoMoreMenuLayout.resolve(safeWidth: Double(size.width), safeHeight: Double(size.height))
+    /// `leadingLimit`: the book-pose content column's leading edge (#507 rest); nil keeps today's width.
+    private func railMorePanel(in size: CGSize, leadingLimit: Double? = nil) -> some View {
+        let menu = DuoMoreMenuLayout.resolve(safeWidth: Double(size.width), safeHeight: Double(size.height),
+                                             leadingLimit: leadingLimit)
         return ZStack(alignment: .topTrailing) {
             Color.clear
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -885,17 +909,18 @@ struct FoldedPlayer: View {
         return HStack(alignment: .top, spacing: gutter) {
             VStack(spacing: 0) {
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        RailDStationHeader(name: heading.header.name)
-                        upper(artSide: art, centered: false,
-                              titleSize: openTitleSize(column: Double(column)), compactStatus: true,
-                              statusWithoutTrack: true)
-                    }
-                    .frame(width: column)
+                    // #578 (-Nova): the header is inside `upper`, which is the scroll target
+                    // layout, so the stored art, title and row ids are found after a fold. A
+                    // wrapper VStack around both hid them from `scrollPosition`.
+                    upper(artSide: art, centered: false,
+                          titleSize: openTitleSize(column: Double(column)), compactStatus: true,
+                          statusWithoutTrack: true, stationHeader: heading.header.name)
+                        .frame(width: column)
+                        .scrollTargetLayout()
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollContentBackground(.hidden)
-                .scrollPosition(id: scrollAnchor)
+                .playerScrollPosition(scrollHandle, scrollerID: "railColumn")
                 .modifier(ContinuityScrollerID(enabled: continuityProbe))
                 PlaybackErrorBanner(error: snapshot.error, actions: actions)
                     .padding(.vertical, 12)
@@ -992,7 +1017,7 @@ struct FoldedPlayer: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .scrollContentBackground(.hidden)
-            .scrollPosition(id: scrollAnchor)
+            .playerScrollPosition(scrollHandle, scrollerID: "centredPinned")
             controls(contentInset: 0, toolbarInset: 0,
                      spacing: CGFloat(Gap.betweenControls), balancesTransport: true)
                 .padding(.top, 8)
@@ -1028,7 +1053,7 @@ struct FoldedPlayer: View {
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollContentBackground(.hidden)
-                .scrollPosition(id: scrollAnchor)
+                .playerScrollPosition(scrollHandle, scrollerID: "bookRailColumn")
                 PlaybackErrorBanner(error: snapshot.error, actions: actions)
                     .padding(.vertical, 12)
             }
@@ -1174,8 +1199,15 @@ struct FoldedPlayer: View {
     private func upper(artSide: CGFloat, centered: Bool, includesStatus: Bool = true,
                        includesArt: Bool = true, keepArtVisible: Bool = false,
                        includesSearch: Bool = true, titleSize: CGFloat? = nil,
-                       compactStatus: Bool = false, statusWithoutTrack: Bool = false) -> some View {
+                       compactStatus: Bool = false, statusWithoutTrack: Bool = false,
+                       stationHeader: String? = nil) -> some View {
         VStack(alignment: centered ? .center : .leading, spacing: 0) {
+            // #578 (-Nova): the rail header is a child of this VStack, not of a wrapper around
+            // it. A wrapper VStack made `upper` one opaque child of the scroll target layout, so
+            // `scrollPosition` could not find the art, title or continuity row ids inside it.
+            if let stationHeader {
+                RailDStationHeader(name: stationHeader)
+            }
             switch content {
             case .track(let track):
                 if includesArt {
@@ -1183,13 +1215,13 @@ struct FoldedPlayer: View {
                                   isOnAir: keepArtVisible ? false : dj.state.isOnAir,
                                   side: artSide, namespace: artworkNamespace, speechLevel: speechLevel)
                         .frame(maxWidth: .infinity)
-                        .id(DisplayContinuity.artAnchor)
+                        .playerScrollAnchor(DisplayContinuity.artAnchor)
                 }
                 FoldedTitleBlock(track: track, isTestStation: isTestStation, centered: centered,
                                  displaySize: titleSize)
                     .padding(.top, includesArt
                              ? (centered ? CGFloat(FoldedColumnLayout.Spacing.artToTitle) : 24) : 0)
-                    .id(DisplayContinuity.titleAnchor)
+                    .playerScrollAnchor(DisplayContinuity.titleAnchor)
                 if includesStatus {
                     FoldedDJStatus(dj: dj, fitsOneLine: compactStatus)
                         .padding(.top, centered ? CGFloat(FoldedColumnLayout.Spacing.titleToStatus) : 16)
@@ -1310,10 +1342,14 @@ extension FoldedPlayer {
     private func foldedOuterBody(in size: CGSize, trailingUnsafeWidth: Double = 0) -> some View {
         let inset = CGFloat(FoldedOuterLayout.contentInset)
         let accessibilityText = typeSize.isAccessibilitySize
-        let art = outerArtSide(in: size)
         let railInset = CGFloat(RailDLayout.closedVerticalInset)
         let railTop = CGFloat(DuoStationsLayout.railTopInset(trailingUnsafeWidth: trailingUnsafeWidth))
         let railTrailing = CGFloat(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: trailingUnsafeWidth))
+        // The art's width budget assumes the stock 8 pt rail inset. Centred in a status column the
+        // inset is wider (14.5 pt at 73), so take the difference off, or a width-bound art card
+        // would overrun its column by that much. 0 on iPhone and every simulator (byte-identical).
+        let railExtra = max(0, railTrailing - CGFloat(RailDLayout.trailingInset))
+        let art = outerArtSide(in: CGSize(width: max(0, size.width - railExtra), height: size.height))
         return HStack(alignment: .top, spacing: 0) {
             VStack(spacing: 0) {
                 FoldedOuterHeader(heading: heading, dismiss: { dismiss() })
@@ -1469,7 +1505,7 @@ extension FoldedPlayer {
             Text("Continuity row \(index)")
                 .font(.body)
                 .frame(maxWidth: .infinity, minHeight: 160, alignment: .leading)
-                .id(DisplayContinuity.rowAnchor(index))
+                .playerScrollAnchor(DisplayContinuity.rowAnchor(index))
                 .accessibilityIdentifier(DisplayContinuity.rowAnchor(index))
         }
     }
@@ -1488,7 +1524,7 @@ extension FoldedPlayer {
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollContentBackground(.hidden)
-        .scrollPosition(id: scrollAnchor)
+        .playerScrollPosition(scrollHandle, scrollerID: "outerUpper")
         .modifier(ContinuityScrollerID(enabled: continuityProbe))
     }
 
@@ -1919,7 +1955,8 @@ private struct FoldedArtCard: View {
         // (iOS 43658288607: no folded.artCard.* in the tree), so only the Debug on-air
         // capture exposes it, as a label-less element. The id follows the visible layers
         // so the capture can assert orb-only (`folded.artCard.orb`) versus art
-        // (`folded.artCard.artwork`). Accessibility only; no pixel changes.
+        // (`folded.artCard.artwork`). Accessibility only; no pixel changes. #626 (-Nova): the
+        // closed-Duo status-column capture exposes it too, so its test can read the art's frame.
         .modifier(ArtCardTestExposure(identifier: Self.testIdentifier(layers: layers)))
     }
 
@@ -2888,7 +2925,7 @@ private struct ArtCardTestExposure: ViewModifier {
 
     func body(content: Content) -> some View {
         #if DEBUG
-        if StudioCaptureOnAir.frozenElapsed != nil {
+        if StudioCaptureOnAir.frozenElapsed != nil || RailDCaptureContainer.exposesArtCard {
             content
                 .accessibilityElement(children: .ignore)
                 .accessibilityIdentifier(identifier)
@@ -2914,9 +2951,22 @@ private struct OpenDuoWindowKey: EnvironmentKey {
     static let defaultValue: OpenDuoWindowMetrics? = nil
 }
 
+private struct TrailingSystemInsetKey: EnvironmentKey {
+    static let defaultValue: Double = 0
+}
+
 extension EnvironmentValues {
     var openDuoWindow: OpenDuoWindowMetrics? {
         get { self[OpenDuoWindowKey.self] }
         set { self[OpenDuoWindowKey.self] = newValue }
+    }
+
+    /// Build 58 follow-up (-Nova): the window's trailing system inset in points
+    /// (`DuoStationsLayout.trailingSystemInset`), set at the window root by `StationSplitRoot`.
+    /// 0 by default and wherever the window has none. `FoldedPlayer.phoneBody` tucks the closed
+    /// rail into it (owner's call: a deliberate exception, wherever there is a trailing inset).
+    var trailingSystemInset: Double {
+        get { self[TrailingSystemInsetKey.self] }
+        set { self[TrailingSystemInsetKey.self] = newValue }
     }
 }
