@@ -520,7 +520,12 @@ struct FoldedPlayer: View {
         // title across the fold and pushed Up next below the window's bottom edge (owner shots).
         let arrangement: RailDLayout.OpenArrangement = openDuo && found == .centred ? .spread : found
         return Group {
-            if arrangement == .centred {
+            if openDuo {
+                // Continuity v2 (-Nova, owner b61 shots 3 and 4): book and landscape alike, the
+                // closed Duo's look on the leading page, Up next and the chips on the trailing one.
+                openDuoTargetBody(in: size, layout: layout, railTop: railTop, trailingInset: trailingInset,
+                                  thumbnail: thumbnail)
+            } else if arrangement == .centred {
                 openCentredBody(in: size, layout: layout, systemBar: systemBar, gap: gap,
                                 trailingInset: trailingInset, railTop: railTop, thumbnail: thumbnail,
                                 showsWash: !openDuo)
@@ -547,6 +552,61 @@ struct FoldedPlayer: View {
         .background {
             FoldDivisionProbe(hinge: $foldHinge, divisions: $foldDivisions)
         }
+    }
+
+    /// Continuity v2 (-Nova, owner build 61): the open Duo, book (portrait) and landscape, in the
+    /// closed Duo's look (shot 1). Leading page: the reskin's column (`outerColumn`: header with
+    /// Back and the station, the art, the 40 pt title row with the star beside it, the DJ line);
+    /// in landscape the title is under the art, not on the opposite page. Fold gutter. Trailing
+    /// page: Up next (at most 3 rows) and the station chips 16 pt under it, in a scroll view the
+    /// page's height, so a long queue can never cover the player or the chips (shot 3). Then the
+    /// rail, at the window metrics `wideBody` computed (top under the status cluster, #626).
+    private func openDuoTargetBody(in size: CGSize, layout: FoldedColumnLayout.DuoHorizontal,
+                                   railTop: CGFloat, trailingInset: CGFloat,
+                                   thumbnail: StationRef?) -> some View {
+        let column = CGFloat(max(0, layout.leftWidth))
+        let art = typeSize.isAccessibilitySize
+            ? outerArtSide(in: CGSize(width: column + CGFloat(FoldedOuterLayout.closedRailWidth
+                                                              + FoldedOuterLayout.closedRailEdgeInset),
+                                      height: size.height))
+            : CGFloat(FoldedOuterLayout.columnArtSide(columnWidth: Double(column), containerHeight: Double(size.height),
+                                                      minSide: Double(FoldedStyle.artMinSide),
+                                                      maxSide: Double(FoldedStyle.artMaxSide)))
+        let djInFlow = FoldedOuterLayout.djLinePlacement(accessibilityText: typeSize.isAccessibilitySize,
+                                                         trailingSystemInset: trailingSystemInset,
+                                                         outerTrailingUnsafeWidth: 0)
+            == .inFlowBelowNames
+        return HStack(alignment: .top, spacing: 0) {
+            if column > 0 {
+                outerColumn(artSide: max(0, min(art, column - CGFloat(FoldedOuterLayout.artInsetBesideRail * 2))),
+                            djInFlow: djInFlow)
+                    .frame(width: column, height: size.height)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("folded.trackColumn")
+                    .accessibilitySortPriority(2)
+            }
+            Color.clear
+                .frame(width: CGFloat(layout.foldGutter), height: size.height)
+                .accessibilityHidden(true)
+                .accessibilityIdentifier("folded.fold")
+            if layout.contentWidth > 0 {
+                outerPage(top: CGFloat(FoldedOuterLayout.pageTopToArt), leading: 0,
+                          trailing: CGFloat(RailDLayout.openSpreadRailGutter),
+                          identifier: "folded.contentColumn")
+                    .frame(width: CGFloat(layout.contentWidth), height: size.height, alignment: .top)
+            }
+            if layout.barWidth > 0 {
+                openDuoRail(width: CGFloat(layout.barWidth), height: size.height, top: railTop,
+                            thumbnail: thumbnail)
+            }
+        }
+        .padding(.leading, CGFloat(layout.edgeInset))
+        .padding(.trailing, trailingInset)
+    }
+
+    /// The open Duo's rail in continuity v2: the full rail for now (the rail is the next commit).
+    private func openDuoRail(width: CGFloat, height: CGFloat, top: CGFloat, thumbnail: StationRef?) -> some View {
+        unfoldedRail(width: width, height: height, top: top, thumbnail: thumbnail)
     }
 
     /// Portrait and the L1 spread: track column, fold gutter, content column, rail.
@@ -1425,7 +1485,8 @@ extension FoldedPlayer {
 
     /// The Up next card and the station chips, in a vertical scroll view the page's height.
     /// Shared by the closed Duo sideways and the open Duo's trailing page.
-    private func outerPage(top: CGFloat, leading: CGFloat, trailing: CGFloat) -> some View {
+    private func outerPage(top: CGFloat, leading: CGFloat, trailing: CGFloat,
+                           identifier: String = "folded.outerPage") -> some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 0) {
                 DuoUpNextList(dj: dj, track: heroTrack, queued: snapshot.upNext, onOpen: onQueue)
@@ -1445,7 +1506,7 @@ extension FoldedPlayer {
         .scrollContentBackground(.hidden)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("folded.outerPage")
+        .accessibilityIdentifier(identifier)
         .accessibilitySortPriority(0.5)
     }
 
@@ -1777,7 +1838,8 @@ private struct FoldedOuterHeader: View {
 }
 
 /// #537: one-line title and one-line artist. The On Air chip is an art badge and the star
-/// is in the ⋯ menu, so neither is drawn here.
+/// is in the ⋯ menu, so neither is drawn here (continuity v2: the star is drawn beside the
+/// title where `foldedStarBesideTitle` is set, never on iPhone).
 private struct FoldedOuterTitleRow: View {
     let track: TrackInfo
     let isTestStation: Bool
@@ -1793,6 +1855,10 @@ private struct FoldedOuterTitleRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.trailingSystemInset) private var trailingSystemInset
     @Environment(\.captureHidesTestStationTag) private var captureHidesTestStationTag
+    /// Continuity v2 (-Nova, owner Dec 2: "the star stays beside the title"): set by the open Duo
+    /// and the closed Duo sideways only. False (the default) is #537's row, star in ⋯ (iPhone).
+    @Environment(\.foldedStarBesideTitle) private var starBesideTitle
+    @Environment(\.songRating) private var songRating
 
     /// #668 AX5 follow-up (-Nova): the AX3 / AX5 status-column owner shots draw without the tag.
     private var showsTestStationTag: Bool { isTestStation && !captureHidesTestStationTag }
@@ -1814,6 +1880,20 @@ private struct FoldedOuterTitleRow: View {
     }
 
     var body: some View {
+        if starBesideTitle, let songRating, songRating.isAvailable {
+            // The names take their own width first; the star (a 44 pt SF Symbol button with its
+            // own VoiceOver label) follows 8 pt after them, top-aligned with the title.
+            HStack(alignment: .top, spacing: 8) {
+                row(fillsWidth: false).layoutPriority(1)
+                SongRatingButton(controller: songRating, track: track, ink: FoldedStyle.secondaryInk)
+                Spacer(minLength: 0)
+            }
+        } else {
+            row(fillsWidth: true)
+        }
+    }
+
+    private func row(fillsWidth: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             // Accessibility sizes (pill pinned in the controls): the tag leads the row, so it
             // stays on screen above ON AIR when a long AX5 title pushes the rest out of view.
@@ -1854,7 +1934,7 @@ private struct FoldedOuterTitleRow: View {
                 FoldedTestStationTag().padding(.top, 2)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(track.title), \(track.artistName)")
         .accessibilityAddTraits(.isHeader)
