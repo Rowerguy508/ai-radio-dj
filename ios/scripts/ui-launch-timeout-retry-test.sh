@@ -225,4 +225,93 @@ set -e
   || fail "background-assertion warning was:
 $bg_out"
 
+# Shape from iOS run 46713780904 attempt 1 (#578, Studio iPad): the runner was
+# restarted mid-setUp, the other tests passed, and xcodebuild exited 65 with
+# 0 failures, listing only the test it cut off. Retry just that test.
+cat > "$tmp/restart.log" << 'EOF'
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeCentredOnAir]' started.
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeCentredOnAir]' passed (49.121 seconds).
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeCentredVoiceUnavailable]' started.
+    t =     0.40s Setting device orientation to Landscape Left
+2026-12-01 20:08:56.389893+0000 AeroDJUITests-Runner[75469:211327] [XPCErrors] [C:2] Error received: Connection interrupted.
+
+Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.
+
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeRegularAccessibilityTextKeepsTheRail]' started.
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeRegularAccessibilityTextKeepsTheRail]' passed (22.270 seconds).
+Test Case '-[AeroDJUITests.RailDLayoutTests testDeviceWindowRegularPlayer]' started.
+Test Case '-[AeroDJUITests.RailDLayoutTests testDeviceWindowRegularPlayer]' skipped (10.917 seconds).
+	 Executed 87 tests, with 11 tests skipped and 0 failures (0 unexpected) in 2016.666 (2016.785) seconds
+
+Test session results, code coverage, and logs:
+	/Users/runner/work/_temp/pad.xcresult
+
+Failing tests:
+	RailDLayoutTests.testOpenLandscapeCentredVoiceUnavailable()
+
+** TEST EXECUTE FAILED **
+EOF
+
+restart_ids=$("$RETRY" --decide "$tmp/restart.log") || fail "runner-restart log should be retried"
+[[ $restart_ids == 'AeroDJUITests/RailDLayoutTests/testOpenLandscapeCentredVoiceUnavailable' ]] \
+  || fail "runner-restart retry ids were:
+$restart_ids"
+
+# Each of these must not be retried.
+refuse() {
+  local name=$1 out code
+  set +e
+  out=$("$RETRY" --decide "$tmp/$name.log")
+  code=$?
+  set -e
+  [[ $code -ne 0 ]] || fail "$name was retried: $out"
+  [[ -z $out ]] || fail "$name printed retry ids: $out"
+}
+
+# A restart next to an assertion failure.
+{
+  cat "$tmp/restart.log"
+  echo "/Users/runner/RailDLayoutTests.swift:500: error: -[AeroDJUITests.RailDLayoutTests testOpenLandscapeSpread] : XCTAssertTrue failed - On Air missing"
+  echo "Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeSpread]' failed (9.000 seconds)."
+} > "$tmp/restart-assert.log"
+refuse restart-assert
+
+# A test that hit its execution-time allowance reports an error; not a runner crash.
+awk '{ print } /^Restarting after/ { print "/Users/runner/RailDLayoutTests.swift:0: error: -[AeroDJUITests.RailDLayoutTests testOpenLandscapeCentredVoiceUnavailable] : Test exceeded execution time allowance of 10 minutes" }' \
+  "$tmp/restart.log" > "$tmp/restart-allowance.log"
+refuse restart-allowance
+
+# A listed test that passed before the restart is not a cut-off test.
+awk '{ print } /^\tRailDLayoutTests\.testOpenLandscapeCentredVoiceUnavailable\(\)$/ { print "\tRailDLayoutTests.testOpenLandscapeCentredOnAir()" }' \
+  "$tmp/restart.log" > "$tmp/restart-finished.log"
+grep -q 'testOpenLandscapeCentredOnAir()' "$tmp/restart-finished.log" || fail "restart-finished fixture not built"
+refuse restart-finished
+
+# A listed test that never started.
+awk '{ if ($0 ~ /^\tRailDLayoutTests\.testOpenLandscapeCentredVoiceUnavailable\(\)$/) print "\tRailDLayoutTests.testNeverStarted()"; else print }' \
+  "$tmp/restart.log" > "$tmp/restart-unstarted.log"
+grep -q 'testNeverStarted()' "$tmp/restart-unstarted.log" || fail "restart-unstarted fixture not built"
+refuse restart-unstarted
+
+# The same "Failing tests:" list without a restart line.
+grep -v '^Restarting after' "$tmp/restart.log" > "$tmp/no-restart.log"
+refuse no-restart
+
+# The wrapper reruns only the cut-off test, once, and names the cause.
+: > "$tmp/count"
+: > "$tmp/restart-calls"
+set +e
+restart_out=$("$RETRY" -- \
+  env MODE=always FIXTURE="$tmp/restart.log" COUNT="$tmp/count" CALLS="$tmp/restart-calls" BUNDLE="$tmp/restart.xcresult" \
+  "$tmp/fake-xcodebuild" -resultBundlePath "$tmp/restart.xcresult")
+restart_run=$?
+set -e
+[[ $restart_run -eq 65 ]] || fail "runner-restart rerun exited $restart_run"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "runner restart was not retried exactly once"
+grep -qx -- '-only-testing:AeroDJUITests/RailDLayoutTests/testOpenLandscapeCentredVoiceUnavailable' "$tmp/restart-calls" \
+  || fail "runner-restart rerun did not pass -only-testing for the cut-off test"
+[[ $restart_out == *'::warning::Retrying UI tests after a simulator test-runner restart: AeroDJUITests/RailDLayoutTests/testOpenLandscapeCentredVoiceUnavailable'* ]] \
+  || fail "runner-restart warning was:
+$restart_out"
+
 echo "OK: UI launch-timeout retry script tests"
