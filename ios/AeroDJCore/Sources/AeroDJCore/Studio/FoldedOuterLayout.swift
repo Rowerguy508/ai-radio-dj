@@ -263,6 +263,9 @@ extension FoldedOuterLayout {
     public static var landscapeRailGutter: Double { DuoStationsLayout.bookRailGutter }
     /// Up next card to the station chips, on every Duo page.
     public static let upNextToChips: Double = 16
+    /// The page's top, level with the art's top: the header's 8 pt top inset, its 44 pt row and
+    /// the art's 12 pt top padding (`foldedOuterBody`).
+    public static let pageTopToArt: Double = 8 + 44 + 12
     /// The page never gets less than this share of the width beside the column.
     public static let landscapeMinPageShare: Double = 0.42
 

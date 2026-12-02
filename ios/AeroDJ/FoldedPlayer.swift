@@ -1413,11 +1413,40 @@ extension FoldedPlayer {
         .accessibilityIdentifier("folded.outerLandscape")
     }
 
-    /// The space between the column and the rail on the closed Duo sideways.
+    /// Continuity v2 (-Nova, owner Q3 "yes"): the page beside the art on the closed Duo sideways.
+    /// Up next (at most `DuoUpNextTimeline.visibleRowLimit` rows; the card opens the full queue)
+    /// with the station chips 16 pt under it, top-aligned with the art and scrolling when taller
+    /// than the window, so nothing is ever drawn outside the page. Revert this one function to an
+    /// empty page if the owner changes his mind.
     private func outerLandscapePage(railGutter: CGFloat) -> some View {
-        Color.clear
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityHidden(true)
+        outerPage(top: CGFloat(FoldedOuterLayout.pageTopToArt), leading: CGFloat(FoldedOuterLayout.landscapePageGutter),
+                  trailing: railGutter)
+    }
+
+    /// The Up next card and the station chips, in a vertical scroll view the page's height.
+    /// Shared by the closed Duo sideways and the open Duo's trailing page.
+    private func outerPage(top: CGFloat, leading: CGFloat, trailing: CGFloat) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                DuoUpNextList(dj: dj, track: heroTrack, queued: snapshot.upNext, onOpen: onQueue)
+                if stationStops.count > 1, let onOpenStation {
+                    DuoStationDial(stops: stationStops, openedID: heading.opened.id,
+                                   playingID: StationTapRoute.dialPlayingID(snapshot), onOpen: onOpenStation)
+                        .padding(.top, CGFloat(FoldedOuterLayout.upNextToChips))
+                }
+            }
+            .padding(.top, top)
+            .padding(.leading, leading)
+            .padding(.trailing, trailing)
+            .padding(.bottom, CGFloat(FoldedColumnLayout.Spacing.betweenControls))
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollContentBackground(.hidden)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("folded.outerPage")
+        .accessibilitySortPriority(0.5)
     }
 
     /// Continuity v2 (-Nova): the reskin's column (header with Back, art, the 40 pt title row,
