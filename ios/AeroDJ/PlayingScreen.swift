@@ -69,7 +69,19 @@ struct PlayingScreen: View {
     @Environment(\.splitMeasure) private var splitMeasure
     /// Build 58 follow-up: the window's trailing-only system inset (the closed Duo's status
     /// column), measured at the window root. 0 on every iPhone and simulator window.
-    @Environment(\.trailingSystemInset) private var trailingSystemInset
+    @Environment(\.trailingSystemInset) private var rootTrailingSystemInset
+    /// Continuity v2 (-Nova, owner: the closed rail tucks under the status bar like the open
+    /// Duo): the same trailing-only inset rule, measured on this screen's own window edge
+    /// (`TrailingSystemColumnProbe`). On build 61 the closed Duo's rail sat beside the status
+    /// cluster, not under it (owner shot 1), so the root value did not reach this screen there.
+    /// 0 on every iPhone (no inset, or insets on both sides) and every simulator window.
+    @State private var measuredTrailingSystemInset: Double = 0
+
+    /// What the player and this screen's bar rules read: the root's value, or this screen's own
+    /// measurement when the root's did not arrive. Both 0 on iPhone, so iPhone is unchanged.
+    private var trailingSystemInset: Double {
+        max(rootTrailingSystemInset, measuredTrailingSystemInset)
+    }
     @Namespace private var bleedArt
 
     private var morphNamespace: Namespace.ID? {
@@ -227,6 +239,9 @@ struct PlayingScreen: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        // Continuity v2 (-Nova): this screen's own trailing system column (see
+        // `measuredTrailingSystemInset`). Nothing is drawn; 0 on iPhone and every simulator.
+        .modifier(TrailingSystemColumnProbe(value: $measuredTrailingSystemInset))
     }
 
     /// Each branch sets its own navigation bar. Studio keeps `stationToolbar` with the opened
@@ -307,6 +322,8 @@ struct PlayingScreen: View {
                          layoutSize: splitCanvas,
                          splitHost: splitCanvas == nil ? nil : splitMeasure,
                          scrollHandle: scrollHandle)
+                // Continuity v2: the player and its rails read the same value as the bar rule above.
+                .environment(\.trailingSystemInset, trailingSystemInset)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("layout.compact")
                 .foldedToolbar(heading.header, reviewCount: dj.reviewCount,
@@ -476,3 +493,27 @@ struct PlayingScreenPreviewLoader: View {
     }
 }
 #endif
+
+/// Continuity v2 (-Nova): the window's trailing-only system inset at this view, read by a clear
+/// layer that extends under the safe area (so its proxy sees the insets the content sits inside).
+/// `DuoStationsLayout.trailingSystemInset`: the trailing inset when the leading one is about 0,
+/// otherwise 0, so iPhone landscape (insets on both sides) and portrait (none) read 0. Draws
+/// nothing and takes no touches; the value only changes when the window's insets do.
+private struct TrailingSystemColumnProbe: ViewModifier {
+    @Binding var value: Double
+
+    func body(content: Content) -> some View {
+        content.background {
+            Color.clear
+                .ignoresSafeArea()
+                .onGeometryChange(for: Double.self) { proxy in
+                    DuoStationsLayout.trailingSystemInset(leading: Double(proxy.safeAreaInsets.leading),
+                                                          trailing: Double(proxy.safeAreaInsets.trailing))
+                } action: { inset in
+                    if inset != value { value = inset }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
