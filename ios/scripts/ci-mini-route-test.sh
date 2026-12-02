@@ -68,8 +68,25 @@ expect "$(route MINI_ELIGIBLE=true)" down "preflight hung"
 runs completed '"success"' $T1; echo '{"jobs":[]}' > "$tmp/jobs.json"
 expect "$(route MINI_ELIGIBLE=true)" down "run completed with no preflight job"
 runs completed '"success"' $T1; job completed '"success"' '"success"'
-expect "$(route MINI_ELIGIBLE=false)" off "not eligible"
-[ ! -s "$tmp/calls" ] || fail "not eligible must not call the API"
+expect "$(route MINI_ELIGIBLE=false)" off "AERODJ_SELF_HOSTED=0 => route off (hosted)"
+[ ! -s "$tmp/calls" ] || fail "AERODJ_SELF_HOSTED=0 must not call the API"
+
+# Mirrors the job-level if in mini-preflight.yml (and MINI_ELIGIBLE in ios.yml).
+# When the var is 0 the jobs must skip, not start and later be cancelled.
+eligible() {
+  # $1=AERODJ_SELF_HOSTED $2=AERODJ_MINI_STUDIO $3=event $4=head repo
+  repo=${5:-Rowerguy508/ai-radio-dj}
+  if { [ "$1" = 1 ] || [ "$2" = 1 ]; } && [ "$3" = pull_request ] && [ "$4" = "$repo" ]; then
+    echo true
+  else
+    echo false
+  fi
+}
+expect "$(eligible 0 "" pull_request Rowerguy508/ai-radio-dj)" false "AERODJ_SELF_HOSTED=0 skips preflight and watchdog"
+expect "$(eligible 1 "" pull_request Rowerguy508/ai-radio-dj)" true "AERODJ_SELF_HOSTED=1 enables preflight"
+expect "$(eligible 0 1 pull_request Rowerguy508/ai-radio-dj)" true "MINI_STUDIO=1 still enables preflight"
+expect "$(eligible 1 "" push Rowerguy508/ai-radio-dj)" false "push is not eligible"
+expect "$(eligible 1 "" pull_request fork/other)" false "fork PR is not eligible"
 expect "$(route MINI_ELIGIBLE=true FAKE_GH_FAIL=1 WAIT_SECONDS=30)" down "API unreadable"
 echo '{"workflow_runs":[]}' > "$tmp/runs.json"
 expect "$(route MINI_ELIGIBLE=true)" down "no preflight run for this sha"

@@ -20,6 +20,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Job-level if, not a workflow-level if: when the condition is false the jobs still
+  # appear on the PR, as skipped. A cancelled job (the watchdog cancelling this run)
+  # shows as a failed check. AERODJ_SELF_HOSTED is read only, never written.
+  # Skip when it is '0' (or anything other than '1') and AERODJ_MINI_STUDIO is not '1'. -Atlas
   preflight:
     name: Mini preflight (informational)
     if: ${{ (vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -55,6 +59,8 @@ jobs:
   # cancels this job: that is the intended end state ("cancelled" = the mini did not answer).
   watchdog:
     name: Mini preflight watchdog
+    # Same if as preflight: if only the preflight skipped, the watchdog would still
+    # cancel this run and the skipped preflight check would flip to cancelled/failed.
     if: ${{ (vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
