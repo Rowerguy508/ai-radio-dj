@@ -21,6 +21,12 @@ struct StationCarousel: View {
     /// Scene storage, not `@State`: the compact/regular `if` destroys this view.
     @SceneStorage("aerodj.stations.scrollAnchor") private var storedFocus = ""
     @State private var containerWidth: CGFloat = 0
+    /// Continuity v2 (-Nova): the height under the large title, for the closed Duo sideways only.
+    @State private var containerHeight: CGFloat = 0
+    /// The window's trailing-only system inset: the root's value, or this view's own measurement
+    /// (`TrailingSystemColumnProbe`). 0 on every iPhone, iPad and simulator window.
+    @Environment(\.trailingSystemInset) private var rootTrailingSystemInset
+    @State private var measuredTrailingSystemInset: Double = 0
 
     private var focusBinding: Binding<Station.ID?> {
         Binding(
@@ -56,6 +62,11 @@ struct StationCarousel: View {
         }
         .scrollContentBackground(.hidden)
         .background(FoldedStyle.background.ignoresSafeArea())
+        // Continuity v2: measurement only, nothing drawn.
+        .onGeometryChange(for: CGFloat.self) { proxy in proxy.size.height } action: { height in
+            if height != containerHeight { containerHeight = height }
+        }
+        .modifier(TrailingSystemColumnProbe(value: $measuredTrailingSystemInset))
         .environment(\.colorScheme, .dark)
         .toolbarColorScheme(.dark, for: .navigationBar)
     }
@@ -63,9 +74,14 @@ struct StationCarousel: View {
     // MARK: Arc
 
     /// Card width from the container, never a device size: 70 % of the column, 200–300 pt.
+    /// Continuity v2 (-Nova, owner b61 shot 5): with a trailing-only system inset (the closed
+    /// Duo's status column) also capped by the height under the title, so the card and its name
+    /// fit (`StationCarouselArc.cardWidth`). No such inset: the width-only rule, unchanged.
     private var cardWidth: CGFloat {
         guard containerWidth > 0 else { return 260 }
-        return min(300, max(200, containerWidth * 0.7))
+        return CGFloat(StationCarouselArc.cardWidth(
+            containerWidth: Double(containerWidth), containerHeight: Double(containerHeight),
+            trailingSystemInset: max(rootTrailingSystemInset, measuredTrailingSystemInset)))
     }
 
     /// Leading and trailing margin that lets the first and last card reach the centre.

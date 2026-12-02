@@ -499,7 +499,7 @@ struct PlayingScreenPreviewLoader: View {
 /// `DuoStationsLayout.trailingSystemInset`: the trailing inset when the leading one is about 0,
 /// otherwise 0, so iPhone landscape (insets on both sides) and portrait (none) read 0. Draws
 /// nothing and takes no touches; the value only changes when the window's insets do.
-private struct TrailingSystemColumnProbe: ViewModifier {
+struct TrailingSystemColumnProbe: ViewModifier {
     @Binding var value: Double
 
     func body(content: Content) -> some View {
