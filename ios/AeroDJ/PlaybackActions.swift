@@ -160,7 +160,7 @@ struct MusicSearch {
                     },
                     release: { djSession.releaseQueueSetup($0) },
                     // #145: a tap during a hold loads the new queue and defers; its breaks apply.
-                    loadedButDeferred: MusicKitError.isLoadedButDeferred)
+                    loadedButDeferred: LoadedButDeferredStart.isLoadedButDeferred)
             })
     }
 

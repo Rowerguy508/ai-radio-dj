@@ -197,19 +197,17 @@ final class FirstBreakOrderingTests: XCTestCase {
 
     // MARK: #145 (-Atlas): a tap during a hold loads the new queue and defers its start
 
-    private struct HeldDeferred: Error {}
-
     private func heldTap(_ session: DJBreakSession, _ queue: [DJTrack],
-                         play: @MainActor () async throws -> Void = { throw HeldDeferred() }) async {
+                         play: @MainActor () async throws -> Void = { throw LoadedButDeferredStart.onHold }) async {
         do {
             _ = try await TapPlaySequence.run(
                 reserve: { session.reserveQueueSetup() },
                 play: play,
                 scheduleBreakPrep: { session.beginQueueInBackground($0, queue) },
                 release: { session.releaseQueueSetup($0) },
-                loadedButDeferred: { $0 is HeldDeferred })
+                loadedButDeferred: LoadedButDeferredStart.isLoadedButDeferred)
             XCTFail("the held start's error must still propagate (the hold banner)")
-        } catch is HeldDeferred {
+        } catch LoadedButDeferredStart.onHold {
         } catch {
             XCTFail("unexpected \(error)")
         }
@@ -245,7 +243,7 @@ final class FirstBreakOrderingTests: XCTestCase {
         let new = tracks("new", 6)
         await heldTap(session, new) {
             await session.songStarted(index: 0, remaining: .seconds(180))
-            throw HeldDeferred()
+            throw LoadedButDeferredStart.onHold
         }
         await waitForQueue(session, new.map(\.id))
         XCTAssertNil(session.testHeldSongStartIndex, "the held start was replayed for the new queue")
@@ -258,7 +256,7 @@ final class FirstBreakOrderingTests: XCTestCase {
         let second = tracks("second", 5)
         await heldTap(session, tracks("held", 6)) {
             _ = try await self.tap(session, second) {}
-            throw HeldDeferred()
+            throw LoadedButDeferredStart.onHold
         }
         await waitForQueue(session, second.map(\.id))
         try? await Task.sleep(for: .milliseconds(50))
@@ -276,7 +274,7 @@ final class FirstBreakOrderingTests: XCTestCase {
                 play: { throw PlayFailed() },
                 scheduleBreakPrep: { session.beginQueueInBackground($0, self.tracks("new", 6)) },
                 release: { session.releaseQueueSetup($0) },
-                loadedButDeferred: { $0 is HeldDeferred })
+                loadedButDeferred: LoadedButDeferredStart.isLoadedButDeferred)
             XCTFail("play error must propagate")
         } catch is PlayFailed {}
         XCTAssertFalse(session.testQueueSetupPending)
