@@ -2239,7 +2239,8 @@ final class StudioScreenTests: XCTestCase {
     private func shootDuoLandscapeSlice(_ example: String, width: CGFloat, span: String, before: Bool) throws {
         let height: CGFloat = 640
         let app = launch(scenario: "splitView", splitExample: example, splitPre499Guard: before)
-        defer { app.terminate() }
+        // Bounded terminate (#703): fails the test, instead of hanging, if the process will not leave.
+        defer { app.terminateIfRunning() }
         let any = app.descendants(matching: .any)
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 5), "no window")
