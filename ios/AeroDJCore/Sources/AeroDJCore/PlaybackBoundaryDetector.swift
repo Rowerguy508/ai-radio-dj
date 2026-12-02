@@ -94,6 +94,10 @@ public struct PlaybackBoundaryDetector: Sendable {
     /// failed-start window yet. A clear or rewind in this window is MusicKit's Next cutting the
     /// load, not a failed start (`noProgressEnd` pauses and leaves the queue empty).
     private var skipLoadOpen = false
+    /// #367 (-Fry): that window is open for a song `startNextTrack` started, not a skip's load.
+    /// There a stop inside the window is a cut only if the playhead went back (MusicKit's rewind):
+    /// a lock-screen or headphone pause MusicKit handles itself keeps its playhead and stays a pause.
+    private var nextTrackWindow = false
     /// Set for that cut, with its shape. Read with `takeSkipLoadCut()`. Never a natural end and
     /// never `noProgressEnd`.
     private var skipLoadCutPending: SkipLoadCut?
@@ -251,6 +255,7 @@ public struct PlaybackBoundaryDetector: Sendable {
     /// playing sample passes the window (the load stuck: a later Next is an ordinary remote skip).
     public mutating func setSkipLoadInFlight(_ inFlight: Bool) {
         skipLoadOpen = inFlight
+        nextTrackWindow = false
     }
 
     /// True while `setSkipLoadInFlight(true)` has not been cleared by progress or the caller.
@@ -266,7 +271,11 @@ public struct PlaybackBoundaryDetector: Sendable {
     /// such a cut is `takeSkipLoadCut()`, and with no `play()` of ours awaiting, the app takes it as
     /// the user's Next. It closes once the song plays past 2 s; a pause, route loss or
     /// interruption still wins.
-    public mutating func noteNextTrackPlayReturned() {}
+    public mutating func noteNextTrackPlayReturned() {
+        skipLoadOpen = true
+        nextTrackWindow = true
+        ownPlayReturnedUnobserved = changeUnobserved
+    }
 
     /// #444 (-Atlas): the app's own `play()` for the song it just loaded returned and the song
     /// started. Call it after that `play()` returns. While a skip load is open and no poll has
@@ -672,6 +681,7 @@ public struct PlaybackBoundaryDetector: Sendable {
         // A rewind from past that window is the ordinary remote skip above (`rewoundMidSong`).
         let skipLoadCut = skipLoadWasCut && !observation.isPlaying && lastSampleWasPlaying
             && (observation.position ?? .infinity) < Self.minimumProgress(duration: lastDuration)
+            && (!nextTrackWindow || (observation.position ?? .infinity) < (previousSamplePosition ?? 0))
         accumulate(observation)
         if settling, seekBaseline?.settleUntil == nil { seekBaseline?.settled = true }
         let firstStopAfterPlaying = lastSampleWasPlaying && !observation.isPlaying
@@ -687,6 +697,7 @@ public struct PlaybackBoundaryDetector: Sendable {
             let minimum = Self.minimumProgress(duration: observation.duration ?? lastDuration)
             if skipLoadOpen, (observation.position ?? 0) >= minimum {
                 skipLoadOpen = false
+                nextTrackWindow = false
                 skipLoadProgressPending = true
             }
         }
