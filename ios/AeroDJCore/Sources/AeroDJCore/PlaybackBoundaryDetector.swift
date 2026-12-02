@@ -256,6 +256,18 @@ public struct PlaybackBoundaryDetector: Sendable {
     /// True while `setSkipLoadInFlight(true)` has not been cleared by progress or the caller.
     public var isSkipLoadInFlight: Bool { skipLoadOpen }
 
+    /// #367 (-Fry): `startNextTrack` loaded the next song after a natural end and our own `play()`
+    /// for it returned. Call it right after that `play()`, outside any skip.
+    ///
+    /// That song is the player's last entry (its own tail is queued only after #617's settle), so a
+    /// single lock-screen Next in its first 2 s cuts it the way it cuts a skip's load: cleared, or
+    /// kept and rewound to 0:00. No skip load was open, so the clear was `noProgressEnd` (a failed
+    /// start: pause) and the rewind was nothing at all. This gives the song the skip load's window:
+    /// such a cut is `takeSkipLoadCut()`, and with no `play()` of ours awaiting, the app takes it as
+    /// the user's Next. It closes once the song plays past 2 s; a pause, route loss or
+    /// interruption still wins.
+    public mutating func noteNextTrackPlayReturned() {}
+
     /// #444 (-Atlas): the app's own `play()` for the song it just loaded returned and the song
     /// started. Call it after that `play()` returns. While a skip load is open and no poll has
     /// seen the new entry yet, a later empty queue is a cut of that song (`takeSkipLoadCut()`):

@@ -1557,6 +1557,166 @@ private final class LoadGate {
     }
 }
 
+// MARK: - #367 (-Fry): one lock-screen Next in the first 2 s of a song startNextTrack loaded
+
+extension LockScreenDoubleSkipTests {
+    /// #367 (-Fry): song 0 ends naturally and `startNextTrack` loads song 1 alone (a break ran, or
+    /// #617's tail was trimmed or handed back), so song 1 is MusicKit's last entry. One lock-screen
+    /// Next in its first 2 s clears it. That is the user's Next, not a failed start: it ends on
+    /// song 2, playing, with no pause and no surfaced error.
+    func testOneNextClearingTheNextSongInItsFirstSecondsAdvancesInsteadOfPausing() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack(), "song 0 ended naturally")
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.assertPlaying(index: 1)
+        show.markHistory()
+        show.feed(show.cleared())
+        await show.untilIdle()
+        show.assertOwnerOutcome(index: 2)
+        XCTAssertEqual(show.noProgressEnds, 0, "not read as a failed start")
+        XCTAssertEqual(show.loadCuts, 1)
+        XCTAssertEqual(show.lastCutShape, .clear)
+        XCTAssertEqual(show.lastCutAwaitingPlay, false, "our play() for song 1 had returned")
+        XCTAssertEqual(show.advances, 1, "exactly one advance for the one Next")
+    }
+
+    /// The same with MusicKit's other shape: song 1 kept and rewound to 0:00 after a poll saw it
+    /// play. Before the fix nothing was reported: the player sat paused while the app said playing.
+    func testOneNextRewindingTheNextSongInItsFirstSecondsAdvances() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.feed(show.sample(playing: true, position: 1.5))
+        show.markHistory()
+        show.feed(show.rewound())
+        await show.untilIdle()
+        show.assertOwnerOutcome(index: 2)
+        XCTAssertEqual(show.loadCuts, 1)
+        XCTAssertEqual(show.lastCutShape, .rewind)
+        XCTAssertEqual(show.advances, 1)
+    }
+
+    /// The Next clears song 1 before any poll has seen it. The detector still holds nothing (song
+    /// 0's clear was the boundary), so before the fix the empty player was not reported at all.
+    func testOneNextClearingTheNextSongBeforeAnyPollSawItAdvances() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+        show.markHistory()
+        show.feed(show.cleared())
+        await show.untilIdle()
+        show.assertOwnerOutcome(index: 2)
+        XCTAssertEqual(show.noProgressEnds, 0)
+        XCTAssertEqual(show.loadCuts, 1)
+        XCTAssertEqual(show.lastCutShape, .clear)
+        XCTAssertEqual(show.advances, 1)
+    }
+
+    /// Control: a song that plays on is an ordinary song. Past 2 s the window is closed, and a later
+    /// mid-song lock-screen Next is the existing remote skip (#373), not a cut.
+    func testNextSongThatPlaysOnIsNotACut() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+        for position in stride(from: 0.0, through: 30.0, by: 1.0) {
+            show.feed(show.sample(playing: true, position: position))
+        }
+        XCTAssertFalse(show.coordinator.isInFlight)
+        show.assertPlaying(index: 1)
+        show.feed(show.cleared())
+        // The remote skip starts from an unstructured Task, as in `MusicKitService`.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while show.advances == 0, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await show.untilIdle()
+        show.assertPlaying(index: 2)
+        XCTAssertEqual(show.loadCuts, 0, "a song that played is a remote skip, not a cut")
+        XCTAssertEqual(show.noProgressEnds, 0)
+    }
+
+    /// Control: a lock-screen or headphone pause that MusicKit handles itself (no app hold) inside
+    /// the first 2 s keeps its playhead. That is a pause, never a Next: nothing advances.
+    func testPauseMusicKitHandlesInTheFirstSecondsIsNotANext() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.feed(show.sample(playing: false, position: 1.5))
+        show.feed(show.sample(playing: false, position: 1.5))
+        await show.untilIdle()
+        XCTAssertEqual(show.index, 1)
+        XCTAssertEqual(show.loadCuts, 0)
+        XCTAssertEqual(show.advances, 0)
+        XCTAssertEqual(show.noProgressEnds, 0)
+    }
+
+    /// Control: the user pauses song 1 in the app inside its first 2 s. That hold wins: a later
+    /// stop or rewind is never taken as a Next and nothing starts over it.
+    func testUserPauseOnTheNextSongIsNotANext() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.pause()
+        show.feed(show.sample(playing: false, position: 0.8))
+        show.feed(show.rewound())
+        await show.untilIdle()
+        XCTAssertEqual(show.index, 1)
+        XCTAssertEqual(show.loadCuts, 0)
+        XCTAssertEqual(show.advances, 0)
+        XCTAssertFalse(show.audible)
+    }
+
+    /// `startNextTrack` tells the detector, after `startTrack` returned with the song started.
+    func testStartNextTrackOpensTheCutWindowForTheSongItStarted() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("AeroDJ/MusicKitService.swift"), encoding: .utf8)
+        let body = source.split(separator: "func startNextTrack(after index: Int)").dropFirst().first
+            .flatMap { $0.split(separator: "func unplayableNextTrackID(").first }.map(String.init) ?? ""
+        let started = try XCTUnwrap(body.range(of: "try await startTrack(at: target, autoplay: true, attempt: attempt)"))
+        let opened = try XCTUnwrap(body.range(of: "boundaries.noteNextTrackPlayReturned()"))
+        XCTAssertLessThan(started.lowerBound, opened.lowerBound)
+        let startTrack = source.split(separator: "func startTrack(at index: Int").dropFirst().first
+            .flatMap { $0.split(separator: "func startNextTrack(").first }.map(String.init) ?? ""
+        XCTAssertFalse(startTrack.contains("noteNextTrackPlayReturned"), "taps and skips keep their own rules")
+    }
+}
+
+extension Show {
+    /// Song 0 plays to its end and MusicKit clears its one-song queue: the natural boundary. Then
+    /// `startNextTrack(after: 0)` with no break, in `MusicKitService` order: `startTrack`'s
+    /// `userRequestedChange()`, the one-song queue, our `play()` returned (`noteOwnPlayReturned`,
+    /// which opens nothing outside a skip load), then the #367 seam. Returns the boundary step.
+    @discardableResult
+    func naturalEndThenStartNextTrack() -> BoundaryStep? {
+        for position in stride(from: 61.0, through: 199.0, by: 1.0) {
+            feed(sample(playing: true, position: position))
+        }
+        let step = boundaries.interpret(cleared(), queueIndex: index, queueCount: songs)
+        boundaries.userRequestedChange()
+        index += 1
+        loadedTarget = LoadedPlayerTarget(index: index, generation: attempts.queueGeneration)
+        apply(.naturalBoundary(nextIndex: index))
+        boundaries.noteOwnPlayReturned()
+        boundaries.noteNextTrackPlayReturned()
+        audible = true
+        return step
+    }
+}
+
 // MARK: - #444 (-Fry): a second Next that rewinds the skip's song before any poll saw it play
 
 /// MusicKit's other lock-screen Next shape is to keep the one-song queue and rewind it to 0:00,
