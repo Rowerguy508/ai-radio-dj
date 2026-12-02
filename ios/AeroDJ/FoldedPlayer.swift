@@ -2567,7 +2567,8 @@ private struct DuoUpNextList: View {
         guard track != nil else { return [] }
         // Build 58 (-Nova): only upcoming songs; the header + DJ pill above already show the
         // currently playing song and any pending DJ break.
-        return DuoUpNextTimeline.upcomingLines(
+        // Continuity v2 (-Nova): at most `visibleRowLimit` rows; the card opens the full queue.
+        return DuoUpNextTimeline.visibleUpcomingLines(
             queued: queued.map { .init(title: $0.title, artist: $0.artistName) })
     }
 

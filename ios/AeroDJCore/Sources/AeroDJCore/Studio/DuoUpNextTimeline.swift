@@ -47,4 +47,16 @@ public enum DuoUpNextTimeline {
     public static func upcomingLines(queued: [Song]) -> [Line] {
         queued.map { Line(role: .queued, title: $0.title, detail: $0.artist) }
     }
+
+    /// Continuity v2 (-Nova, owner build 61 shot 3): the most songs the Up next card draws. A
+    /// real station queues ≈ 40 songs; drawing them all in one non-scrolling card overflowed it
+    /// and covered the player and the station chips. Presentation only: the queue is unchanged
+    /// and the card still opens the full queue.
+    public static let visibleRowLimit = 3
+
+    /// The first `limit` upcoming songs (`visibleRowLimit` by default), in queue order. A
+    /// negative limit draws nothing.
+    public static func visibleUpcomingLines(queued: [Song], limit: Int = visibleRowLimit) -> [Line] {
+        Array(upcomingLines(queued: queued).prefix(max(0, limit)))
+    }
 }
