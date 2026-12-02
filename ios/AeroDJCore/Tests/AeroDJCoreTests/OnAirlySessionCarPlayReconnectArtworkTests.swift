@@ -43,8 +43,13 @@ final class OnAirlySessionCarPlayReconnectArtworkTests: XCTestCase {
         private var lastPublication: CarPlayNowPlayingPublication?
         private var gate = CarPlayArtworkGate()
         private(set) var carPlayArtworkCommands: [CarPlayArtworkGate.Command] = []
+        /// Every screen the car was given, in order (kept, not discarded).
+        private(set) var screens: [CarPlayScreenModel] = []
+        var created: [CreatedStationEntry] = []
 
         init(usesSession: Bool) { self.usesSession = usesSession }
+
+        var lastScreen: CarPlayScreenModel? { screens.last }
 
         func publishSession() {
             guard usesSession else { return }
@@ -61,7 +66,8 @@ final class OnAirlySessionCarPlayReconnectArtworkTests: XCTestCase {
 
         func render() {
             guard connected else { return }
-            let screen = CarPlayScreen.project(builtIn: [], created: [], snapshot: snapshot, opened: nil, access: .authorized)
+            let screen = CarPlayScreen.project(builtIn: [], created: created, snapshot: snapshot, opened: nil, access: .authorized)
+            screens.append(screen)
             let step = CarPlayPublicationStep.next(from: lastPublication, to: screen.publication)
             lastPublication = screen.publication
             switch step {
@@ -248,5 +254,96 @@ final class OnAirlySessionCarPlayReconnectArtworkTests: XCTestCase {
             }
         }
         XCTAssertEqual(seen, 20)
+    }
+    // MARK: What the car screen and the artwork gate say (Sentinel on #714, round 2)
+
+    private let script = "ZZ_DJ_SCRIPT_ZZ", calendar = "ZZ_CALENDAR_EVENT_ZZ", email = "ZZ_EMAIL_BODY_ZZ"
+    private let createdSummary = "ZZ_CREATED_SUMMARY_ZZ"
+    private let personalArt = URL(string: "https://personal.invalid/ZZ_PERSONAL_ART_ZZ.jpg")!
+
+    private func stuffed(_ track: TrackInfo?, _ transport: TransportState = .playing) -> PlaybackSnapshot {
+        PlaybackSnapshot(station: station, nowPlaying: track,
+                         upNext: [TrackInfo(id: "next", title: calendar, artistName: email, artworkURL: personalArt)],
+                         transport: transport, dj: .speaking(line: script),
+                         error: PlaybackError(kind: .speechFailed, message: email, isRecoverable: true),
+                         canSeek: track != nil)
+    }
+
+    private func stuffedRig(usesSession: Bool) -> Rig {
+        let rig = Rig(usesSession: usesSession)
+        rig.created = [CreatedStationEntry(id: UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!,
+                                           name: "Rainy Day",
+                                           summary: "\(script) \(calendar) \(email) \(createdSummary)")]
+        return rig
+    }
+
+    /// The screen's text, the publication's text, and the text the artwork gate wrote to the
+    /// now-playing dictionary (`writeText`), none of which may carry a personal token.
+    func testStuffedTokensAndCreatedSummaryNeverReachTheCarScreenOrGateOnEitherPathAfterReconnects() throws {
+        let secrets = [script, calendar, email, createdSummary]
+        for usesSession in [true, false] {
+            let rig = stuffedRig(usesSession: usesSession)
+            var checked = 0
+            for step in [(Optional(songA), TransportState.playing), (songB, .paused), (nil, .paused), (songA, .preparing)] {
+                rig.disconnect()
+                rig.set(stuffed(step.0, step.1))
+                let before = rig.screens.count
+                rig.connect()
+                XCTAssertEqual(rig.screens.count, before + 1, "connect must project a screen")
+                let screen = try XCTUnwrap(rig.lastScreen)
+                var texts = screen.visibleText
+                XCTAssertTrue(texts.contains("Rainy Day"), "the created station row is on the screen")
+                if let track = step.0 {
+                    let publication = try XCTUnwrap(screen.publication)
+                    XCTAssertEqual(publication.fields.title, track.title)
+                    texts += publication.fields.visibleText
+                } else {
+                    XCTAssertNil(screen.publication)
+                }
+                for command in rig.carPlayArtworkCommands {
+                    if case .writeText(let fields) = command { texts += fields.visibleText }
+                }
+                for secret in secrets {
+                    for text in texts { XCTAssertFalse(text.contains(secret), "\(secret) in \(text) (usesSession \(usesSession))") }
+                }
+                checked += 1
+            }
+            XCTAssertEqual(checked, 4)
+            let wrote = rig.carPlayArtworkCommands.contains { if case .writeText = $0 { true } else { false } }
+            XCTAssertEqual(wrote, !usesSession, "the gate writes now-playing text on the legacy path only")
+        }
+    }
+
+    /// The up-next row carries a personal artwork URL. The art is only ever the current song's
+    /// catalog URL: not in the card, not in the publication, and never fetched by the gate.
+    func testUpNextArtworkURLNeverBecomesTheCardPublicationOrFetch() throws {
+        for usesSession in [true, false] {
+            let rig = stuffedRig(usesSession: usesSession)
+            for step in [(Optional(songA), TransportState.playing),
+                         (TrackInfo(id: "song-c", title: "Quiet Hours", artistName: "Marlow", artworkURL: nil), .playing),
+                         (nil, .paused), (songB, .playing)] {
+                rig.disconnect()
+                rig.set(stuffed(step.0, step.1))
+                rig.connect()
+                let expected = step.0?.artworkURL
+                if usesSession {
+                    let card = try XCTUnwrap(rig.model)
+                    XCTAssertEqual(card.artworkURL, expected, "card art must be the current song's catalog URL or nil")
+                    XCTAssertNotEqual(card.artworkURL, personalArt)
+                }
+                XCTAssertEqual(rig.lastScreen?.publication?.fields.artworkURL, expected)
+                XCTAssertEqual(rig.lastScreen?.nowPlaying?.artworkURL, expected)
+            }
+            for command in rig.carPlayArtworkCommands {
+                if case .startFetch(let token) = command {
+                    XCTAssertNotEqual(token.url, personalArt)
+                    XCTAssertTrue([urlA, urlB].contains(token.url), "fetched only a catalog URL")
+                }
+            }
+            if !usesSession {
+                let fetched = rig.carPlayArtworkCommands.filter { if case .startFetch = $0 { true } else { false } }.count
+                XCTAssertGreaterThan(fetched, 0, "control: the legacy path does fetch")
+            }
+        }
     }
 }
