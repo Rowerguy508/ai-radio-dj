@@ -125,6 +125,10 @@ struct ClosedVerticalRail<More: View>: View {
     let skip: () async -> Void
     let onQueue: () -> Void
     var scrubber: RailScrubberInput? = nil
+    /// Continuity v2 a11y (#718, -Nova): false when the Up next card is on screen, so VoiceOver
+    /// reads "Queue" and does not announce the next song twice. True (the default) keeps
+    /// "Queue. Up next: …" on the iPhone and the closed portrait.
+    var announcesQueuedSong = true
     @ViewBuilder let more: () -> More
 
     var body: some View {
@@ -138,7 +142,7 @@ struct ClosedVerticalRail<More: View>: View {
                                   identifier: "transport.skip",
                                   action: { Task { await skip() } })
             }
-            DuoRailIconButton(systemImage: "list.bullet", label: Self.queueLabel(upNext),
+            DuoRailIconButton(systemImage: "list.bullet", label: Self.queueLabel(upNext, announcesQueuedSong: announcesQueuedSong),
                               hint: "Opens the queue",
                               identifier: "queue.affordance", action: onQueue)
             DuoSleepTimerButton(pause: pause)
@@ -158,8 +162,10 @@ struct ClosedVerticalRail<More: View>: View {
     }
 
     /// The label the closed ⋯ row used ("Queue. Up next: …"), so VoiceOver reads the same.
-    static func queueLabel(_ upNext: [TrackInfo]) -> String {
-        upNext.first.map { "Queue. Up next: \($0.title) by \($0.artistName)" } ?? "Queue. Up next: nothing queued"
+    /// `announcesQueuedSong` false: just "Queue", when the Up next card already names the song.
+    static func queueLabel(_ upNext: [TrackInfo], announcesQueuedSong: Bool = true) -> String {
+        guard announcesQueuedSong else { return "Queue" }
+        return upNext.first.map { "Queue. Up next: \($0.title) by \($0.artistName)" } ?? "Queue. Up next: nothing queued"
     }
 }
 

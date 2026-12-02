@@ -44,6 +44,9 @@ struct RailDCaptureContainer: View {
     /// reads 0), and the player gets the same width through `trailingSystemInset`, the value
     /// `StationSplitRoot` derives from the window. Other frames and launches are unchanged.
     static let closedStatusColumnKey = "AeroDJCaptureClosedStatusColumn"
+    /// Continuity v2 a11y (#718, -Nova): seeds `PlaybackFixtures.longUpNext` on this capture
+    /// only. Default launches leave the snapshot alone, so existing shots stay byte-identical.
+    static let longUpNextKey = "AeroDJCaptureLongUpNext"
     static let closedStatusColumnWidth: Double = 73
 
     /// #626 (-Nova): the status-column launch exposes the art card to XCUITest (as the on-air
@@ -185,9 +188,17 @@ struct RailDCaptureContainer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 
+    private var captureSnapshot: PlaybackSnapshot {
+        var snapshot = scenario.snapshot
+        if UserDefaults.standard.bool(forKey: Self.longUpNextKey) {
+            snapshot.upNext = PlaybackFixtures.longUpNext
+        }
+        return snapshot
+    }
+
     private var player: some View {
         PlayingScreen(station: PlaybackFixtures.station, access: scenario.access,
-                      snapshot: scenario.snapshot, actions: .preview,
+                      snapshot: captureSnapshot, actions: .preview,
                       search: .captureOffline,
                       studio: studio, isTestStation: true,
                       timeSource: .fixture,

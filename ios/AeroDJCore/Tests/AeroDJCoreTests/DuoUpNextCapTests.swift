@@ -43,4 +43,39 @@ final class DuoUpNextCapTests: XCTestCase {
         // The full list (Queue sheet, rail label) keeps every song.
         XCTAssertEqual(DuoUpNextTimeline.upcomingLines(queued: songs(40)).count, 40)
     }
+
+    func testHiddenCountForZeroThreeFourAndForty() {
+        XCTAssertEqual(DuoUpNextTimeline.hiddenCount(queued: songs(0)), 0)
+        XCTAssertEqual(DuoUpNextTimeline.hiddenCount(queued: songs(3)), 0)
+        XCTAssertEqual(DuoUpNextTimeline.hiddenCount(queued: songs(4)), 1)
+        XCTAssertEqual(DuoUpNextTimeline.hiddenCount(queued: songs(40)), 37)
+    }
+
+    func testAccessibilityLabelAppendsAndNMoreOnlyPastTheCap() {
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityLabel(queued: songs(0)), "Up next")
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityLabel(queued: songs(2)),
+                       "Song 0, Artist 0. Song 1, Artist 1")
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityLabel(queued: songs(3)),
+                       "Song 0, Artist 0. Song 1, Artist 1. Song 2, Artist 2")
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityLabel(queued: songs(4)),
+                       "Song 0, Artist 0. Song 1, Artist 1. Song 2, Artist 2, and 1 more")
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityLabel(queued: songs(40)),
+                       "Song 0, Artist 0. Song 1, Artist 1. Song 2, Artist 2, and 37 more")
+        // A title containing ". " must stay one song in the label (UI tests use this fixture).
+        let brightside = DuoUpNextTimeline.Song(title: "Mr. Brightside", artist: "The Killers")
+        let queued = [brightside] + songs(4)
+        let label = DuoUpNextTimeline.accessibilityLabel(queued: queued)
+        XCTAssertTrue(label.hasPrefix("Mr. Brightside, The Killers. "))
+        XCTAssertTrue(label.hasSuffix(", and 2 more"))
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityValue(queued: queued), "3")
+        XCTAssertFalse(label.contains("+2 more"))
+    }
+
+    func testAccessibilityValueIsTheVisibleRowCount() {
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityValue(queued: songs(0)), "0")
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityValue(queued: songs(2)), "2")
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityValue(queued: songs(3)), "3")
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityValue(queued: songs(4)), "3")
+        XCTAssertEqual(DuoUpNextTimeline.accessibilityValue(queued: songs(40)), "3")
+    }
 }

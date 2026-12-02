@@ -157,6 +157,8 @@ final class RailDLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(next.minX, title.maxX - 1, "Up next \(next) sits beside the column \(title)")
         XCTAssertLessThanOrEqual(next.maxX, rail.minX + 1, "Up next \(next) runs under the rail \(rail)")
         assertUpNextCapped(upNext)
+        XCTAssertEqual(app.buttons["queue.affordance"].firstMatch.label, "Queue",
+                       "Queue is just Queue while the Up next card is showing")
         let dial = any.matching(identifier: "duo.stationDial").firstMatch
         XCTAssertTrue(dial.waitForExistence(timeout: 5), "the station chips\n\(app.debugDescription)")
         XCTAssertGreaterThanOrEqual(dial.frame.minY, next.maxY + 8, "the chips \(dial.frame) overlap Up next \(next)")
@@ -345,6 +347,38 @@ final class RailDLayoutTests: XCTestCase {
         assertUpNextCapped(upNext)
         assertNothingInteractiveOnTheFold(app, box: box, foldMin: foldMin, foldMax: foldMax)
         save(app, "rail-d-duo-open-book", container: any["capture.railDContainer"])
+    }
+
+    /// Continuity v2 a11y (#718, Sentinel): the Up next cap with a fixture of five queued songs,
+    /// including a title that contains ". " ("Mr. Brightside"). VoiceOver names the three visible
+    /// rows, appends "and 2 more", exposes the visible count as the accessibility value, draws no
+    /// "+N more", and the rail Queue is just "Queue". Launch-argument seed only
+    /// (`-AeroDJCaptureLongUpNext`); existing captures keep two queued songs and their pixels.
+    /// No shot is saved.
+    @MainActor
+    func testOpenLandscapeUpNextCapVoiceOver() throws {
+        let app = try launch("railDLandscapeSpread", container: Self.landscape, orientation: .landscapeLeft,
+                             extra: ["-AeroDJCaptureLongUpNext", "YES"])
+        let box = try settledContainer(app, size: Self.landscape)
+        let any = app.descendants(matching: .any)
+        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: false)
+        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
+        try assertOpenDuoContinuity(app, rail: rail)
+        let upNext = any["duo.upNext"]
+        XCTAssertTrue(upNext.waitForExistence(timeout: 5), "Up next missing\n\(app.debugDescription)")
+        assertUpNextCapped(upNext)
+        XCTAssertEqual(upNext.value as? String, "3", "visible row count, not the uncapped queue: \(upNext.label)")
+        XCTAssertTrue(upNext.label.contains("Mr. Brightside"), "label \(upNext.label)")
+        XCTAssertTrue(upNext.label.hasSuffix("and 2 more"), "label appends and N more: \(upNext.label)")
+        XCTAssertFalse(upNext.label.contains("+2 more"), "no +N more in the label: \(upNext.label)")
+        XCTAssertFalse(any["+2 more"].exists, "no visible +2 more")
+        XCTAssertFalse(app.staticTexts["and 2 more"].exists, "no visible 'and 2 more'")
+        XCTAssertFalse(app.staticTexts["+2 more"].exists)
+        XCTAssertEqual(app.buttons["queue.affordance"].firstMatch.label, "Queue")
+        // The fourth and fifth fixture songs are not drawn.
+        XCTAssertFalse(app.staticTexts["Night Drive"].exists, "the fourth song is past the cap")
+        XCTAssertFalse(app.staticTexts["Salt Lines"].exists, "the fifth song is past the cap")
+        XCTAssertTrue(app.staticTexts["Mr. Brightside"].exists, "the first queued song is visible")
     }
 
     @MainActor
@@ -754,6 +788,9 @@ final class RailDLayoutTests: XCTestCase {
             XCTAssertLessThanOrEqual(more.frame.minY, control.frame.minY + 1,
                                      "⋯ \(more.frame) is not above \(id) \(control.frame)", file: file, line: line)
         }
+        // #718 a11y: the Up next card is on screen, so the rail Queue must not re-read the next song.
+        XCTAssertEqual(app.buttons["queue.affordance"].firstMatch.label, "Queue",
+                       "Queue is just Queue while the Up next card is showing", file: file, line: line)
         let back = app.buttons["folded.back"].firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 5), "Back in the header\n\(app.debugDescription)", file: file, line: line)
         XCTAssertEqual(back.label, "Back", file: file, line: line)
@@ -770,13 +807,20 @@ final class RailDLayoutTests: XCTestCase {
         }
     }
 
-    /// Continuity v2 (owner b61 shot 3): Up next shows at most `DuoUpNextTimeline.visibleRowLimit`
-    /// rows. The card is one element whose label joins its rows with ". " (`DuoUpNextList`).
+    /// Continuity v2 (owner b61 shot 3, a11y #718): Up next shows at most
+    /// `DuoUpNextTimeline.visibleRowLimit` rows. The count is the card's `accessibilityValue`
+    /// (a title like "Mr. Brightside" contains ". ", so splitting the label is not safe).
     @MainActor
     private func assertUpNextCapped(_ upNext: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
-        let rows = upNext.label.components(separatedBy: ". ").filter { !$0.isEmpty }
-        XCTAssertLessThanOrEqual(rows.count, Self.upNextRowLimit, "Up next shows \(rows.count) rows: \(upNext.label)",
-                                 file: file, line: line)
+        XCTAssertTrue(upNext.waitForExistence(timeout: 5), "Up next missing", file: file, line: line)
+        let value = upNext.value as? String ?? ""
+        let count = Int(value)
+        XCTAssertNotNil(count, "Up next accessibilityValue should be the visible row count, got \(value) (label \(upNext.label))",
+                        file: file, line: line)
+        XCTAssertLessThanOrEqual(count ?? .max, Self.upNextRowLimit,
+                                 "Up next shows \(value) rows: \(upNext.label)", file: file, line: line)
+        XCTAssertFalse(upNext.label.contains("+") && upNext.label.contains("more"),
+                       "no visible-style '+N more' in the VoiceOver label: \(upNext.label)", file: file, line: line)
     }
 
     /// Every rail control hittable, at least 44 × 44 and inside the rail; the vertical bar in

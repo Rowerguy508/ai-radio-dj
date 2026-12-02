@@ -14,6 +14,19 @@ public enum PlaybackFixtures {
         TrackInfo(id: "3", title: "Golden Hour", artistName: "Paper Satellites"),
     ]
 
+    /// Continuity v2 a11y (#718, -Nova): five upcoming songs so the Up next cap (3) is
+    /// exercised in UI tests. Includes a title with ". " ("Mr. Brightside") so the VoiceOver
+    /// label is not counted by splitting on that. Only applied when a capture launch asks for
+    /// it (`RailDCaptureContainer.longUpNextKey`); `playing` stays two queued songs, so every
+    /// existing shot is unchanged.
+    public static let longUpNext: [TrackInfo] = [
+        TrackInfo(id: "cap-1", title: "Mr. Brightside", artistName: "The Killers"),
+        TrackInfo(id: "cap-2", title: "Slow Burn", artistName: "Neon Harbor"),
+        TrackInfo(id: "cap-3", title: "Golden Hour", artistName: "Paper Satellites"),
+        TrackInfo(id: "cap-4", title: "Night Drive", artistName: "Glass Orchard"),
+        TrackInfo(id: "cap-5", title: "Salt Lines", artistName: "Paper Lanterns"),
+    ]
+
     /// Playing song one, with song two queued. Used for compact and studio layouts.
     public static let playing = PlaybackSnapshot(
         station: station,

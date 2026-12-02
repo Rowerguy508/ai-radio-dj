@@ -612,6 +612,7 @@ struct FoldedPlayer: View {
     private func openDuoRail(width: CGFloat, height: CGFloat, top: CGFloat, thumbnail: StationRef?) -> some View {
         var items = closedMoreItems
         items.ratingInMenu = false
+        items.upNextCardVisible = true
         return outerClosedRail(railTop: top, railTrailing: 0, items: items)
             .frame(width: width, height: height, alignment: .top)
             .accessibilityElement(children: .contain)
@@ -1475,6 +1476,7 @@ extension FoldedPlayer {
         // in ⋯ (this body only runs with a trailing-only system inset).
         var items = closedMoreItems
         items.ratingInMenu = false
+        items.upNextCardVisible = true
         return HStack(alignment: .top, spacing: 0) {
             outerColumn(artSide: min(art, CGFloat(column - FoldedOuterLayout.artInsetBesideRail * 2)),
                         djInFlow: djInFlow)
@@ -1564,6 +1566,7 @@ extension FoldedPlayer {
     private func outerClosedRail(railTop: CGFloat, railTrailing: CGFloat,
                                  items: FoldedClosedMoreItems? = nil) -> some View {
         let railInset = CGFloat(RailDLayout.closedVerticalInset)
+        let usedItems = items ?? closedMoreItems
         return ClosedVerticalRail(dj: dj, upNext: snapshot.upNext,
                                   transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
                                   showsTransport: content.showsTransport,
@@ -1572,11 +1575,12 @@ extension FoldedPlayer {
                                   resume: { await actions.resume() },
                                   skip: { await actions.skip() },
                                   onQueue: onQueue,
-                                  scrubber: railScrubber) {
+                                  scrubber: railScrubber,
+                                  announcesQueuedSong: !usedItems.upNextCardVisible) {
             // #537's ⋯ (Tune, the star, Connections) moves from the header to the rail top.
             if let moreMenu {
                 FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
-                               closedItems: items ?? closedMoreItems)
+                               closedItems: usedItems)
             } else {
                 Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
             }
@@ -2803,7 +2807,14 @@ private struct DuoUpNextList: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(rows.isEmpty ? "Up next" : rows.map { $0.detail.isEmpty ? $0.title : "\($0.title), \($0.detail)" }.joined(separator: ". "))
+        // Continuity v2 a11y (#718, -Nova): label and value only. Visible rows stay the cap;
+        // "and N more" is VoiceOver-only, never drawn.
+        .accessibilityLabel(track == nil ? "Up next"
+                            : DuoUpNextTimeline.accessibilityLabel(
+                                queued: queued.map { .init(title: $0.title, artist: $0.artistName) }))
+        .accessibilityValue(track == nil ? "0"
+                            : DuoUpNextTimeline.accessibilityValue(
+                                queued: queued.map { .init(title: $0.title, artist: $0.artistName) }))
         .accessibilityHint("Opens the queue")
         .accessibilityIdentifier("duo.upNext")
     }
@@ -2963,6 +2974,10 @@ struct FoldedClosedMoreItems {
     /// Continuity v2 (-Nova): false where the star is drawn beside the title (the open Duo, the
     /// closed Duo sideways), so ⋯ leaves it out. True (the default) everywhere else, iPhone too.
     var ratingInMenu = true
+    /// Continuity v2 a11y (#718, -Nova): the Up next card is on screen, so Queue's VoiceOver
+    /// label is just "Queue" (the next song is already on the card). False (the default) keeps
+    /// "Queue. Up next: …" on the iPhone and the closed portrait, where there is no card.
+    var upNextCardVisible = false
 }
 
 private struct FoldedMoreMenu: View {
@@ -3049,8 +3064,10 @@ private struct FoldedMoreMenu: View {
                 Button(action: items.onQueue) {
                     Label("Queue", systemImage: "list.bullet")
                 }
-                .accessibilityLabel(items.upNext.first.map { "Queue. Up next: \($0.title) by \($0.artistName)" }
-                                    ?? "Queue. Up next: nothing queued")
+                .accessibilityLabel(items.upNextCardVisible
+                                    ? "Queue"
+                                    : (items.upNext.first.map { "Queue. Up next: \($0.title) by \($0.artistName)" }
+                                       ?? "Queue. Up next: nothing queued"))
                 .accessibilityIdentifier("queue.affordance")
             case .tune:
                 Button(action: items.onTune) {
