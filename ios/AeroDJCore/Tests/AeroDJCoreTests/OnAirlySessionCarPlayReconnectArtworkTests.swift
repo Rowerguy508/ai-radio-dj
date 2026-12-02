@@ -213,4 +213,40 @@ final class OnAirlySessionCarPlayReconnectArtworkTests: XCTestCase {
         XCTAssertEqual(fetches(rig.carPlayArtworkCommands), 2, "after reset the first publish fetches again")
         XCTAssertNil(rig.model, "the legacy path has no session card")
     }
+    // MARK: Privacy across a reconnect (Sentinel on #714)
+
+    /// The same stuffed tokens `CarPlayDisplayTests` uses: DJ script, calendar event, email body, in
+    /// the DJ line, the up-next row and the playback error. The session card is what the car reads
+    /// on the session path, so after any reconnect it may say only the catalog song, the station,
+    /// the fixed DJ copy and the catalog artwork URL.
+    func testStuffedPersonalTokensNeverReachTheSessionCardAcrossReconnects() throws {
+        let script = "ZZ_DJ_SCRIPT_ZZ", calendar = "ZZ_CALENDAR_EVENT_ZZ", email = "ZZ_EMAIL_BODY_ZZ"
+        func stuffed(_ track: TrackInfo?, _ transport: TransportState) -> PlaybackSnapshot {
+            PlaybackSnapshot(station: station, nowPlaying: track,
+                             upNext: [TrackInfo(id: "next", title: calendar, artistName: email, artworkURL: nil)],
+                             transport: transport, dj: .speaking(line: script),
+                             error: PlaybackError(kind: .speechFailed, message: email, isRecoverable: true),
+                             canSeek: track != nil)
+        }
+        let djStates: [DJStudioState] = [.idle, .preparing(includesBriefing: true),
+                                         .ready(includesBriefing: true, seconds: 20),
+                                         .speaking(includesBriefing: true), .failed(.voiceFailed)]
+        var seen = 0
+        for dj in djStates {
+            let rig = Rig(usesSession: true)
+            for step in [(Optional(songA), TransportState.playing), (songB, .paused), (nil, .paused), (songA, .preparing)] {
+                rig.disconnect()
+                rig.set(stuffed(step.0, step.1), dj: dj)
+                rig.connect()
+                rig.set(stuffed(step.0, step.1))
+                let card = try XCTUnwrap(rig.model)
+                let said = [card.title, card.subtitle, card.contentID, card.artworkURL?.absoluteString ?? ""]
+                for secret in [script, calendar, email] {
+                    for text in said { XCTAssertFalse(text.contains(secret), "\(secret) in \(text) (\(dj))") }
+                }
+                seen += 1
+            }
+        }
+        XCTAssertEqual(seen, 20)
+    }
 }
