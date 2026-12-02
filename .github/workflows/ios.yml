@@ -1311,6 +1311,13 @@ jobs:
         #   layout.compact (860 x 610 frame) instead of layout.studio, because the probe
         #   (StudioCapture.swift) is sized for an iPhone window's safe area. Fixing that is a
         #   capture-harness change, not a workflow change.
+        # - All of AppWideLayoutTests (#654). Its containers are 640 x 820, 820 x 640 and 340 x 760
+        #   and each test XCTSkips when the window is smaller; the iPhone Duo window is 466 x 678,
+        #   so they skip here (every one that got as far as its window check skipped in run
+        #   46807292334). They were the first launches after the simulator boot and the main victims
+        #   of the launch flake (kAXErrorServerNotFound, no process ID), each costing 130-260 s to
+        #   fail a test that would have skipped. The iPad step of the Studio UI job still runs
+        #   the class.
         timeout-minutes: 100
         run: |
           set -euo pipefail
@@ -1320,6 +1327,7 @@ jobs:
             echo "- AeroDJUITests/RailDLayoutTests/testIPhoneRail"
             echo "- AeroDJUITests/StudioScreenTests/testCompactToRegularDoesNotSearchOrPlay"
             echo "- AeroDJUITests/StudioScreenTests/testPendingTuneSurvivesFold"
+            echo "- AeroDJUITests/AppWideLayoutTests (whole class; its containers need a window larger than 466 x 678)"
           } >> "$GITHUB_STEP_SUMMARY"
           xcrun simctl boot "$DUO_UDID" 2>/dev/null || true
           xcrun simctl bootstatus "$DUO_UDID" -b
@@ -1331,6 +1339,7 @@ jobs:
             -skip-testing:AeroDJUITests/RailDLayoutTests/testIPhoneRail \
             -skip-testing:AeroDJUITests/StudioScreenTests/testCompactToRegularDoesNotSearchOrPlay \
             -skip-testing:AeroDJUITests/StudioScreenTests/testPendingTuneSurvivesFold \
+            -skip-testing:AeroDJUITests/AppWideLayoutTests \
             -destination "id=$DUO_UDID" \
             -derivedDataPath "$DERIVED_DATA" \
             -resultBundlePath "$RUNNER_TEMP/duo-ui.xcresult" \
