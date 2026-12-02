@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run one UI-test xcodebuild. If it fails only because the app launch timed out,
-# or launch() left the app without a process ID, reboot the simulator and rerun
-# just those tests once.
+# launch() left the app without a process ID, or a test hit the per-test time allowance
+# while stuck in launch(), reboot the simulator and rerun just those tests once.
 # An assertion failure, or any other test failure, is not retried.
 #
 #   ui-launch-timeout-retry.sh --udid UDID -- xcodebuild test-without-building ...
@@ -11,6 +11,14 @@ set -euo pipefail
 LAUNCH_TIMEOUT='Timed out while launching application'
 # Run 45970436700: launch() hung about 162 s on a sick automation session, then failed.
 NO_PID='does not have a process ID'
+# Refs #654: XCUIApplication.launch() blocks inside XCTest for 130-260 s before it reports a
+# missing pid (runs 143208502048, 142282274705, 45970436700); neither this script nor the Swift
+# helper waits there, so the only cap is the per-test allowance the Duo step passes to xcodebuild
+# (180 s). A test that hits it is retried only when its last recorded step is the launch itself.
+# Xcode reports it as "... exceeded the test execution time allowance of N seconds" / "Test
+# exceeded the execution time allowance of N seconds", as an error: line or on its own line.
+ALLOWANCE='execution time allowance'
+LAUNCH_STEP='Launch com.aerodj.app'
 
 usage() {
   echo "usage: ui-launch-timeout-retry.sh [--udid UDID] -- command..." >&2
@@ -22,7 +30,7 @@ usage() {
 # A retry is allowed only when every failed test's error is a launch timeout
 # or a missing process ID.
 decide() {
-  awk -v launch="$LAUNCH_TIMEOUT" -v nopid="$NO_PID" '
+  awk -v launch="$LAUNCH_TIMEOUT" -v nopid="$NO_PID" -v allow="$ALLOWANCE" -v launchstep="$LAUNCH_STEP" '
     function testid(objc,    class, method, n, i, parts, target, rest) {
       class = objc
       sub(/ .*/, "", class)
@@ -34,8 +42,31 @@ decide() {
       for (i = 3; i <= n; i++) rest = rest "." parts[i]
       return target "/" rest "/" method
     }
-    BEGIN { other = 0; timeouts = ""; failed = "" }
+    BEGIN { other = 0; timeouts = ""; failed = ""; act = ""; curobjc = "" }
     {
+      # The current test and its last recorded step ("t =  12.33s     Launch com.aerodj.app").
+      if ($0 ~ /Test Case '"'"'-\[[^]]+\]'"'"' started/) {
+        line = $0
+        sub(/^.*Test Case '"'"'-\[/, "", line)
+        sub(/\].*/, "", line)
+        curobjc = line
+        act = ""
+      }
+      if ($0 ~ /(^| )t = +[0-9.]+s /) {
+        line = $0
+        sub(/^(.* )?t = +[0-9.]+s +/, "", line)
+        sub(/ +$/, "", line)
+        act = line
+      }
+      # An allowance timeout reported on its own line, not as error: -[Class test] : text.
+      if ($0 !~ /error: -\[[^]]+\] : / && index($0, allow) && $0 ~ /exceeded/) {
+        if (act == launchstep && curobjc != "") {
+          timeouts = timeouts testid(curobjc) "\n"
+        } else {
+          other = 1
+        }
+        next
+      }
       if ($0 ~ /error: -\[[^]]+\] : /) {
         line = $0
         sub(/^.*error: -\[/, "", line)
@@ -44,6 +75,8 @@ decide() {
         msg = line
         sub(/^[^]]*\] : /, "", msg)
         if ((index(msg, launch) || index(msg, nopid)) && index(msg, "XCTAssert") == 0) {
+          timeouts = timeouts testid(objc) "\n"
+        } else if (index(msg, allow) && act == launchstep) {
           timeouts = timeouts testid(objc) "\n"
         } else {
           other = 1
@@ -125,6 +158,7 @@ cause="launch timeout"
 if grep -qF "$NO_PID" "$log"; then
   if grep -qF "$LAUNCH_TIMEOUT" "$log"; then cause="launch timeout or missing process ID"; else cause="missing process ID"; fi
 fi
+if grep -qF "$ALLOWANCE" "$log"; then cause="$cause or launch hang past the test time allowance"; fi
 echo "::warning::Retrying UI tests after a simulator ${cause}: ${warning}"
 
 if [[ -n $udid ]]; then

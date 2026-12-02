@@ -105,6 +105,72 @@ set -e
 [[ $other_code -ne 0 ]] || fail "unclassified failure was retried: $other_ids"
 [[ -z $other_ids ]] || fail "unclassified failure printed retry ids: $other_ids"
 
+# Refs #654: launch() blocks inside XCTest for 130-260 s (runs 143208502048, 142282274705); the Duo
+# step caps each test at 180 s. A test that hits the allowance while its last recorded step is the
+# launch is retried, in either report shape. Step lines copied from run 142282274705 (with timestamps).
+cat > "$tmp/allow-line.log" << 'EOF'
+2026-12-01T07:56:56.3395890Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideStationsIsAGridOfTheCarouselCards]' started.
+2026-12-01T07:57:05.5398660Z     t =    12.33s Open com.aerodj.app
+2026-12-01T07:57:05.5400970Z     t =    12.33s     Launch com.aerodj.app
+2026-12-01T07:57:09.4820040Z 2026-12-01 07:57:08.750 xcodebuild[15294:49566] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-01T08:00:12.0000000Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideStationsIsAGridOfTheCarouselCards]' failed (180.100 seconds).
+2026-12-01T08:00:12.0000001Z Test exceeded the execution time allowance of 180 seconds.
+2026-12-01T08:00:30.0000000Z Test Case '-[AeroDJUITests.AppWideLayoutTests testNarrowSplitLibraryKeepsThePhoneList]' passed (17.000 seconds).
+EOF
+allow_line_ids=$("$RETRY" --decide "$tmp/allow-line.log") || fail "allowance timeout in launch (own line) should be retried"
+[[ $allow_line_ids == 'AeroDJUITests/AppWideLayoutTests/testDuoWideStationsIsAGridOfTheCarouselCards' ]] \
+  || fail "allowance (own line) retry ids were: $allow_line_ids"
+
+cat > "$tmp/allow-error.log" << 'EOF'
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' started.
+    t =     1.65s Open com.aerodj.app
+    t =     1.65s     Launch com.aerodj.app
+/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/AppWideLayoutTests.swift:1: error: -[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane] : Test exceeded the execution time allowance of 180 seconds
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' failed (180.200 seconds).
+EOF
+allow_error_ids=$("$RETRY" --decide "$tmp/allow-error.log") || fail "allowance timeout in launch (error: line) should be retried"
+[[ $allow_error_ids == 'AeroDJUITests/AppWideLayoutTests/testDuoLandscapeLibraryTwoPane' ]] \
+  || fail "allowance (error: line) retry ids were: $allow_error_ids"
+
+# The same timeout while the test was doing something else (a real hang) is not retried.
+cat > "$tmp/allow-hang.log" << 'EOF'
+Test Case '-[AeroDJUITests.StudioScreenTests testClosedStatesDark]' started.
+    t =     1.65s Open com.aerodj.app
+    t =     1.65s     Launch com.aerodj.app
+    t =     9.10s         Setting up automation session
+    t =    20.00s         Wait for com.aerodj.app to idle
+Test Case '-[AeroDJUITests.StudioScreenTests testClosedStatesDark]' failed (180.100 seconds).
+Test exceeded the execution time allowance of 180 seconds.
+EOF
+set +e
+allow_hang_ids=$("$RETRY" --decide "$tmp/allow-hang.log")
+allow_hang_code=$?
+set -e
+[[ $allow_hang_code -ne 0 && -z $allow_hang_ids ]] || fail "allowance timeout outside launch was retried: $allow_hang_ids"
+
+# A timeout with no recorded step at all is not retried either.
+cat > "$tmp/allow-nostep.log" << 'EOF'
+Test Case '-[AeroDJUITests.StudioScreenTests testClosedStatesDark]' failed (180.100 seconds).
+Test exceeded the execution time allowance of 180 seconds.
+EOF
+set +e
+allow_nostep_ids=$("$RETRY" --decide "$tmp/allow-nostep.log")
+allow_nostep_code=$?
+set -e
+[[ $allow_nostep_code -ne 0 && -z $allow_nostep_ids ]] || fail "allowance timeout with no step was retried: $allow_nostep_ids"
+
+# An allowance timeout next to an assertion failure is not retried.
+{ cat "$tmp/allow-line.log"; cat << 'EOF'
+/Users/runner/AppWideLayoutTests.swift:40: error: -[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom] : XCTAssertEqual failed: ("1") is not equal to ("2")
+Test Case '-[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom]' failed (9.000 seconds).
+EOF
+} > "$tmp/allow-assert.log"
+set +e
+allow_assert_ids=$("$RETRY" --decide "$tmp/allow-assert.log")
+allow_assert_code=$?
+set -e
+[[ $allow_assert_code -ne 0 && -z $allow_assert_ids ]] || fail "allowance timeout plus assertion was retried: $allow_assert_ids"
+
 cat > "$tmp/fake-xcodebuild" << 'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -180,5 +246,19 @@ set -e
   || fail "missing-pid warning was:
 $nopid_out"
 [[ $nopid_out != *'launch timeout'* ]] || fail "missing-pid warning still says launch timeout"
+
+# A launch hang that hit the allowance is retried once, and the warning names that cause.
+: > "$tmp/count"
+set +e
+allow_out=$("$RETRY" -- \
+  env MODE=always FIXTURE="$tmp/allow-line.log" COUNT="$tmp/count" CALLS="$tmp/calls" BUNDLE="$tmp/allow.xcresult" \
+  "$tmp/fake-xcodebuild" -resultBundlePath "$tmp/allow.xcresult")
+allow_run=$?
+set -e
+[[ $allow_run -eq 65 ]] || fail "allowance rerun exited $allow_run"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "allowance timeout was not retried exactly once"
+[[ $allow_out == *'launch hang past the test time allowance: AeroDJUITests/AppWideLayoutTests/testDuoWideStationsIsAGridOfTheCarouselCards'* ]] \
+  || fail "allowance warning was:
+$allow_out"
 
 echo "OK: UI launch-timeout retry script tests"

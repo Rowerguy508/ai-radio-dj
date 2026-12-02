@@ -1318,6 +1318,14 @@ jobs:
         #   of the launch flake (kAXErrorServerNotFound, no process ID), each costing 130-260 s to
         #   fail a test that would have skipped. The iPad step of the Studio UI job still runs
         #   the class.
+        # - Per-test cap of 180 s (was 600), this step only (#654). XCUIApplication.launch() can block
+        #   inside XCTest for 130-260 s and then report "does not have a process ID" (runs 143208502048,
+        #   142282274705); no script or Swift helper wait is involved, so the allowance is the only
+        #   cap. Across the 38 failed-job logs the slowest passing test outside AppWideLayoutTests
+        #   took 146 s (testStandardGlassTransport as the warm-up, which has its own step); every
+        #   other passing test took under 116 s.
+        #   XCTest rounds the allowance up to whole minutes. ios/scripts/ui-launch-timeout-retry.sh
+        #   retries a test that hits it only when its last recorded step is the launch, and only once.
         timeout-minutes: 100
         run: |
           set -euo pipefail
@@ -1335,7 +1343,8 @@ jobs:
             env TEST_RUNNER_STUDIO_SCREENSHOT_DIR="$SHOTS" xcodebuild test-without-building \
             -project ios/AeroDJ.xcodeproj \
             -scheme AeroDJStudioUI \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 600 \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 180 -maximum-test-execution-time-allowance 180 \
             -skip-testing:AeroDJUITests/RailDLayoutTests/testIPhoneRail \
             -skip-testing:AeroDJUITests/StudioScreenTests/testCompactToRegularDoesNotSearchOrPlay \
             -skip-testing:AeroDJUITests/StudioScreenTests/testPendingTuneSurvivesFold \
