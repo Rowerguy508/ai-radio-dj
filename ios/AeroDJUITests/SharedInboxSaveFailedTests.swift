@@ -16,7 +16,7 @@ final class SharedInboxSaveFailedTests: XCTestCase {
         app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES",
                                "-AeroDJStudioCaptureScenario", "sharedInboxSaveFailed"]
         XCUIDevice.shared.orientation = .portrait
-        app.launchAfterLeftoverExits()
+        app.launchAfterLeftoverExits(in: self)
         let toggle = app.switches["Include in my briefing"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertEqual(toggle.value as? String, "0")
@@ -37,7 +37,7 @@ final class SharedInboxSaveFailedTests: XCTestCase {
         app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES",
                                "-AeroDJStudioCaptureScenario", "sharedInboxSaveFailed"]
         XCUIDevice.shared.orientation = .portrait
-        app.launchAfterLeftoverExits()
+        app.launchAfterLeftoverExits(in: self)
         let note = app.staticTexts["Lunch moved to noon on Friday."]
         XCTAssertTrue(note.waitForExistence(timeout: 30), app.debugDescription)
         // A swipe that lands while the list is still settling can be dropped (seen once on the
