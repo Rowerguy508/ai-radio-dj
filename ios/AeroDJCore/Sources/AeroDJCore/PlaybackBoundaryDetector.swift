@@ -272,6 +272,11 @@ public struct PlaybackBoundaryDetector: Sendable {
         cappedLoadStoppedAtStart = nil
     }
 
+    /// #444 (-Fry): MusicKit moved to the tail song the app queued behind the playing one (#304 R1),
+    /// and the app adopted it. Call right after `userRequestedChange()`, before the sample is judged.
+    /// Tests first: no behavior yet.
+    public mutating func noteQueueTailAdopted() {}
+
     /// #586 (-Fry): true once when this sample shows the capped load's song still stopped at 0:00
     /// `rewoundBeforePlayingStallSeconds` (#109's deadline) after the first such sample, under the
     /// same conditions as `confirmsRewoundBeforePlaying`. Any playing sample, hold, interruption,
