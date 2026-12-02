@@ -67,6 +67,9 @@ struct PlayingScreen: View {
     @Environment(\.splitBarEdge) private var splitBarEdge
     /// The split container, set by the capture. Nil on a phone, so the reader is unchanged.
     @Environment(\.splitMeasure) private var splitMeasure
+    /// Build 58 follow-up: the window's trailing-only system inset (the closed Duo's status
+    /// column), measured at the window root. 0 on every iPhone and simulator window.
+    @Environment(\.trailingSystemInset) private var trailingSystemInset
     @Namespace private var bleedArt
 
     private var morphNamespace: Namespace.ID? {
@@ -265,7 +268,14 @@ struct PlayingScreen: View {
                 SplitViewLayout.keepsRailD(containerWidth: $0.containerWidth, containerHeight: $0.containerHeight,
                                            leadingInset: $0.leading, trailingInset: $0.trailing)
             } == true
-            let usesOuterReskin = splitKeepsRailD || (splitCanvas == nil && !railColumn
+            // Continuity v2 (-Nova, owner b61 shot 2): the closed Duo sideways draws the reskin too
+            // (`FoldedOuterLayout.usesOuterLandscape`, the same rule FoldedPlayer.phoneBody uses),
+            // so its Back replaces the system one. iPhone landscape: trailing inset 0, false.
+            let usesOuterLandscape = splitCanvas == nil && !railColumn
+                && FoldedOuterLayout.usesOuterLandscape(placement: placement,
+                                                        trailingSystemInset: trailingSystemInset,
+                                                        showsTrack: showsTrack)
+            let usesOuterReskin = splitKeepsRailD || usesOuterLandscape || (splitCanvas == nil && !railColumn
                 && FoldedOuterLayout.usesOuterReskin(containerWidth: width, showsTrack: showsTrack))
             let hasRail = placement == .duoHorizontal || railColumn
             let showsRail = hasRail && !duoCollapsed

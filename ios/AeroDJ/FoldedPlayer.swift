@@ -240,7 +240,22 @@ struct FoldedPlayer: View {
                         compactBody(in: geo.size)
                     }
                 case .centredColumn:
-                    centredColumnBody(in: geo.size)
+                    // Continuity v2 (-Nova, owner b61 shot 2): the closed Duo sideways is wide and
+                    // short, the iPhone-landscape placement. With a trailing-only system inset (the
+                    // status column) it draws the closed reskin instead, extended into that column
+                    // like the portrait branch above. iPhone landscape has insets on both sides, so
+                    // `trailingSystemInset` is 0 there and it keeps `centredColumnBody`
+                    // (byte-identical); so does every simulator window.
+                    if FoldedOuterLayout.usesOuterLandscape(placement: .centredColumn,
+                                                            trailingSystemInset: trailingSystemInset,
+                                                            showsTrack: FoldedOuterLayout.reskinShows(content)) {
+                        let extend = CGFloat(trailingSystemInset)
+                        outerLandscapeBody(in: CGSize(width: geo.size.width + extend, height: geo.size.height),
+                                           trailingUnsafeWidth: trailingSystemInset)
+                            .padding(.trailing, -extend)
+                    } else {
+                        centredColumnBody(in: geo.size)
+                    }
                 case .duoHorizontal:
                     if showsUnfoldedRail {
                         wideBody(in: geo.size, readerMinY: geo.frame(in: .global).minY,
@@ -1340,9 +1355,7 @@ extension FoldedPlayer {
     /// rail, and the freed row goes to a bigger title (40 / 17).
     /// The Duo landscape split slices (#574) draw this too, rail on the trailing side.
     private func foldedOuterBody(in size: CGSize, trailingUnsafeWidth: Double = 0) -> some View {
-        let inset = CGFloat(FoldedOuterLayout.contentInset)
         let accessibilityText = typeSize.isAccessibilitySize
-        let railInset = CGFloat(RailDLayout.closedVerticalInset)
         let railTop = CGFloat(DuoStationsLayout.railTopInset(trailingUnsafeWidth: trailingUnsafeWidth))
         let railTrailing = CGFloat(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: trailingUnsafeWidth))
         // The art's width budget assumes the stock 8 pt rail inset. Centred in a status column the
@@ -1357,56 +1370,116 @@ extension FoldedPlayer {
                                                          outerTrailingUnsafeWidth: trailingUnsafeWidth)
             == .inFlowBelowNames
         return HStack(alignment: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                FoldedOuterHeader(heading: heading, dismiss: { dismiss() })
-                    .padding(.leading, inset)
-                    .padding(.top, 8)
-                VStack(spacing: 0) {
-                    if accessibilityText {
-                        ViewThatFits(in: .vertical) {
-                            outerUpper(artSide: art, includesArt: true, pinsStatus: true, djInFlow: djInFlow)
-                            outerUpper(artSide: art, includesArt: false, pinsStatus: true, djInFlow: djInFlow)
-                            outerUpperScroll(artSide: art, showsIndicators: true, pinsStatus: true,
-                                             djInFlow: djInFlow)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    } else {
-                        outerUpperScroll(artSide: art, showsIndicators: false, pinsStatus: false)
-                    }
-                    // At accessibility sizes the controls keep their full height, so the pinned
-                    // ON AIR pill stays on screen. The upper area shrinks or scrolls.
-                    outerControls(pinsStatus: accessibilityText, djInFlow: djInFlow)
-                        .fixedSize(horizontal: false, vertical: accessibilityText)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilitySortPriority(1)
-            ClosedVerticalRail(dj: dj, upNext: snapshot.upNext,
-                               transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
-                               showsTransport: content.showsTransport,
-                               pause: { actions.pause() },
-                               cancelStart: { actions.cancelStart() },
-                               resume: { await actions.resume() },
-                               skip: { await actions.skip() },
-                               onQueue: onQueue,
-                               scrubber: railScrubber) {
-                // #537's ⋯ (Tune, the star, Connections) moves from the header to the rail top.
-                if let moreMenu {
-                    FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
-                                   closedItems: closedMoreItems)
-                } else {
-                    Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
-                }
-            }
-            .padding(.top, railTop)
-            .padding(.bottom, railInset)
-            .padding(.trailing, railTrailing)
-            .accessibilitySortPriority(0)
+            outerColumn(artSide: art, djInFlow: djInFlow)
+            outerClosedRail(railTop: railTop, railTrailing: railTrailing)
         }
         .frame(width: size.width, height: size.height)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("folded.outer")
+    }
+
+    /// Continuity v2 (-Nova, owner b61 shots 1 and 2): the closed Duo sideways. The reskin's
+    /// column (header with Back and the station, the art, the 40 pt title row, the DJ line) sized
+    /// by the height, then the page, then the closed rail centred in the trailing status column
+    /// and tucked under the status cluster (`DuoStationsLayout.railTopInset`, as the open Duo and
+    /// the closed portrait). Only reached through `FoldedOuterLayout.usesOuterLandscape`.
+    private func outerLandscapeBody(in size: CGSize, trailingUnsafeWidth: Double) -> some View {
+        let railTop = CGFloat(DuoStationsLayout.railTopInset(trailingUnsafeWidth: trailingUnsafeWidth))
+        let railTrailing = CGFloat(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: trailingUnsafeWidth))
+        let railBlock = Double(railTrailing) + FoldedOuterLayout.closedRailWidth + FoldedOuterLayout.landscapeRailGutter
+        let column = FoldedOuterLayout.landscapeColumnWidth(containerWidth: Double(size.width),
+                                                            containerHeight: Double(size.height),
+                                                            railBlock: railBlock,
+                                                            minSide: Double(FoldedStyle.artMinSide),
+                                                            maxSide: Double(FoldedStyle.artMaxSide))
+        let art = typeSize.isAccessibilitySize
+            ? outerArtSide(in: size)
+            : CGFloat(FoldedOuterLayout.columnArtSide(columnWidth: column, containerHeight: Double(size.height),
+                                                      minSide: Double(FoldedStyle.artMinSide),
+                                                      maxSide: Double(FoldedStyle.artMaxSide)))
+        let djInFlow = FoldedOuterLayout.djLinePlacement(accessibilityText: typeSize.isAccessibilitySize,
+                                                         trailingSystemInset: trailingSystemInset,
+                                                         outerTrailingUnsafeWidth: trailingUnsafeWidth)
+            == .inFlowBelowNames
+        return HStack(alignment: .top, spacing: 0) {
+            outerColumn(artSide: min(art, CGFloat(column - FoldedOuterLayout.artInsetBesideRail * 2)),
+                        djInFlow: djInFlow)
+                .frame(width: CGFloat(column))
+            outerLandscapePage(railGutter: CGFloat(FoldedOuterLayout.landscapeRailGutter))
+            outerClosedRail(railTop: railTop, railTrailing: railTrailing)
+        }
+        .frame(width: size.width, height: size.height)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("folded.outerLandscape")
+    }
+
+    /// The space between the column and the rail on the closed Duo sideways.
+    private func outerLandscapePage(railGutter: CGFloat) -> some View {
+        Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityHidden(true)
+    }
+
+    /// Continuity v2 (-Nova): the reskin's column (header with Back, art, the 40 pt title row,
+    /// the DJ line, the pinned controls), unchanged from `foldedOuterBody`, which draws it too.
+    /// The closed Duo sideways and the open Duo draw the same column (owner b61 shot 1).
+    private func outerColumn(artSide art: CGFloat, djInFlow: Bool) -> some View {
+        let inset = CGFloat(FoldedOuterLayout.contentInset)
+        let accessibilityText = typeSize.isAccessibilitySize
+        return VStack(spacing: 0) {
+            FoldedOuterHeader(heading: heading, dismiss: { dismiss() })
+                .padding(.leading, inset)
+                .padding(.top, 8)
+            VStack(spacing: 0) {
+                if accessibilityText {
+                    ViewThatFits(in: .vertical) {
+                        outerUpper(artSide: art, includesArt: true, pinsStatus: true, djInFlow: djInFlow)
+                        outerUpper(artSide: art, includesArt: false, pinsStatus: true, djInFlow: djInFlow)
+                        outerUpperScroll(artSide: art, showsIndicators: true, pinsStatus: true,
+                                         djInFlow: djInFlow)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                } else {
+                    outerUpperScroll(artSide: art, showsIndicators: false, pinsStatus: false)
+                }
+                // At accessibility sizes the controls keep their full height, so the pinned
+                // ON AIR pill stays on screen. The upper area shrinks or scrolls.
+                outerControls(pinsStatus: accessibilityText, djInFlow: djInFlow)
+                    .fixedSize(horizontal: false, vertical: accessibilityText)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilitySortPriority(1)
+    }
+
+    /// Continuity v2 (-Nova): the closed rail (⋯ first), unchanged from `foldedOuterBody`.
+    /// `railTop` is `DuoStationsLayout.railTopInset`: under the status cluster when the window
+    /// has a trailing system column (#626), 8 pt otherwise.
+    private func outerClosedRail(railTop: CGFloat, railTrailing: CGFloat,
+                                 items: FoldedClosedMoreItems? = nil) -> some View {
+        let railInset = CGFloat(RailDLayout.closedVerticalInset)
+        return ClosedVerticalRail(dj: dj, upNext: snapshot.upNext,
+                                  transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
+                                  showsTransport: content.showsTransport,
+                                  pause: { actions.pause() },
+                                  cancelStart: { actions.cancelStart() },
+                                  resume: { await actions.resume() },
+                                  skip: { await actions.skip() },
+                                  onQueue: onQueue,
+                                  scrubber: railScrubber) {
+            // #537's ⋯ (Tune, the star, Connections) moves from the header to the rail top.
+            if let moreMenu {
+                FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
+                               closedItems: items ?? closedMoreItems)
+            } else {
+                Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
+            }
+        }
+        .padding(.top, railTop)
+        .padding(.bottom, railInset)
+        .padding(.trailing, railTrailing)
+        .accessibilitySortPriority(0)
     }
 
     /// Art for the reskin: the column beside the closed rail less its insets, capped by height
