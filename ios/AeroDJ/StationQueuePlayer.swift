@@ -161,6 +161,18 @@ final class StationQueuePlayer {
                                                      sameSong: { $0.id == $1.id }) else { return }
             _ = self.appendStationSongs(tracks, after: first)
         }
+        // #304 R1 refill boundary (-Fry): in the background the player queues the next song behind
+        // the playing one, except before the queue's last song, where the refill needs the app
+        // awake. There the station's songs are appended first, like the #367 Skip fill (same
+        // owner check, same append, so the DJ session plans their breaks).
+        music.stationSongsBeforeTail = { [weak self] playingIndex in
+            guard let self, self.stationOwnsQueue, let first = self.music.queue.first,
+                  let tracks = self.feed.takeForTailFill(playing: playingIndex, in: self.music.queue,
+                                                         active: self.station.active,
+                                                         playbackMayStart: self.music.mayAutoResume,
+                                                         sameSong: { $0.id == $1.id }) else { return }
+            _ = self.appendStationSongs(tracks, after: first)
+        }
         music.stationQueueForIdlePlay = { [weak self] in
             guard let self, let tracks = self.feed.takeForIdleStart(active: self.station.active) else { return nil }
             return { await self.play(tracks, .idlePlayStart) }
