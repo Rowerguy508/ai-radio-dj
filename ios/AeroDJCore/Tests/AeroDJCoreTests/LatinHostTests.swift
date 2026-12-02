@@ -50,6 +50,19 @@ final class LatinHostTests: XCTestCase {
         XCTAssertNil(object["hostLanguage"], "pre-#196 configs and recipes must round-trip byte for byte")
     }
 
+    func testDefaultConfigRoundTripsByteForByte() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let first = try encoder.encode(StationConfiguration.default)
+        let again = try encoder.encode(JSONDecoder().decode(StationConfiguration.self, from: first))
+        XCTAssertEqual(first, again)
+        // A config saved before #196 has no hostLanguage; loading and saving it adds nothing.
+        let old = try XCTUnwrap(String(data: first, encoding: .utf8))
+        XCTAssertFalse(old.contains("hostLanguage"))
+        let reloaded = try JSONDecoder().decode(StationConfiguration.self, from: Data(old.utf8))
+        XCTAssertEqual(try encoder.encode(reloaded), first)
+    }
+
     func testConfigRoundTripsHostLanguage() throws {
         var config = StationConfiguration(genres: ["Salsa"])
         config.hostLanguage = DJHostLanguagePreference(language: .spanish, spanglish: .conversational, voiceStyle: .caribbean)
