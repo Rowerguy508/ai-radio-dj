@@ -1717,6 +1717,193 @@ extension Show {
     }
 }
 
+// MARK: - #367 follow-up: edges of the startNextTrack window
+
+extension LockScreenDoubleSkipTests {
+    /// Tighter rewind pin: one playing sample at 0.5 s, then MusicKit keeps the entry and
+    /// rewinds it to 0:00. Still the user's Next, not a pause.
+    func testOneNextRewindingTheNextSongAfterHalfASecondAdvances() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.assertPlaying(index: 1)
+        show.markHistory()
+        show.feed(show.rewound())
+        await show.untilIdle()
+        show.assertOwnerOutcome(index: 2)
+        XCTAssertEqual(show.loadCuts, 1)
+        XCTAssertEqual(show.lastCutShape, .rewind)
+        XCTAssertEqual(show.advances, 1)
+        XCTAssertEqual(show.noProgressEnds, 0)
+    }
+
+    /// An interruption inside the window wins over a later clear or rewind: nothing is taken
+    /// as a Next and nothing starts over the hold.
+    func testInterruptionInTheFirstSecondsIsNotANext() async {
+        for shape in ["clear", "rewind"] as [String] {
+            let show = Show()
+            show.finishLoad()
+            show.primePlaying()
+            XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+            show.feed(show.sample(playing: true, position: 0.5))
+            show.interruptionBegan()
+            if shape == "clear" {
+                show.feed(show.cleared())
+            } else {
+                show.feed(show.rewound())
+            }
+            await show.untilIdle()
+            XCTAssertEqual(show.index, 1, shape)
+            XCTAssertEqual(show.loadCuts, 0, shape)
+            XCTAssertEqual(show.advances, 0, shape)
+            XCTAssertEqual(show.noProgressEnds, 0, shape)
+            XCTAssertFalse(show.audible, shape)
+        }
+    }
+
+    /// Route loss inside the window wins the same way.
+    func testRouteLossInTheFirstSecondsIsNotANext() async {
+        for shape in ["clear", "rewind"] as [String] {
+            let show = Show()
+            show.finishLoad()
+            show.primePlaying()
+            XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+            show.feed(show.sample(playing: true, position: 0.5))
+            show.routeRemoved()
+            if shape == "clear" {
+                show.feed(show.cleared())
+            } else {
+                show.feed(show.rewound())
+            }
+            await show.untilIdle()
+            XCTAssertEqual(show.index, 1, shape)
+            XCTAssertEqual(show.loadCuts, 0, shape)
+            XCTAssertEqual(show.advances, 0, shape)
+            XCTAssertEqual(show.noProgressEnds, 0, shape)
+            XCTAssertFalse(show.audible, shape)
+        }
+    }
+
+    /// The window closes once the song plays past 2 s. After that, skipLoadOpen is off, so a
+    /// later mid-song Next is #373's remote skip (`testNextSongThatPlaysOnIsNotACut`) and a
+    /// natural finish is not a cut.
+    func testNextTrackWindowClosesOnceTheSongPlaysPastTwoSeconds() {
+        var detector = PlaybackBoundaryDetector()
+        var t: TimeInterval = 100
+        detector.userRequestedChange()
+        detector.noteNextTrackPlayReturned()
+        XCTAssertTrue(detector.isSkipLoadInFlight, "startNextTrack opened the window")
+        for position in stride(from: 0.0, through: 1.5, by: 0.5) {
+            XCTAssertNil(detector.consume(PlaybackObservation(entryID: "song-1", isPlaying: true,
+                                                              position: position, duration: 200, uptime: t)))
+            t += 1
+            XCTAssertTrue(detector.isSkipLoadInFlight, "still inside the first 2 s at \(position)")
+        }
+        XCTAssertNil(detector.consume(PlaybackObservation(entryID: "song-1", isPlaying: true,
+                                                          position: 2.0, duration: 200, uptime: t)))
+        XCTAssertFalse(detector.isSkipLoadInFlight, "playing past 2 s closes the window")
+        XCTAssertTrue(detector.takeSkipLoadProgress())
+    }
+
+    /// Song 1 plays through with no lock-screen press. That is the usual planned handoff, not a
+    /// cut or a remote skip, and the queue index is not advanced here (`startNextTrack` would
+    /// load song 2 after the break).
+    func testNaturalEndOfTheNextSongWithNoLockScreenPressIsUnaffected() {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+        for position in stride(from: 0.0, through: 199.0, by: 1.0) {
+            show.feed(show.sample(playing: true, position: position))
+        }
+        show.assertPlaying(index: 1)
+        XCTAssertEqual(show.loadCuts, 0)
+        show.feed(show.cleared())
+        XCTAssertEqual(show.unexpectedBoundary,
+                       .plannedHandoff(finishedIndex: 1, nextIndex: 2,
+                                       boundary: .naturalEnd(finishedEntryID: "song-1")))
+        XCTAssertEqual(show.index, 1, "the poll reports the boundary; startNextTrack has not run")
+        XCTAssertEqual(show.loadCuts, 0)
+        XCTAssertEqual(show.advances, 0)
+        XCTAssertEqual(show.noProgressEnds, 0)
+        XCTAssertFalse(show.coordinator.isInFlight)
+    }
+
+    /// Twin of `testNextSongThatPlaysOnIsNotACut`: after the window has closed, MusicKit's
+    /// rewind shape is also the ordinary remote skip, not a cut.
+    func testNextSongRewoundAfterPlayingPastTheWindowIsARemoteSkip() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        XCTAssertNotNil(show.naturalEndThenStartNextTrack())
+        for position in stride(from: 0.0, through: 30.0, by: 1.0) {
+            show.feed(show.sample(playing: true, position: position))
+        }
+        show.assertPlaying(index: 1)
+        show.feed(show.rewound())
+        let deadline = ContinuousClock.now + .seconds(5)
+        while show.advances == 0, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await show.untilIdle()
+        show.assertPlaying(index: 2)
+        XCTAssertEqual(show.loadCuts, 0, "past the window this is a remote skip, not a cut")
+        XCTAssertEqual(show.noProgressEnds, 0)
+    }
+
+    /// #710 is independent and not stacked. `adoptQueueTail` must not open this window, so an
+    /// early clear of an adopted tail song is still today's failed start (the #444 case #710
+    /// fixes). If #367 had opened the window from `userRequestedChange` or `noteOwnPlayReturned`,
+    /// that clear would be taken as a Next and #710's seam would no longer be the fix.
+    func testAdoptedTailSongIsNotGivenTheStartNextTrackWindow() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        show.adoptQueueTailWithout367Window()
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.assertPlaying(index: 1)
+        show.feed(show.cleared())
+        await show.untilIdle()
+        XCTAssertEqual(show.index, 1, "adoption is not startNextTrack: the early clear is not a Next")
+        XCTAssertEqual(show.advances, 0)
+        XCTAssertEqual(show.loadCuts, 0)
+        XCTAssertEqual(show.noProgressEnds, 1)
+        XCTAssertTrue(show.pausedByNoProgress)
+    }
+
+    /// The app's adopt path never calls the #367 seam. #710 adds its own call at that site.
+    func testAdoptQueueTailDoesNotOpenTheStartNextTrackWindow() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("AeroDJ/MusicKitService.swift"), encoding: .utf8)
+        let body = source.split(separator: "private func adoptQueueTail(").dropFirst().first
+            .flatMap { $0.split(separator: "private func handBackQueueTail(").first }.map(String.init) ?? ""
+        XCTAssertFalse(body.isEmpty)
+        XCTAssertTrue(body.contains("boundaries.userRequestedChange()"))
+        XCTAssertFalse(body.contains("noteNextTrackPlayReturned"),
+                       "#367 stays off the adopt path; #710 opens a cut window there itself")
+        XCTAssertFalse(body.contains("noteOwnPlayReturned"),
+                       "MusicKit started the tail; there is no play() of ours")
+    }
+}
+
+extension Show {
+    /// Same bookkeeping as `MusicKitService.adoptQueueTail` on this branch (no #710 seam, no
+    /// `startNextTrack` seam): the poll records the app's change and moves the index.
+    func adoptQueueTailWithout367Window() {
+        boundaries.userRequestedChange()
+        index += 1
+        loadedTarget = LoadedPlayerTarget(index: index, generation: attempts.queueGeneration)
+        apply(.naturalBoundary(nextIndex: index))
+        audible = true
+    }
+}
+
 // MARK: - #444 (-Fry): a second Next that rewinds the skip's song before any poll saw it play
 
 /// MusicKit's other lock-screen Next shape is to keep the one-song queue and rewind it to 0:00,
