@@ -604,9 +604,18 @@ struct FoldedPlayer: View {
         .padding(.trailing, trailingInset)
     }
 
-    /// The open Duo's rail in continuity v2: the full rail for now (the rail is the next commit).
+    /// The open Duo's rail in continuity v2 (owner Q2, confirmed 9:40 AM ET): the closed rail,
+    /// ⋯ first like shot 1. The now-playing thumbnail (MC badge, Collapse) is dropped; Back is the
+    /// header's (leading, as the HIG places it). ⋯ keeps Queue on the rail and Tune and
+    /// Connections in the menu; the star stays beside the title, so the menu leaves it out. Same
+    /// window metrics (top under the status cluster, #626). `folded.systemBar` stays the id.
     private func openDuoRail(width: CGFloat, height: CGFloat, top: CGFloat, thumbnail: StationRef?) -> some View {
-        unfoldedRail(width: width, height: height, top: top, thumbnail: thumbnail)
+        var items = closedMoreItems
+        items.ratingInMenu = false
+        return outerClosedRail(railTop: top, railTrailing: 0, items: items)
+            .frame(width: width, height: height, alignment: .top)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("folded.systemBar")
     }
 
     /// Portrait and the L1 spread: track column, fold gutter, content column, rail.
@@ -1461,12 +1470,18 @@ extension FoldedPlayer {
                                                          trailingSystemInset: trailingSystemInset,
                                                          outerTrailingUnsafeWidth: trailingUnsafeWidth)
             == .inFlowBelowNames
+        // Owner (Dec 2, 9:40 AM ET): the star stays beside the title, as the centred column had
+        // it; the closed menu leaves it out here. The portrait closed Duo and the iPhone keep it
+        // in ⋯ (this body only runs with a trailing-only system inset).
+        var items = closedMoreItems
+        items.ratingInMenu = false
         return HStack(alignment: .top, spacing: 0) {
             outerColumn(artSide: min(art, CGFloat(column - FoldedOuterLayout.artInsetBesideRail * 2)),
                         djInFlow: djInFlow)
                 .frame(width: CGFloat(column))
+                .environment(\.foldedStarBesideTitle, true)
             outerLandscapePage(railGutter: CGFloat(FoldedOuterLayout.landscapeRailGutter))
-            outerClosedRail(railTop: railTop, railTrailing: railTrailing)
+            outerClosedRail(railTop: railTop, railTrailing: railTrailing, items: items)
         }
         .frame(width: size.width, height: size.height)
         .accessibilityElement(children: .contain)
@@ -2945,6 +2960,9 @@ struct FoldedClosedMoreItems {
     let onTune: () -> Void
     /// Mockup D: Queue is a rail button, so ⋯ leaves it out.
     var queueOnRail = false
+    /// Continuity v2 (-Nova): false where the star is drawn beside the title (the open Duo, the
+    /// closed Duo sideways), so ⋯ leaves it out. True (the default) everywhere else, iPhone too.
+    var ratingInMenu = true
 }
 
 private struct FoldedMoreMenu: View {
@@ -3023,7 +3041,7 @@ private struct FoldedMoreMenu: View {
         let rating = items.track.flatMap { track in songRating.map { (track, $0) } }
         let available = FoldedOuterLayout.closedMoreItems(
             showsWorkspaceButtons: items.showsWorkspaceButtons,
-            canRate: rating.map { $0.1.isAvailable } ?? false,
+            canRate: items.ratingInMenu && (rating.map { $0.1.isAvailable } ?? false),
             queueOnRail: items.queueOnRail)
         ForEach(available, id: \.self) { item in
             switch item {
