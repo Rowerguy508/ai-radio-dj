@@ -73,40 +73,10 @@ jobs:
   # passes a preflight; otherwise they run on macos-latest instead of going red. The existing
   # AERODJ_SELF_HOSTED / AERODJ_MINI_STUDIO conditions are unchanged: each runs-on and
   # timeout-minutes only gained `&& needs.mini-route.outputs.mini != 'down'`, so the self-hosted
-  # timeouts and the hosted ones are exactly as before. See ios/scripts/ci-mini-route.sh.
-  # The preflight job never fails. If the mini is offline it just sits queued; the route job
-  # does not wait on it for more than 5 minutes.
-  mini-preflight:
-    name: Mini preflight (informational)
-    needs: changes
-    if: ${{ (needs.changes.outputs.ios == 'true' || needs.changes.outputs.core == 'true') && ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: [self-hosted, macOS, aerodj]
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout
-        # A full disk can fail the checkout: that is a verdict (unhealthy), not a red job.
-        continue-on-error: true
-        with:
-          persist-credentials: false
-      - name: Preflight checks (disk, temp dir, Xcode 26.6, Swift 6.3)
-        id: preflight
-        run: |
-          if [ -x ios/scripts/ci-mini-preflight.sh ]; then
-            ios/scripts/ci-mini-preflight.sh
-          else
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "reason=checkout failed" >> "$GITHUB_OUTPUT"
-          fi
-        continue-on-error: true
-      # The route job reads which of these two steps ran (success vs skipped) through the API.
-      - name: Verdict - mini healthy
-        if: ${{ steps.preflight.outcome == 'success' && steps.preflight.outputs.ok == 'true' }}
-        run: echo "mini healthy"
-      - name: Verdict - mini unhealthy
-        if: ${{ !(steps.preflight.outcome == 'success' && steps.preflight.outputs.ok == 'true') }}
-        run: echo "mini unhealthy - ${{ steps.preflight.outputs.reason }}"
-
+  # timeouts and the hosted ones are exactly as before.
+  # No job in THIS workflow ever waits on the mini for a verdict. The preflight lives in its
+  # own workflow (mini-preflight.yml) that cancels itself when the mini does not answer, so an
+  # offline mini cannot leave this run queued for GitHub's 24 h limit. See ios/scripts/ci-mini-route.sh.
   mini-route:
     name: Mini route
     needs: changes
@@ -115,7 +85,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: read # reads this run's jobs; the runners API needs an admin token
+      # Reads the mini-preflight run of this commit, and re-runs it on a re-run of this
+      # workflow (actions: write). The runners API needs an admin token GITHUB_TOKEN lacks.
+      actions: write
     outputs:
       mini: ${{ steps.route.outputs.mini }}
     env:
@@ -123,6 +95,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RUN_ID: ${{ github.run_id }}
       RUN_ATTEMPT: ${{ github.run_attempt }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       MINI_ELIGIBLE: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'true' || 'false' }}
       WAIT_SECONDS: 300
     steps:
