@@ -113,6 +113,7 @@ echo >> "$CALLS"
 echo x >> "$COUNT"
 n=$(( $(wc -l < "$COUNT") ))
 if [[ ${MODE:-} == always ]]; then
+  mkdir -p "$BUNDLE"
   cat "$FIXTURE"
   exit 65
 fi
@@ -137,6 +138,10 @@ out=$("$RETRY" -- \
   || fail "missing retry warning:
 $out"
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "timeout run was not retried exactly once"
+# The first attempt's bundle is kept as NAME-attempt1.xcresult, not deleted, so the "tests
+# actually ran" guard can count it (the rerun's bundle only holds the retried tests).
+[[ -d "$tmp/phone-attempt1.xcresult" ]] || fail "first attempt's bundle was not kept as phone-attempt1.xcresult"
+[[ ! -e "$tmp/phone.xcresult" ]] || fail "first attempt's bundle is still in the way of the rerun"
 
 : > "$tmp/count"
 set +e
@@ -159,6 +164,7 @@ set -e
 [[ $always_run -eq 65 ]] || fail "second timeout exited $always_run"
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "launch timeout was retried more than once"
 [[ $always_out == *'::warning::'* ]] || fail "second-timeout run did not warn"
+[[ -d "$tmp/again-attempt1.xcresult" ]] || fail "second-timeout run lost the first attempt's bundle"
 
 # A missing pid is retried once, after a reboot, and the warning names the real cause.
 : > "$tmp/count"

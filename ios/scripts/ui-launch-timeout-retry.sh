@@ -141,7 +141,16 @@ while [[ $i -lt ${#args[@]} ]]; do
   if [[ ${args[$i]} == -resultBundlePath && $((i + 1)) -lt ${#args[@]} ]]; then
     bundle=${args[$((i + 1))]}
     case $bundle in
-      *.xcresult) rm -rf "$bundle" ;;
+      # xcodebuild will not write over an existing bundle. Keep the first attempt beside
+      # the rerun's bundle as NAME-attempt1.xcresult instead of deleting it: the rerun only
+      # holds the retried tests, and a "tests actually ran" guard needs the first attempt's
+      # count too (run 46541822640: the retried test skipped, so the rerun alone had 0
+      # executed and the guard failed a run the retry had rescued). Refs #654.
+      *.xcresult)
+        attempt1="${bundle%.xcresult}-attempt1.xcresult"
+        rm -rf "$attempt1"
+        if [[ -e $bundle ]]; then mv "$bundle" "$attempt1"; fi
+        ;;
     esac
   fi
   i=$((i + 1))
