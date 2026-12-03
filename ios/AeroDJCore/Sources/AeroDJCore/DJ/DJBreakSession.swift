@@ -1036,6 +1036,10 @@ public final class DJBreakSession {
     public func purge(sourceItemIDs ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         for id in ids { sources[id] = nil }
+        // #145 edge: a tap setup that may be replayed (`releaseQueueSetup`) must not bring
+        // these items back with its tap-time sources or briefing.
+        unfinishedSetup = unfinishedSetup?.purging(ids)
+        supersededSetup = supersededSetup?.purging(ids)
         // A break already playing that speaks about these items stops now, in this call.
         // The handed-out (pending) or playing break counts: `onAir` is set when it is handed out.
         // The stop is untagged (nil afterTrack), which fails closed for whatever is pending or
@@ -1070,6 +1074,8 @@ public final class DJBreakSession {
             ids.formUnion(live.sources)
         }
         ids.formUnion(handedOutPersonal?.cues.compactMap(\.sourceItemID) ?? [])
+        // #145 edge: personal items of a tap setup that may still be replayed.
+        for setup in [unfinishedSetup, supersededSetup].compactMap({ $0 }) { ids.formUnion(setup.personalItemIDs) }
         purge(sourceItemIDs: ids)
         return ids
     }
@@ -1381,4 +1387,19 @@ struct QueueSetupRequest {
     let stationName: String?
     let stationID: String?
     let reservedStation: StationQueueKey??
+
+    /// Every personal item this setup would bring back: its sources and its briefing's cues.
+    var personalItemIDs: Set<UUID> {
+        Set(sources.map(\.id)).union((briefing?.cues ?? []).compactMap(\.sourceItemID))
+    }
+
+    /// The same setup without `ids` in its sources or briefing.
+    func purging(_ ids: Set<UUID>) -> QueueSetupRequest {
+        let keptBriefing = briefing.map { b in
+            NarrationHandoff(cues: b.cues.filter { !($0.sourceItemID.map(ids.contains) ?? false) },
+                             maxSpokenSeconds: b.maxSpokenSeconds, experienceSeconds: b.experienceSeconds)
+        }
+        return QueueSetupRequest(tracks: tracks, briefing: keptBriefing, sources: sources.filter { !ids.contains($0.id) },
+                                 stationName: stationName, stationID: stationID, reservedStation: reservedStation)
+    }
 }
