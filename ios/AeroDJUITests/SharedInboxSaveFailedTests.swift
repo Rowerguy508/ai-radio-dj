@@ -25,14 +25,22 @@ final class SharedInboxSaveFailedTests: XCTestCase {
         let toggle = app.switches["Include in my briefing"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertEqual(toggle.value as? String, "0")
-        // Tap the switch itself, at its trailing edge, not the label. A tap that lands while
-        // the list is still settling can be dropped (run 46807292334: the switch stayed off and
-        // no alert came, with the app in the foreground), so tap again, up to three times,
-        // before failing. A second tap is only sent while no alert is showing.
+        // Tap the switch itself, at its trailing edge, not the label. The switch can exist
+        // before it is hittable or before its frame has settled (#728), so a trailing-edge
+        // coordinate tap can be dropped (run 46807292334: the switch stayed off and no alert
+        // came, with the app in the foreground). Wait until it exists and is hittable before
+        // each tap, then tap again, up to three times, until the alert shows. A later tap is
+        // only sent while no alert is showing.
         let alert = app.alerts["Something went wrong"]
+        let trailing = CGVector(dx: 0.95, dy: 0.5)
         var shown = false
         for _ in 0..<3 where !shown {
-            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+            let ready = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == true AND isHittable == true"),
+                object: toggle
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, app.debugDescription)
+            toggle.coordinate(withNormalizedOffset: trailing).tap()
             shown = alert.waitForExistence(timeout: 5)
         }
         XCTAssertTrue(shown, app.debugDescription)
