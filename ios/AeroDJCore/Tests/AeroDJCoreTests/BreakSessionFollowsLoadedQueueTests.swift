@@ -278,6 +278,58 @@ final class BreakSessionFollowsLoadedQueueTests: XCTestCase {
         await session.stop()
     }
 
+    /// The held queue's hold ends while C's play is in flight: B's song 0 starts and is held for
+    /// C's reservation. C fails with B still loaded: that start is replayed for B's plan.
+    func testASongStartDuringTheFailedTapIsReplayedForTheHeldQueue() async {
+        let loaded = Loaded()
+        let session = await session(loaded: loaded)
+        let held = tracks("held", 6)
+        await session.queueStarted(tracks("old", 6))
+        let gate = Gate()
+        hangNextSetup(session, gate)
+        await heldTap(session, held, loaded: loaded)
+        session.testLastSongStartRemaining = nil
+        do {
+            try await tap(session, tracks("failed", 5)) {
+                await session.songStarted(index: 0, remaining: .seconds(170))
+                throw PlayFailed()
+            }
+            XCTFail("C rethrows")
+        } catch is PlayFailed {
+        } catch { XCTFail("unexpected \(error)") }
+        gate.release()
+        await waitUntilSettled(session)
+        XCTAssertEqual(session.testQueueTrackIDs, held.map(\.id))
+        XCTAssertNil(session.testHeldSongStartIndex, "the held start was replayed")
+        XCTAssertNotNil(session.testLastSongStartRemaining, "the held start was evaluated against the held queue")
+        await session.stop()
+    }
+
+    /// The user left (stop or skip path) while C's play was in flight: a later failed tap D,
+    /// with B still loaded, does not bring B's plan back.
+    func testACancelDuringTheFailedTapForgetsTheHeldQueue() async {
+        let loaded = Loaded()
+        let session = await session(loaded: loaded)
+        let old = tracks("old", 6)
+        await session.queueStarted(old)
+        let gate = Gate()
+        hangNextSetup(session, gate)
+        await heldTap(session, tracks("held", 6), loaded: loaded)
+        do {
+            try await tap(session, tracks("c", 5)) {
+                session.cancelBackgroundQueueSetup()
+                throw PlayFailed()
+            }
+            XCTFail("C rethrows")
+        } catch is PlayFailed {
+        } catch { XCTFail("unexpected \(error)") }
+        await failedTap(session, tracks("d", 5), loaded: loaded, loadsFirst: false)
+        gate.release()
+        await waitUntilSettled(session)
+        XCTAssertEqual(session.testQueueTrackIDs, old.map(\.id))
+        await session.stop()
+    }
+
     // MARK: Unchanged cases
 
     func testAPlainSingleFailedTapStillKeepsTheOldPlan() async {
@@ -321,5 +373,17 @@ final class BreakSessionFollowsLoadedQueueTests: XCTestCase {
         await session.songStarted(index: 0, remaining: .seconds(180))
         XCTAssertEqual(session.testQueueTrackIDs, held.map(\.id))
         await session.stop()
+    }
+
+    // MARK: App wiring
+
+    /// The app target does not build on Linux. The live session reads the loaded queue from
+    /// `MusicKitService.queue`, the queue `play` replaces before it starts the first song.
+    func testTheLiveSessionReadsTheLoadedQueueFromMusicKitService() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("AeroDJ/AppDependencies.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(text.contains("djSession.loadedQueueTrackIDs = { MusicKitService.shared.queue.map(\\.id) }"))
     }
 }
