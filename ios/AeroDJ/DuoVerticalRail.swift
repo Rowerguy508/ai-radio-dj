@@ -139,8 +139,7 @@ struct ClosedVerticalRail<More: View>: View {
         let slots = RailDLayout.slots(hasCollapse: false, showsTransport: showsTransport,
                                       showsScrubber: scrubber != nil)
         let metrics = railHeight.map { RailDLayout.stackMetrics(railHeight: Double($0), slots: slots) }
-            ?? RailDLayout.StackMetrics(spacing: DuoRailLayout.spacing,
-                                        capPadding: DuoRailLayout.verticalPadding)
+            ?? RailDLayout.StackMetrics.standard
         let stack = VStack(spacing: CGFloat(metrics.spacing)) {
             more()
             if showsTransport {

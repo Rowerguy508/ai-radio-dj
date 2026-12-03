@@ -124,6 +124,16 @@ public enum RailDLayout {
     public struct StackMetrics: Equatable, Sendable {
         public let spacing: Double
         public let capPadding: Double
+
+        public init(spacing: Double, capPadding: Double) {
+            self.spacing = spacing
+            self.capPadding = capPadding
+        }
+
+        /// Default 10 pt gaps and 6 pt caps, the stack every iPhone size already uses.
+        public static var standard: StackMetrics {
+            StackMetrics(spacing: RailDLayout.spacing, capPadding: RailDLayout.capPadding)
+        }
     }
 
     public static func stackMetrics(railHeight: Double, slots: [Slot]) -> StackMetrics {

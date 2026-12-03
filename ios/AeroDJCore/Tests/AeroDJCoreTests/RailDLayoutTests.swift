@@ -91,6 +91,11 @@ final class RailDLayoutTests: XCTestCase {
         let phoneMetrics = RailDLayout.stackMetrics(railHeight: phone, slots: slots)
         XCTAssertEqual(phoneMetrics.spacing, RailDLayout.spacing)
         XCTAssertEqual(phoneMetrics.capPadding, RailDLayout.capPadding)
+        XCTAssertEqual(phoneMetrics, RailDLayout.StackMetrics.standard)
+        // Public init: the memberwise one is internal and broke the iOS
+        // compile of ClosedVerticalRail on run 47144491184.
+        XCTAssertEqual(RailDLayout.StackMetrics(spacing: 10, capPadding: 6),
+                       RailDLayout.StackMetrics.standard)
     }
 
     // MARK: Vertical bar
