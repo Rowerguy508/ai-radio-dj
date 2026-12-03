@@ -103,6 +103,8 @@ public final class DJBreakSession {
     /// An unfinished setup that a newer reservation cancelled. If that newer tap fails while
     /// MusicKit still has this queue loaded, the session plans this queue again.
     private var supersededSetup: QueueSetupRequest?
+    /// Integrations withdrawn since the kept-aside setup's tap; applied if it is replayed.
+    private var supersededWithdrawn: Set<StationIntegration> = []
     /// True while `beginQueueInBackground`'s task has not finished `queueStarted`.
     private var queueSetupPending = false
     /// Bumped on every begin/cancel so a cancelled setup cannot clear a newer one.
@@ -271,7 +273,10 @@ public final class DJBreakSession {
         // An unfinished setup this tap cancels is kept aside: its queue may still be what
         // MusicKit has if this tap fails (`releaseQueueSetup`). An older one already kept aside
         // stays until a newer setup is scheduled.
-        if let unfinished = unfinishedSetup { supersededSetup = unfinished }
+        if let unfinished = unfinishedSetup {
+            supersededSetup = unfinished
+            supersededWithdrawn.formUnion(pendingWithdrawnIntegrations)
+        }
         unfinishedSetup = nil
         queueSetupTask?.cancel()
         queueSetupTask = nil
@@ -304,6 +309,7 @@ public final class DJBreakSession {
         guard generation == queueSetupGeneration, queueSetupPending else { return Task {} }
         // This queue is now the one MusicKit has (or holds); an older one kept aside is not.
         supersededSetup = nil
+        supersededWithdrawn = []
         unfinishedSetup = QueueSetupRequest(tracks: tracks, briefing: briefing, sources: sources,
                                             stationName: stationName, stationID: stationID,
                                             reservedStation: reservedStation)
@@ -340,6 +346,8 @@ public final class DJBreakSession {
         // tap is for that queue, so it is kept for the replay.
         if let earlier = supersededSetup {
             supersededSetup = nil
+            let withdrawnSince = supersededWithdrawn.union(pendingWithdrawnIntegrations)
+            supersededWithdrawn = []
             if let loaded = loadedQueueTrackIDs?(), !earlier.tracks.isEmpty,
                loaded.starts(with: earlier.tracks.map(\.id)) {
                 let held = pendingSongStart
@@ -348,6 +356,7 @@ public final class DJBreakSession {
                 reservedStation = earlier.reservedStation
                 pendingSongStart = held
                 pendingDurationUnknownSong = heldUnknown
+                pendingWithdrawnIntegrations = withdrawnSince
                 beginQueueInBackground(next, earlier.tracks, briefing: earlier.briefing, sources: earlier.sources,
                                        stationName: earlier.stationName, stationID: earlier.stationID)
                 return
@@ -368,6 +377,7 @@ public final class DJBreakSession {
         queueSetupTask = nil
         unfinishedSetup = nil
         supersededSetup = nil
+        supersededWithdrawn = []
         pendingSongStart = nil
         pendingDurationUnknownSong = nil
         queueSetupGeneration += 1
@@ -1142,6 +1152,7 @@ public final class DJBreakSession {
             // (Sentinel P1). The early return below only skips replan on the previous queue.
             if !change.withdrawnIntegrations.isEmpty {
                 pendingWithdrawnIntegrations.formUnion(change.withdrawnIntegrations)
+                if supersededSetup != nil { supersededWithdrawn.formUnion(change.withdrawnIntegrations) }
                 briefing = nil
                 // Same immediate purge ConnectionsModel does via NarrationPurger: drop known
                 // sources for the withdrawn integrations (stops an on-air break that mentions them).
