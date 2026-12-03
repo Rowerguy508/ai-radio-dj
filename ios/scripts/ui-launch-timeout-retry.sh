@@ -3,6 +3,9 @@
 # launch() left the app without a process ID, or launch() could not take a
 # background assertion on the process it just started, or a test hit the per-test time
 # allowance while stuck in launch(), reboot the simulator and rerun just those tests once.
+# Also once, the whole run: the test runner crashed in XCTWaiter handleStalledWait while
+# preparing to run tests and no test had started (nothing to cut down to, so nothing is
+# passed to -only-testing).
 # Also once: xcodebuild restarted the test runner mid-test and the only failing
 # tests are the ones it cut off, with no error reported for any test.
 # An assertion failure, or any other test failure, is not retried.
@@ -28,6 +31,16 @@ RESTART='Restarting after unexpected exit, crash, or test timeout'
 # Xcode reports it as "... exceeded the test execution time allowance of N seconds" / "Test
 # exceeded the execution time allowance of N seconds", as an error: line or on its own line.
 ALLOWANCE='execution time allowance'
+# Run 47073013001 (#722), job 144137089986 (Duo UI counted step): after "Running tests..." and
+# 415 s with no Test Case or Test Suite line, xcodebuild printed
+#   Testing failed:
+#   	AeroDJUITests-Runner (14051) encountered an error (The test runner crashed while preparing
+#   to run tests: AeroDJUITests-Runner at -[XCTWaiter(StallHandling) handleStalledWait:])
+# (all on one line). The kAXErrorServerNotFound of that job was in the warm-up step, a separate
+# xcodebuild whose output this script never sees, so it cannot be a co-signal here.
+STALL_CRASH='The test runner crashed while preparing to run tests'
+STALL_FRAME='handleStalledWait'
+ALL_TESTS='ALL-TESTS'
 LAUNCH_STEP='Launch com.aerodj.app'
 
 usage() {
@@ -44,7 +57,8 @@ usage() {
 # every test under "Failing tests:" started and never finished before the restart.
 decide() {
   awk -v launch="$LAUNCH_TIMEOUT" -v nopid="$NO_PID" -v bgassert="$BG_ASSERT" -v restart="$RESTART" \
-    -v allow="$ALLOWANCE" -v launchstep="$LAUNCH_STEP" '
+    -v allow="$ALLOWANCE" -v launchstep="$LAUNCH_STEP" \
+    -v stallcrash="$STALL_CRASH" -v stallframe="$STALL_FRAME" -v alltests="$ALL_TESTS" '
     function testid(objc,    class, method, n, i, parts, target, rest) {
       class = objc
       sub(/ .*/, "", class)
@@ -66,7 +80,7 @@ decide() {
       n = split(class, parts, "[.]")
       return parts[n] "." method
     }
-    BEGIN { other = 0; timeouts = ""; failed = ""; restarted = 0; listing = 0; listed = ""; act = ""; curobjc = "" }
+    BEGIN { other = 0; timeouts = ""; failed = ""; restarted = 0; listing = 0; listed = ""; act = ""; curobjc = ""; nstarted = 0; stalled = 0 }
     {
       if (listing) {
         line = $0
@@ -89,7 +103,10 @@ decide() {
         sub(/\].*/, "", line)
         curobjc = line
         act = ""
+        nstarted++
       }
+      # The runner crash before any test: the crash wording and the frame, on one line.
+      if (index($0, stallcrash) && index($0, stallframe)) { stalled = 1; next }
       if ($0 ~ /(^| )t = +[0-9.]+s /) {
         line = $0
         sub(/^(.* )?t = +[0-9.]+s +/, "", line)
@@ -149,6 +166,12 @@ decide() {
     }
     END {
       if (other) exit 1
+      # The runner crashed in handleStalledWait while preparing to run tests and nothing else
+      # happened: no test started, no error, no failed case, no restart. Retry the whole run.
+      if (stalled && nstarted == 0 && timeouts == "" && failed == "" && !restarted && listed == "") {
+        print alltests
+        exit 0
+      }
       if (restarted && timeouts == "" && failed == "") {
         # Nothing reported an error; the only failures are tests the restart cut off.
         if (listed == "") exit 1
@@ -222,6 +245,7 @@ fi
 warning=
 while IFS= read -r id; do
   [[ -n $id ]] || continue
+  if [[ $id == "$ALL_TESTS" ]]; then id="all tests (none had started)"; fi
   if [[ -z $warning ]]; then warning=$id; else warning="$warning, $id"; fi
 done <<< "$ids"
 parts=()
@@ -230,6 +254,7 @@ grep -qF "$NO_PID" "$log" && parts+=("missing process ID")
 grep -qF "$BG_ASSERT" "$log" && parts+=("background assertion")
 grep -qF "$RESTART" "$log" && parts+=("test-runner restart")
 grep -qF "$ALLOWANCE" "$log" && parts+=("launch hang past the test time allowance")
+if [[ $ids == "$ALL_TESTS" ]]; then parts+=("test-runner stall crash before any test started"); fi
 case ${#parts[@]} in
   0) cause="launch timeout" ;;
   1) cause="${parts[0]}" ;;
@@ -272,17 +297,20 @@ while [[ $i -lt ${#args[@]} ]]; do
 done
 
 only_args=()
-while IFS= read -r id; do
-  [[ -n $id ]] || continue
-  only_args+=("-only-testing:${id}")
-done <<< "$ids"
-if [[ ${#only_args[@]} -eq 0 ]]; then
-  exit "$status"
+# A runner crash before any test started has no test to narrow to: rerun the whole command.
+if [[ $ids != "$ALL_TESTS" ]]; then
+  while IFS= read -r id; do
+    [[ -n $id ]] || continue
+    only_args+=("-only-testing:${id}")
+  done <<< "$ids"
+  if [[ ${#only_args[@]} -eq 0 ]]; then
+    exit "$status"
+  fi
 fi
 
 set +e
 set +o pipefail
-"$@" "${only_args[@]}" 2>&1 | tee "$log"
+"$@" ${only_args[@]+"${only_args[@]}"} 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 set -o pipefail
 set -e
