@@ -109,4 +109,21 @@ run "no sources at all"                  1 "Treating as 0 tests executed"       
 run "broken xcresult and no log"         1 "Treating as 0 tests executed"       --xcresult "$tmp/broken"
 run "bad --min"                          1 "need --bundle NAME and --min N"     --min 0 --xcresult "$tmp/ok"
 
+# --also-xcresult: the first attempt's bundle that a rerun left behind (#654, run 46541822640:
+# the retried test skipped, so the rerun's bundle alone had 0 executed). Counts add up; an extra
+# that is missing, unreadable or lacks the bundle adds nothing and never rescues a run by itself.
+bundle first Passed Passed Passed Passed Passed Passed Passed Passed Passed Passed Failed
+bundle one Skipped
+run "also: rerun skipped, first attempt ran"  0 "11 executed, 11 skipped"       --xcresult "$tmp/allskipped" --also-xcresult "$tmp/first"
+run "also: names the earlier attempt"         0 "earlier attempt first (11 executed, 0 skipped)" --xcresult "$tmp/allskipped" --also-xcresult "$tmp/first"
+run "also: counts add up to the minimum"      0 "20 executed, 3 skipped"        --xcresult "$tmp/skipped" --also-xcresult "$tmp/one" --also-xcresult "$tmp/first"
+run "also: first attempt all skipped"         1 "executed 0 tests (12 skipped)" --xcresult "$tmp/allskipped" --also-xcresult "$tmp/one"
+run "also: extra missing adds nothing"        1 "executed 0 tests (11 skipped)" --xcresult "$tmp/allskipped" --also-xcresult "$tmp/nope"
+run "also: extra unreadable adds nothing"     1 "Could not read an earlier attempt" --xcresult "$tmp/allskipped" --also-xcresult "$tmp/broken"
+run "also: extra garbage adds nothing"        1 "Could not read an earlier attempt" --xcresult "$tmp/allskipped" --also-xcresult "$tmp/garbage"
+run "also: extra without the bundle"          1 "Could not read an earlier attempt" --xcresult "$tmp/allskipped" --also-xcresult "$tmp/absent"
+run "also: cannot rescue an absent bundle"    1 "no 'AeroDJStoreKitTests' test bundle" --xcresult "$tmp/absent" --also-xcresult "$tmp/first"
+run "also: cannot replace the main sources"   1 "Treating as 0 tests executed"  --xcresult "$tmp/nope" --also-xcresult "$tmp/first"
+run "also: log fallback plus first attempt"   0 "20 executed, 2 skipped"        --log "$tmp/skips.log" --also-xcresult "$tmp/first"
+
 echo "check-xcresult-test-count-test: $pass cases passed"
