@@ -1689,9 +1689,7 @@ private struct FoldedOuterHeader: View {
                     .font(.caption2.weight(.bold))
                     .tracking(1.2)
                     .textCase(.uppercase)
-                    .foregroundStyle(Color(red: FoldedOuterLayout.playRingRed,
-                                           green: FoldedOuterLayout.playRingGreen,
-                                           blue: FoldedOuterLayout.playRingBlue))
+                    .foregroundStyle(AeroDJPalette.teal)
                 if wraps {
                     // #668 AX5 follow-up (-Nova): breaks between words only (`WordFitName`).
                     WordFitName(text: heading.header.name, size: stationNameSize, weight: .heavy,
