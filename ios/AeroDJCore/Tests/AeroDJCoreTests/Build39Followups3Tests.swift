@@ -141,7 +141,12 @@ final class Build39Followups3Tests: XCTestCase {
         XCTAssertTrue(store.unreadableCopies().isEmpty)
     }
 
-    private func reviewFixture(items: Int) throws -> (SharedInboxReview, Marker, URL, [UUID]) {
+    private final class WriteSwitch: @unchecked Sendable {
+        let lock = NSLock(); var fail = false
+        struct WriteBoom: Error {}
+    }
+
+    private func reviewFixture(items: Int, writes: WriteSwitch? = nil) throws -> (SharedInboxReview, Marker, URL, [UUID]) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("b39f3-426-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let inbox = root.appendingPathComponent("Inbox")
@@ -155,8 +160,14 @@ final class Build39Followups3Tests: XCTestCase {
         }
         let marker = Marker(); marker.readBack = true
         let file = root.appendingPathComponent("Review/state.json")
-        let review = SharedInboxReview(reader: SharedInboxReader(directory: inbox),
-                                       store: SharedReviewStore(file: file, backupExclusion: marker, backupExclusionLog: { _ in }),
+        var store = SharedReviewStore(file: file, backupExclusion: marker, backupExclusionLog: { _ in })
+        if let writes {
+            store.writeFile = { data, url in
+                if writes.lock.withLock({ writes.fail }) { throw WriteSwitch.WriteBoom() }
+                try ProtectedFile.write(data, to: url)
+            }
+        }
+        let review = SharedInboxReview(reader: SharedInboxReader(directory: inbox), store: store,
                                        now: { now.addingTimeInterval(60) })
         return (review, marker, file, ids)
     }
@@ -220,6 +231,52 @@ final class Build39Followups3Tests: XCTestCase {
             }()
             XCTAssertTrue(relaunched.allSatisfy { $0.decision == .pending && !$0.isReconfirmed }, change)
         }
+    }
+
+    /// #671 (-Sentinel): the mark verifies but the write fails (any error other than
+    /// `backupExclusionUnverified`). Exclude, delete and edit still fail closed: saved choices are
+    /// removed, so a relaunch can't read the revoked approval or reconfirm back.
+    func testExposureReducingChangesResetSavedChoicesWhenTheWriteFailsAfterAVerifiedMark() async throws {
+        for change in ["exclude", "delete", "redact"] {
+            let writes = WriteSwitch()
+            let (review, marker, file, ids) = try reviewFixture(items: 2, writes: writes)
+            _ = try await review.refresh()
+            for id in ids { try await review.setDecision(.approved, for: id) }
+            try await review.reconfirm(ids[1])
+            XCTAssertEqual(SharedReviewStore(file: file, backupExclusion: marker).load()[ids[1]]?.isReconfirmed, true)
+            writes.lock.withLock { writes.fail = true }
+            do {
+                switch change {
+                case "exclude": try await review.setDecision(.excluded, for: ids[0])
+                case "delete": try await review.delete(ids[0])
+                default: try await review.redact(ids[0], to: "Edited.")
+                }
+                XCTFail("\(change): must throw")
+            } catch {
+                XCTAssertEqual(error as? SharedReviewError, .reviewChoicesResetUnverified, change)
+            }
+            let entries = await review.entries
+            XCTAssertTrue(entries.allSatisfy { $0.decision == .pending && !$0.isReconfirmed }, change)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "\(change): stale approvals removed")
+            XCTAssertTrue(SharedReviewStore(file: file, backupExclusion: marker).load().isEmpty, change)
+        }
+    }
+
+    /// #671: an approval (exposure-increasing) whose write fails is still not applied, and the
+    /// earlier saved file is left as it was.
+    func testAnApprovalWhoseWriteFailsIsNotApplied() async throws {
+        let writes = WriteSwitch()
+        let (review, marker, file, ids) = try reviewFixture(items: 1, writes: writes)
+        _ = try await review.refresh()
+        try await review.setDecision(.excluded, for: ids[0])
+        let before = try Data(contentsOf: file)
+        writes.lock.withLock { writes.fail = true }
+        do { try await review.setDecision(.approved, for: ids[0]); XCTFail("must throw") }
+        catch { XCTAssertTrue(error is WriteSwitch.WriteBoom) }
+        let decision = await review.entries.first?.decision
+        XCTAssertEqual(decision, .excluded, "not applied")
+        XCTAssertEqual(try Data(contentsOf: file), before)
+        XCTAssertEqual(SharedReviewStore(file: file, backupExclusion: marker).load()[ids[0]]?.decision, .excluded)
     }
 
     func testAReadBackOfTrueOrNilCountsAsExcluded() throws {
