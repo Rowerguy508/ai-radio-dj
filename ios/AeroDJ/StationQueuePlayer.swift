@@ -373,12 +373,14 @@ final class StationQueuePlayer {
                                                        briefing: offer.briefing, sources: offer.sources,
                                                        stationName: stationRef?.name, stationID: stationID)
             },
-            release: { djSession.releaseQueueSetup($0) })
+            release: { djSession.releaseQueueSetup($0) },
+            // #145: a held start keeps the new queue's DJ breaks (the catch below counts it as started).
+            loadedButDeferred: LoadedButDeferredStart.isLoadedButDeferred)
             lastStartedStationKey = StationQueueKey(committed)
             return .started
         } catch MusicKitError.superseded {
             return .superseded
-        } catch let MusicKitError.playbackFailed(message) where message == PlaybackFailureCopy.message(for: .onHold) {
+        } catch LoadedButDeferredStart.onHold {
             lastStartedStationKey = StationQueueKey(committed)
             return .started
         } catch {

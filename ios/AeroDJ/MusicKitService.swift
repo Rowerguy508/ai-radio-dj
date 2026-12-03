@@ -774,7 +774,7 @@ final class MusicKitService: ObservableObject {
                 #if AERODJ_P0_DIAG
                 P0EventTraceHost.shared.startTrack(.deferAndReport, index: index, queueCount: queue.count, userInitiated: userInitiated, gates: p0Gates)
                 #endif
-                throw MusicKitError.playbackFailed(message: PlaybackFailureCopy.message(for: .onHold))
+                throw LoadedButDeferredStart.onHold
             }
         }
         let generation = attempts.queueGeneration
@@ -2205,6 +2205,7 @@ enum MusicKitError: LocalizedError {
     case playbackFailed(message: String)
     /// A newer tap, resume or skip replaced this start. Not an error to show.
     case superseded
+
     var errorDescription: String? {
         switch self {
         case .notAuthorized:

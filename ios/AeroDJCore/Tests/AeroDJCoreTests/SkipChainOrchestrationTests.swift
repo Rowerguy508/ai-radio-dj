@@ -852,6 +852,120 @@ final class SkipChainOrchestrationTests: XCTestCase {
     }
 }
 
+// MARK: - #453 audit (-Echo): controls and variants for Play in the owed-resume window
+
+extension SkipChainOrchestrationTests {
+    /// Control: no Play. A Next stored in the owed-resume window still runs, exactly once, after
+    /// the owed resume returns. The #453 fix cancels only on an explicit Play.
+    func testStoredNextWithNoPlayStillRunsOnceAfterTheOwedResume() async {
+        let player = Driver()
+        let running = await player.skipIntoSuspendedOwedResume()
+        let stored = await player.nextIntake()
+        XCTAssertEqual(stored, .beginWhenIdle)
+        let starts = player.songStarts
+        player.releaseOwedResume()
+        await running.value
+        await player.untilIdle()
+        XCTAssertEqual(player.owedResumes, 1)
+        XCTAssertEqual(player.plays, [.advance, .advance], "the stored Next runs once, as before #453")
+        XCTAssertEqual(player.index, 2)
+        XCTAssertGreaterThan(player.songStarts, starts, "the one advance started one song")
+        XCTAssertTrue(player.surfaces.isEmpty)
+    }
+
+    /// Control: a repeated Next stored in the window is still one Next, with no Play.
+    func testTwoStoredNextsWithNoPlayRunOnce() async {
+        let player = Driver()
+        let running = await player.skipIntoSuspendedOwedResume()
+        _ = await player.nextIntake()
+        _ = await player.nextIntake()
+        player.releaseOwedResume()
+        await running.value
+        await player.untilIdle()
+        XCTAssertEqual(player.plays, [.advance, .advance], "no double advance")
+        XCTAssertEqual(player.index, 2)
+    }
+
+    /// Control: Pause in the window, before any Play, cancels the stored Next as before.
+    func testPauseInTheOwedResumeWindowCancelsTheStoredNext() async {
+        let player = Driver()
+        let running = await player.skipIntoSuspendedOwedResume()
+        _ = await player.nextIntake()
+        let userPlays = player.userPlayCount
+        player.pause()
+        player.releaseOwedResume()
+        await running.value
+        await player.untilIdle()
+        XCTAssertEqual(player.plays, [.advance])
+        XCTAssertEqual(player.index, 1)
+        XCTAssertEqual(player.userPlayCount, userPlays, "no userPlay() over the pause")
+        XCTAssertFalse(player.policy.userWantsPlayback)
+        XCTAssertEqual(player.engine.snapshot.transport, .paused)
+    }
+
+    /// Control: route loss and a new interruption in the window cancel the stored Next as before.
+    func testRouteLossOrInterruptionInTheOwedResumeWindowCancelsTheStoredNext() async {
+        for hold in ["route", "interruption"] {
+            let player = Driver()
+            let running = await player.skipIntoSuspendedOwedResume()
+            _ = await player.nextIntake()
+            let userPlays = player.userPlayCount
+            if hold == "route" { player.routeRemoved() } else { player.interruptionBegan() }
+            player.releaseOwedResume()
+            await running.value
+            await player.untilIdle()
+            XCTAssertEqual(player.plays, [.advance], hold)
+            XCTAssertEqual(player.index, 1, hold)
+            XCTAssertEqual(player.userPlayCount, userPlays, hold)
+            XCTAssertTrue(player.policy.pausedBySystem, "\(hold): the hold stays")
+        }
+    }
+
+    /// #453 variants: Next stored, then Play twice (in-app, then lock-screen/CarPlay). Still no
+    /// later advance, no extra song start (a song start is what schedules a DJ break, so none
+    /// means no second break over the playing song), one audible song, and no reload.
+    func testRepeatedPlayDuringTheOwedResumeStillLeavesOneSongPlayingAndNoNewStart() async {
+        let player = Driver()
+        let running = await player.skipIntoSuspendedOwedResume()
+        _ = await player.nextIntake()
+        player.landPlaying(at: 18)
+        player.userResume()
+        await player.remoteResume()
+        let starts = player.songStarts
+        let queues = player.queueAssignments
+        player.releaseOwedResume()
+        await running.value
+        await player.untilIdle()
+        XCTAssertEqual(player.plays, [.advance], "no deferred Next after either Play")
+        XCTAssertEqual(player.index, 1)
+        XCTAssertEqual(player.position, 18)
+        XCTAssertEqual(player.songStarts, starts, "no new song start, so no new break")
+        XCTAssertEqual(player.queueAssignments, queues)
+        XCTAssertEqual(player.audibleID, "t1")
+        XCTAssertTrue(player.isAudible)
+        XCTAssertTrue(player.surfaces.isEmpty)
+    }
+
+    /// #453 variant: Pause then Play inside the window, with a Next stored before the Pause. The
+    /// Play is the latest intent. The stored Next stays cancelled.
+    func testPauseThenPlayInTheOwedResumeWindowKeepsTheStoredNextCancelled() async {
+        let player = Driver()
+        let running = await player.skipIntoSuspendedOwedResume()
+        _ = await player.nextIntake()
+        player.landPlaying(at: 18)
+        player.pauseAt(18)
+        player.userResume()
+        player.releaseOwedResume()
+        await running.value
+        await player.untilIdle()
+        XCTAssertEqual(player.plays, [.advance])
+        XCTAssertEqual(player.index, 1)
+        XCTAssertEqual(player.position, 18)
+        XCTAssertTrue(player.policy.userWantsPlayback)
+        XCTAssertTrue(player.surfaces.isEmpty)
+    }
+}
+
 // MARK: - Driver
 
 /// The MusicKitService skip/pause/session/load-cut calls, with a scripted player.
