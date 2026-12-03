@@ -198,7 +198,7 @@ final class NextSongConfirmTimeoutAdvanceTests: XCTestCase {
 
     /// Nit 1: the stalled song's break and talk-over do not survive the advance, as in `skip()`.
     func testTheTimeoutAdvanceStopsTheStalledSongsBreakLikeSkip() throws {
-        let b = try body(of: "private func nextStartTimedOut(_ attempt: PlaybackAttemptID) -> Bool {", in: try musicSource())
+        let b = try body(of: "private func nextStartTimedOut(_ attempt: PlaybackAttemptID, fellBack: Bool) -> Bool {", in: try musicSource())
         let stop = try XCTUnwrap(b.range(of: "onBreakMustStop?(nil)"))
         let skipped = try XCTUnwrap(b.range(of: "onSongSkipped?(failedIndex)"))
         let send = try XCTUnwrap(b.range(of: "send(advance)"))
@@ -235,7 +235,7 @@ final class NextSongConfirmTimeoutAdvanceTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let music = try String(contentsOf: repoRoot.appendingPathComponent("AeroDJ/MusicKitService.swift"), encoding: .utf8)
-        XCTAssertTrue(music.contains("case .reportTimeoutKeepPlayer:\n                    if self.nextStartTimedOut(attempt) { return }\n                    self.reportConfirmProblem(.confirmDeadline(last: status), attempt: attempt)"))
+        XCTAssertTrue(music.contains("case .reportTimeoutKeepPlayer:\n                    if self.nextStartTimedOut(attempt, fellBack: fellBack) { return }\n                    self.reportConfirmProblem(.confirmDeadline(last: status), attempt: attempt)"))
         XCTAssertTrue(music.contains("run.failed(.confirmTimedOut"))
         XCTAssertTrue(music.contains("failedRun.failed(.threw(code)"))
     }

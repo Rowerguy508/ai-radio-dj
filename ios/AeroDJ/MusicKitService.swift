@@ -333,6 +333,7 @@ final class MusicKitService: ObservableObject {
         boundaries.setSkipLoadInFlight(false)
         foregroundRetry.userIntervened()
         cancelPlaybackConfirmTimeout()
+        cancelNextStartConfirm()
         #if DEBUG || AERODJ_P0_DIAG
         cancelAirPlayGapMusicPlayingStamp()
         #endif
@@ -884,7 +885,7 @@ final class MusicKitService: ObservableObject {
                 }
                 // #727 (-Fry): `play()` returned for this song (not held, not refused).
                 if attempts.isCurrent(attempt), deferredStart.index == nil {
-                    armNextStartConfirm(for: attempt)
+                    armNextStartConfirm(for: attempt, fellBack: fellBackToOldQueue)
                 }
                 return
             } catch MusicKitError.superseded {
@@ -920,15 +921,16 @@ final class MusicKitService: ObservableObject {
     /// natural boundary), so a `play()` that returned but never reached `.playing` left music
     /// stopped with nothing reported. This watches that one attempt with the same watchdog. While
     /// transport is `.playing` or `.preparing` the start is still owed; a user pause stops it.
-    private func armNextStartConfirm(for attempt: PlaybackAttemptID) {
-        nextStartConfirmTask?.cancel()
+    private func armNextStartConfirm(for attempt: PlaybackAttemptID, fellBack: Bool) {
+        cancelNextStartConfirm()
         nextStartConfirmTask = Task { @MainActor [weak self] in
             var watchdog = PlaybackConfirmWatchdog(attempt: attempt)
             while !watchdog.isFinished {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard let self, !Task.isCancelled else { return }
                 let status = MusicKitService.confirmStatus(self.player.state.playbackStatus)
-                let owed = self.snapshot.transport == .playing || self.snapshot.transport == .preparing
+                let owed = (self.snapshot.transport == .playing || self.snapshot.transport == .preparing)
+                    && !self.isBreakActive
                 switch watchdog.observe(status: status,
                                         transportIsPreparing: owed,
                                         currentAttempt: self.attempts.current) {
@@ -940,7 +942,7 @@ final class MusicKitService: ObservableObject {
                     // An interruption is the session policy's to handle, never a reason to skip a song.
                     return
                 case .reportTimeoutKeepPlayer:
-                    if self.nextStartTimedOut(attempt) { return }
+                    if self.nextStartTimedOut(attempt, fellBack: fellBack) { return }
                     self.reportConfirmProblem(.confirmDeadline(last: status), attempt: attempt)
                 case .keepWaiting:
                     continue
@@ -951,16 +953,20 @@ final class MusicKitService: ObservableObject {
 
     /// #727 (-Fry): the next-song start timed out. Same policy as a thrown start: true when it
     /// advanced once to the song after (no new intro); false to keep today's slow-start report.
-    private func nextStartTimedOut(_ attempt: PlaybackAttemptID) -> Bool {
+    private func nextStartTimedOut(_ attempt: PlaybackAttemptID, fellBack: Bool) -> Bool {
         guard var run = nextStartRun else { return false }
+        let failedIndex = run.target
         let recovery = run.failed(.confirmTimedOut, attempt: attempt,
                                   attemptIsCurrent: attempts.ownsLoad(attempt: attempt, generation: run.generation),
                                   queueCount: queue.count)
         nextStartRun = run
         guard let advance = NextSongStartRun.advanceEvent(for: recovery) else { return false }
+        // As `skip()`: the stalled song's break (speaking or prepared) and talk-over must not survive.
+        onBreakMustStop?(nil)
+        onSongSkipped?(failedIndex)
         send(advance)
         Task { @MainActor [weak self] in
-            await self?.runNextStart(fellBackToOldQueue: false, resumingAfter: attempt)
+            await self?.runNextStart(fellBackToOldQueue: fellBack, resumingAfter: attempt)
         }
         return true
     }
@@ -1614,6 +1620,7 @@ final class MusicKitService: ObservableObject {
 
     private func beginAttempt(userChangedQueue: Bool) -> PlaybackAttemptID {
         if userChangedQueue { attempts.userChangedQueue() }
+        cancelNextStartConfirm()
         let attempt = attempts.beginStart()
         foregroundRetry.attemptBegan(attempt)
         selfStartGate.startBegan(attempt)
@@ -2114,6 +2121,13 @@ final class MusicKitService: ObservableObject {
         case .seekingForward, .seekingBackward: .seeking
         @unknown default: .paused
         }
+    }
+
+    /// #727 (-Fry): only a new attempt or a user pause ends the next-song watch. Not part of
+    /// `cancelPlaybackConfirmTimeout`, which `applyStartFailure` also calls.
+    private func cancelNextStartConfirm() {
+        nextStartConfirmTask?.cancel()
+        nextStartConfirmTask = nil
     }
 
     private func cancelPlaybackConfirmTimeout() {
