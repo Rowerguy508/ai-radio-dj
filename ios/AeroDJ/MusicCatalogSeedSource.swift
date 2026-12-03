@@ -230,6 +230,16 @@ actor MusicCatalogSeedSource: StationSeedCatalog, StarterStationSource, StationS
         return remember(songs, limit: limit, origin: .catalog)
     }
 
+    /// #442 (-Nova): one artist-plus-title song search in the listener's storefront, for a built-in
+    /// song seed whose id did not resolve. The core resolver keeps only an exact match. Never logged.
+    func searchSongs(title: String, artist: String, limit: Int) async throws -> [StationCandidate] {
+        var request = MusicCatalogSearchRequest(term: "\(artist) \(title)", types: [Song.self])
+        request.limit = max(1, min(limit, 25))
+        let response = try await request.response()
+        try Task.checkCancellation()
+        return remember(response.songs, limit: limit, origin: .catalog)
+    }
+
     // MARK: StarterStationSource
 
     /// Most-played library artists, from on-device library play counts. Library seeds.

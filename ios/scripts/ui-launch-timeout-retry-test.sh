@@ -175,4 +175,143 @@ set -e
 $nopid_out"
 [[ $nopid_out != *'launch timeout'* ]] || fail "missing-pid warning still says launch timeout"
 
+# Shape from iOS run 46448926255 attempt 1 (#629, Duo UI): two no-PID launches,
+# then launch() got a pid but could not take a background assertion. GitHub
+# Actions timestamps are kept, as in the job log the script tees.
+cat > "$tmp/bgassert.log" << 'EOF'
+2026-11-30T20:50:05.3631130Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' started.
+2026-11-30T20:53:45.6306580Z /Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane] : Application 'com.aerodj.app' does not have a process ID
+2026-11-30T20:53:50.8289560Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' failed (225.882 seconds).
+2026-11-30T20:53:50.8395770Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns]' started.
+2026-11-30T20:55:34.7343030Z /Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns] : Application 'com.aerodj.app' does not have a process ID
+2026-11-30T20:55:34.7974380Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns]' failed (103.963 seconds).
+2026-11-30T20:55:35.1290080Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn]' started.
+2026-11-30T20:56:35.5222800Z /Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn] : Failed to get background assertion for target app with pid 18630: No failure details provided
+2026-11-30T20:56:35.5703980Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn]' failed (60.745 seconds).
+2026-11-30T20:57:05.2493680Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideSettingsIsOneReadableColumnWithDoneInTheBar]' skipped (28.875 seconds).
+** TEST EXECUTE FAILED **
+EOF
+
+bg_ids=$("$RETRY" --decide "$tmp/bgassert.log") || fail "background-assertion log should be retried"
+bg_expected=$'AeroDJUITests/AppWideLayoutTests/testDuoLandscapeLibraryTwoPane\nAeroDJUITests/AppWideLayoutTests/testDuoWideLibraryIsTwoReadableColumns\nAeroDJUITests/AppWideLayoutTests/testDuoWideLocalAreaPromptIsTheReadableColumn'
+[[ $bg_ids == "$bg_expected" ]] || fail "background-assertion retry ids were:
+$bg_ids"
+
+# A background assertion next to an assertion failure is not retried.
+cat > "$tmp/bgassert-assert.log" << 'EOF'
+/Users/runner/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn] : Failed to get background assertion for target app with pid 18630: No failure details provided
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLocalAreaPromptIsTheReadableColumn]' failed (60.745 seconds).
+/Users/runner/AppWideLayoutTests.swift:40: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns] : XCTAssertEqual failed: ("1") is not equal to ("2")
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns]' failed (9.000 seconds).
+EOF
+
+set +e
+bg_assert_ids=$("$RETRY" --decide "$tmp/bgassert-assert.log")
+bg_assert_code=$?
+set -e
+[[ $bg_assert_code -ne 0 ]] || fail "background assertion plus assertion was retried: $bg_assert_ids"
+[[ -z $bg_assert_ids ]] || fail "background assertion plus assertion printed retry ids: $bg_assert_ids"
+
+: > "$tmp/count"
+set +e
+bg_out=$("$RETRY" -- \
+  env MODE=always FIXTURE="$tmp/bgassert.log" COUNT="$tmp/count" CALLS="$tmp/calls" BUNDLE="$tmp/bgassert.xcresult" \
+  "$tmp/fake-xcodebuild" -resultBundlePath "$tmp/bgassert.xcresult")
+bg_run=$?
+set -e
+[[ $bg_run -eq 65 ]] || fail "background-assertion rerun exited $bg_run"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "background assertion was not retried exactly once"
+[[ $bg_out == *'::warning::Retrying UI tests after a simulator missing process ID or background assertion: AeroDJUITests/AppWideLayoutTests/testDuoLandscapeLibraryTwoPane, AeroDJUITests/AppWideLayoutTests/testDuoWideLibraryIsTwoReadableColumns, AeroDJUITests/AppWideLayoutTests/testDuoWideLocalAreaPromptIsTheReadableColumn'* ]] \
+  || fail "background-assertion warning was:
+$bg_out"
+
+# Shape from iOS run 46713780904 attempt 1 (#578, Studio iPad): the runner was
+# restarted mid-setUp, the other tests passed, and xcodebuild exited 65 with
+# 0 failures, listing only the test it cut off. Retry just that test.
+cat > "$tmp/restart.log" << 'EOF'
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeCentredOnAir]' started.
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeCentredOnAir]' passed (49.121 seconds).
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeCentredVoiceUnavailable]' started.
+    t =     0.40s Setting device orientation to Landscape Left
+2026-12-01 20:08:56.389893+0000 AeroDJUITests-Runner[75469:211327] [XPCErrors] [C:2] Error received: Connection interrupted.
+
+Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.
+
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeRegularAccessibilityTextKeepsTheRail]' started.
+Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeRegularAccessibilityTextKeepsTheRail]' passed (22.270 seconds).
+Test Case '-[AeroDJUITests.RailDLayoutTests testDeviceWindowRegularPlayer]' started.
+Test Case '-[AeroDJUITests.RailDLayoutTests testDeviceWindowRegularPlayer]' skipped (10.917 seconds).
+	 Executed 87 tests, with 11 tests skipped and 0 failures (0 unexpected) in 2016.666 (2016.785) seconds
+
+Test session results, code coverage, and logs:
+	/Users/runner/work/_temp/pad.xcresult
+
+Failing tests:
+	RailDLayoutTests.testOpenLandscapeCentredVoiceUnavailable()
+
+** TEST EXECUTE FAILED **
+EOF
+
+restart_ids=$("$RETRY" --decide "$tmp/restart.log") || fail "runner-restart log should be retried"
+[[ $restart_ids == 'AeroDJUITests/RailDLayoutTests/testOpenLandscapeCentredVoiceUnavailable' ]] \
+  || fail "runner-restart retry ids were:
+$restart_ids"
+
+# Each of these must not be retried.
+refuse() {
+  local name=$1 out code
+  set +e
+  out=$("$RETRY" --decide "$tmp/$name.log")
+  code=$?
+  set -e
+  [[ $code -ne 0 ]] || fail "$name was retried: $out"
+  [[ -z $out ]] || fail "$name printed retry ids: $out"
+}
+
+# A restart next to an assertion failure.
+{
+  cat "$tmp/restart.log"
+  echo "/Users/runner/RailDLayoutTests.swift:500: error: -[AeroDJUITests.RailDLayoutTests testOpenLandscapeSpread] : XCTAssertTrue failed - On Air missing"
+  echo "Test Case '-[AeroDJUITests.RailDLayoutTests testOpenLandscapeSpread]' failed (9.000 seconds)."
+} > "$tmp/restart-assert.log"
+refuse restart-assert
+
+# A test that hit its execution-time allowance reports an error; not a runner crash.
+awk '{ print } /^Restarting after/ { print "/Users/runner/RailDLayoutTests.swift:0: error: -[AeroDJUITests.RailDLayoutTests testOpenLandscapeCentredVoiceUnavailable] : Test exceeded execution time allowance of 10 minutes" }' \
+  "$tmp/restart.log" > "$tmp/restart-allowance.log"
+refuse restart-allowance
+
+# A listed test that passed before the restart is not a cut-off test.
+awk '{ print } /^\tRailDLayoutTests\.testOpenLandscapeCentredVoiceUnavailable\(\)$/ { print "\tRailDLayoutTests.testOpenLandscapeCentredOnAir()" }' \
+  "$tmp/restart.log" > "$tmp/restart-finished.log"
+grep -q 'testOpenLandscapeCentredOnAir()' "$tmp/restart-finished.log" || fail "restart-finished fixture not built"
+refuse restart-finished
+
+# A listed test that never started.
+awk '{ if ($0 ~ /^\tRailDLayoutTests\.testOpenLandscapeCentredVoiceUnavailable\(\)$/) print "\tRailDLayoutTests.testNeverStarted()"; else print }' \
+  "$tmp/restart.log" > "$tmp/restart-unstarted.log"
+grep -q 'testNeverStarted()' "$tmp/restart-unstarted.log" || fail "restart-unstarted fixture not built"
+refuse restart-unstarted
+
+# The same "Failing tests:" list without a restart line.
+grep -v '^Restarting after' "$tmp/restart.log" > "$tmp/no-restart.log"
+refuse no-restart
+
+# The wrapper reruns only the cut-off test, once, and names the cause.
+: > "$tmp/count"
+: > "$tmp/restart-calls"
+set +e
+restart_out=$("$RETRY" -- \
+  env MODE=always FIXTURE="$tmp/restart.log" COUNT="$tmp/count" CALLS="$tmp/restart-calls" BUNDLE="$tmp/restart.xcresult" \
+  "$tmp/fake-xcodebuild" -resultBundlePath "$tmp/restart.xcresult")
+restart_run=$?
+set -e
+[[ $restart_run -eq 65 ]] || fail "runner-restart rerun exited $restart_run"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "runner restart was not retried exactly once"
+grep -qx -- '-only-testing:AeroDJUITests/RailDLayoutTests/testOpenLandscapeCentredVoiceUnavailable' "$tmp/restart-calls" \
+  || fail "runner-restart rerun did not pass -only-testing for the cut-off test"
+[[ $restart_out == *'::warning::Retrying UI tests after a simulator test-runner restart: AeroDJUITests/RailDLayoutTests/testOpenLandscapeCentredVoiceUnavailable'* ]] \
+  || fail "runner-restart warning was:
+$restart_out"
+
 echo "OK: UI launch-timeout retry script tests"

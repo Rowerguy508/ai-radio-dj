@@ -54,6 +54,22 @@ public struct SharedReviewStore: Sendable {
     /// `ProtectedFile.write`; tests swap it to prove a failed write after a verified mark still
     /// fails closed in `SharedInboxReview`. No behavior change.
     var writeFile: @Sendable (Data, URL) throws -> Void = { try ProtectedFile.write($0, to: $1) }
+    /// Test seams (#593, -Sentinel): the three steps `removeSavedChoices` takes in order. Production
+    /// removes the file, then overwrites it in place (open, truncate, write; no new file, no rename),
+    /// then writes the ignore marker. Tests swap each one to force it to fail. No behavior change.
+    var removeFile: @Sendable (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
+    var overwriteFile: @Sendable (Data, URL) throws -> Void = { data, url in
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+    }
+    var writeIgnoreMarker: @Sendable (URL) throws -> Void = { try ProtectedFile.write(Data(), to: $0) }
+    var removeIgnoreMarker: @Sendable (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
+    /// Sink for the codes-only lines below (`removalFailureMessage`). Default is the same public sink
+    /// the backup-exclusion line uses.
+    var removalLog: @Sendable (String) -> Void = SharedReviewStore.emitBackupExclusionFailure
 
     public init(file: URL, backupExclusion: any BackupExclusionMarking = FoundationBackupExclusion(),
                 backupExclusionLog: @escaping @Sendable (String) -> Void = SharedReviewStore.emitBackupExclusionFailure) {
@@ -83,8 +99,10 @@ public struct SharedReviewStore: Sendable {
         return ok
     }
 
-    /// Missing or unreadable state loads as empty (fails closed: pending).
+    /// Missing or unreadable state loads as empty (fails closed: pending). So does a file that
+    /// `removeSavedChoices` could neither remove nor empty (#593): see `isIgnoringFile`.
     public func load() -> [UUID: SharedReviewRecord] {
+        guard !isIgnoringFile else { return [:] }
         guard let decoded = decodedFile() else { return [:] }
         return Dictionary(uniqueKeysWithValues: decoded.compactMap { key, value in UUID(uuidString: key).map { ($0, value) } })
     }
@@ -102,15 +120,106 @@ public struct SharedReviewStore: Sendable {
         encoder.outputFormatting = .sortedKeys
         let keyed = Dictionary(uniqueKeysWithValues: records.map { ($0.key.uuidString, $0.value) })
         try writeFile(encoder.encode(keyed), file)
+        // The file now holds only what this save wrote, so the ignore state (#593) can end. If the
+        // marker can't be cleared this throws, the caller keeps its state, and the file stays ignored.
+        try clearIgnoreState()
     }
 
-    /// #426 (-Sentinel): removes the saved choices so every item loads as pending. Used when a
-    /// change that reduces exposure can't be saved privately. Writes nothing. Set-aside
-    /// `.unreadable` copies are never loaded and are left alone.
-    public func removeSavedChoices() throws {
-        guard FileManager.default.fileExists(atPath: file.path) else { return }
-        try FileManager.default.removeItem(at: file)
+    /// How `removeSavedChoices` left the file. All four mean the old approvals and reconfirms can
+    /// no longer be loaded in this process; the last one is weaker across a relaunch.
+    public enum SavedChoicesRemoval: Equatable, Sendable {
+        /// The file is gone.
+        case removed
+        /// The file could not be removed, but it was overwritten in place with an empty record set.
+        case overwritten
+        /// Neither worked. `load()` ignores the file, and a sidecar marker keeps it ignored after a relaunch.
+        case ignoredOnDisk
+        /// Neither worked and the marker could not be written either. `load()` ignores the file for the
+        /// rest of this process only; a relaunch would read it, so that is the floor this can promise.
+        case ignoredInMemoryOnly
     }
+
+    /// Codes-only lines (#593): which step failed, never a path, an id, an error text or any content.
+    /// 1 = remove, 2 = overwrite, 3 = ignore marker write, 4 = ignore marker clear.
+    public static func removalFailureMessage(code: Int) -> String {
+        "AeroDJ.review saved choices cleanup failed code=\(code)"
+    }
+
+    /// #426 (-Sentinel), #593: removes the saved choices so every item loads as pending, failing
+    /// closed at each step. Used when a change that reduces exposure can't be saved privately.
+    /// Writes no choices. Set-aside `.unreadable` copies are never loaded and are left alone.
+    ///
+    /// 1. Remove the file.
+    /// 2. If that fails, overwrite it in place with an empty record set (no ids, no decisions). The
+    ///    result is read back; anything but an empty set counts as a failure.
+    /// 3. If that fails too, ignore the file: `load()` returns empty while the ignore state is set,
+    ///    held in memory for this process and in a sidecar marker (`<file>.ignore`) for a relaunch.
+    ///    If the marker can't be written, the in-memory ignore is all there is, so a relaunch could
+    ///    read the old file. That is reported as `.ignoredInMemoryOnly`.
+    ///
+    /// The ignore state ends only after a later successful save or removal. Never throws: the caller
+    /// resets memory and tells the user either way.
+    @discardableResult
+    public func removeSavedChoices() -> SavedChoicesRemoval {
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            try? clearIgnoreState()
+            return .removed
+        }
+        do {
+            try removeFile(file)
+            try? clearIgnoreState()
+            return .removed
+        } catch { removalLog(Self.removalFailureMessage(code: 1)) }
+        do {
+            try overwriteFile(Data("{}".utf8), file)
+            guard let readBack = decodedFile(), readBack.isEmpty else { throw SharedReviewError.reviewChoicesResetUnverified }
+            try? clearIgnoreState()
+            return .overwritten
+        } catch { removalLog(Self.removalFailureMessage(code: 2)) }
+        Self.ignoredFiles.insert(ignoreKey)
+        do {
+            try writeIgnoreMarker(ignoreMarker)
+            return .ignoredOnDisk
+        } catch {
+            removalLog(Self.removalFailureMessage(code: 3))
+            return .ignoredInMemoryOnly
+        }
+    }
+
+    /// Sidecar next to the store; its presence (any content, none is written) means "ignore the file".
+    var ignoreMarker: URL { file.appendingPathExtension("ignore") }
+
+    /// True while an earlier `removeSavedChoices` could neither remove nor empty the file.
+    var isIgnoringFile: Bool {
+        Self.ignoredFiles.contains(ignoreKey) || FileManager.default.fileExists(atPath: ignoreMarker.path)
+    }
+
+    private var ignoreKey: String { file.standardizedFileURL.path }
+
+    /// Ends the ignore state. Throws, and leaves the state set, if the marker can't be removed.
+    private func clearIgnoreState() throws {
+        if FileManager.default.fileExists(atPath: ignoreMarker.path) {
+            do { try removeIgnoreMarker(ignoreMarker) } catch {
+                removalLog(Self.removalFailureMessage(code: 4))
+                throw error
+            }
+        }
+        Self.ignoredFiles.remove(ignoreKey)
+    }
+
+    /// Files ignored for the life of the process, shared by every store instance (the key is never logged).
+    private final class IgnoredFiles: @unchecked Sendable {
+        private let lock = NSLock()
+        private var keys: Set<String> = []
+        func insert(_ key: String) { lock.withLock { _ = keys.insert(key) } }
+        func remove(_ key: String) { lock.withLock { _ = keys.remove(key) } }
+        func contains(_ key: String) -> Bool { lock.withLock { keys.contains(key) } }
+        func removeAll() { lock.withLock { keys.removeAll() } }
+    }
+    private static let ignoredFiles = IgnoredFiles()
+
+    /// Test hook (#593): forgets the in-memory ignore state, as a relaunch would. The sidecar stays.
+    static func forgetInMemoryIgnoreForTesting() { ignoredFiles.removeAll() }
 
     private func decodedFile() -> [String: SharedReviewRecord]? {
         guard let data = try? Data(contentsOf: file) else { return nil }
