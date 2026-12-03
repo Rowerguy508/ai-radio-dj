@@ -330,6 +330,65 @@ final class BreakSessionFollowsLoadedQueueTests: XCTestCase {
         await session.stop()
     }
 
+    // MARK: Which loaded queue counts as the held one (Atlas's nit 3)
+
+    /// Held B, failed C that loaded nothing new, and MusicKit reporting `loadedIDs`.
+    private func heldThenFailed(held: [DJTrack], loadedIDs: [String]) async -> (DJBreakSession, [DJTrack]) {
+        let loaded = Loaded()
+        let session = await session(loaded: loaded)
+        let old = tracks("old", 6)
+        await session.queueStarted(old)
+        let gate = Gate()
+        hangNextSetup(session, gate)
+        await heldTap(session, held, loaded: loaded)
+        loaded.ids = loadedIDs
+        await failedTap(session, tracks("failed", 5), loaded: loaded, loadsFirst: false)
+        gate.release()
+        await waitUntilSettled(session)
+        return (session, old)
+    }
+
+    func testALoadedQueueThatDivergesAfterTheFirstSongIsNotTheHeldQueue() async {
+        let held = tracks("held", 4)
+        let (session, old) = await heldThenFailed(held: held, loadedIDs: ["held0", "other1", "held2", "held3"])
+        XCTAssertEqual(session.testQueueTrackIDs, old.map(\.id))
+        await session.stop()
+    }
+
+    func testALoadedQueueThatDivergesAtTheLastSongIsNotTheHeldQueue() async {
+        let held = tracks("held", 4)
+        let (session, old) = await heldThenFailed(held: held, loadedIDs: ["held0", "held1", "held2", "other3"])
+        XCTAssertEqual(session.testQueueTrackIDs, old.map(\.id))
+        await session.stop()
+    }
+
+    func testALoadedQueueShorterThanTheHeldQueueIsNotTheHeldQueue() async {
+        let held = tracks("held", 4)
+        let (session, old) = await heldThenFailed(held: held, loadedIDs: ["held0", "held1"])
+        XCTAssertEqual(session.testQueueTrackIDs, old.map(\.id))
+        await session.stop()
+    }
+
+    func testAnEmptyHeldQueueIsNeverReplayed() async {
+        let (session, old) = await heldThenFailed(held: [], loadedIDs: [])
+        XCTAssertEqual(session.testQueueTrackIDs, old.map(\.id))
+        let (session2, old2) = await heldThenFailed(held: [], loadedIDs: ["x0"])
+        XCTAssertEqual(session2.testQueueTrackIDs, old2.map(\.id))
+        await session.stop()
+        await session2.stop()
+    }
+
+    func testDuplicatedIdsMustMatchInOrderAndCount() async {
+        let x = DJTrack(id: "x", title: "X", artist: "A"), y = DJTrack(id: "y", title: "Y", artist: "A")
+        let held = [x, x, y]
+        let (session, old) = await heldThenFailed(held: held, loadedIDs: ["x", "y", "z"])
+        XCTAssertEqual(session.testQueueTrackIDs, old.map(\.id), "one x fewer is a different queue")
+        await session.stop()
+        let (session2, _) = await heldThenFailed(held: held, loadedIDs: ["x", "x", "y", "z"])
+        XCTAssertEqual(session2.testQueueTrackIDs, ["x", "x", "y"], "the held queue with a refill behind it")
+        await session2.stop()
+    }
+
     // MARK: Unchanged cases
 
     func testAPlainSingleFailedTapStillKeepsTheOldPlan() async {
