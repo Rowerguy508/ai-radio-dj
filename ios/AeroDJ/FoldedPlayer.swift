@@ -613,7 +613,7 @@ struct FoldedPlayer: View {
         var items = closedMoreItems
         items.ratingInMenu = false
         items.upNextCardVisible = true
-        return outerClosedRail(railTop: top, railTrailing: 0, items: items)
+        return outerClosedRail(railTop: top, railTrailing: 0, containerHeight: height, items: items)
             .frame(width: width, height: height, alignment: .top)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("folded.systemBar")
@@ -1426,7 +1426,11 @@ extension FoldedPlayer {
     /// The Duo landscape split slices (#574) draw this too, rail on the trailing side.
     private func foldedOuterBody(in size: CGSize, trailingUnsafeWidth: Double = 0) -> some View {
         let accessibilityText = typeSize.isAccessibilitySize
-        let railTop = CGFloat(DuoStationsLayout.railTopInset(trailingUnsafeWidth: trailingUnsafeWidth))
+        let closedSlots = RailDLayout.slots(hasCollapse: false, showsTransport: content.showsTransport,
+                                            showsScrubber: railScrubber != nil)
+        let railTop = CGFloat(DuoStationsLayout.railTopInset(trailingUnsafeWidth: trailingUnsafeWidth,
+                                                             containerHeight: Double(size.height),
+                                                             railMinHeight: RailDLayout.minimumHeight(closedSlots)))
         let railTrailing = CGFloat(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: trailingUnsafeWidth))
         // The art's width budget assumes the stock 8 pt rail inset. Centred in a status column the
         // inset is wider (14.5 pt at 73), so take the difference off, or a width-bound art card
@@ -1441,7 +1445,7 @@ extension FoldedPlayer {
             == .inFlowBelowNames
         return HStack(alignment: .top, spacing: 0) {
             outerColumn(artSide: art, djInFlow: djInFlow)
-            outerClosedRail(railTop: railTop, railTrailing: railTrailing)
+            outerClosedRail(railTop: railTop, railTrailing: railTrailing, containerHeight: size.height)
         }
         .frame(width: size.width, height: size.height)
         .accessibilityElement(children: .contain)
@@ -1454,7 +1458,11 @@ extension FoldedPlayer {
     /// and tucked under the status cluster (`DuoStationsLayout.railTopInset`, as the open Duo and
     /// the closed portrait). Only reached through `FoldedOuterLayout.usesOuterLandscape`.
     private func outerLandscapeBody(in size: CGSize, trailingUnsafeWidth: Double) -> some View {
-        let railTop = CGFloat(DuoStationsLayout.railTopInset(trailingUnsafeWidth: trailingUnsafeWidth))
+        let closedSlots = RailDLayout.slots(hasCollapse: false, showsTransport: content.showsTransport,
+                                            showsScrubber: railScrubber != nil)
+        let railTop = CGFloat(DuoStationsLayout.railTopInset(trailingUnsafeWidth: trailingUnsafeWidth,
+                                                             containerHeight: Double(size.height),
+                                                             railMinHeight: RailDLayout.minimumHeight(closedSlots)))
         let railTrailing = CGFloat(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: trailingUnsafeWidth))
         let railBlock = Double(railTrailing) + FoldedOuterLayout.closedRailWidth + FoldedOuterLayout.landscapeRailGutter
         let column = FoldedOuterLayout.landscapeColumnWidth(containerWidth: Double(size.width),
@@ -1483,7 +1491,8 @@ extension FoldedPlayer {
                 .frame(width: CGFloat(column))
                 .environment(\.foldedStarBesideTitle, true)
             outerLandscapePage(railGutter: CGFloat(FoldedOuterLayout.landscapeRailGutter))
-            outerClosedRail(railTop: railTop, railTrailing: railTrailing, items: items)
+            outerClosedRail(railTop: railTop, railTrailing: railTrailing, containerHeight: size.height,
+                            items: items)
         }
         .frame(width: size.width, height: size.height)
         .accessibilityElement(children: .contain)
@@ -1564,9 +1573,11 @@ extension FoldedPlayer {
     /// `railTop` is `DuoStationsLayout.railTopInset`: under the status cluster when the window
     /// has a trailing system column (#626), 8 pt otherwise.
     private func outerClosedRail(railTop: CGFloat, railTrailing: CGFloat,
+                                 containerHeight: CGFloat,
                                  items: FoldedClosedMoreItems? = nil) -> some View {
         let railInset = CGFloat(RailDLayout.closedVerticalInset)
         let usedItems = items ?? closedMoreItems
+        let railHeight = max(0, containerHeight - railTop - railInset)
         return ClosedVerticalRail(dj: dj, upNext: snapshot.upNext,
                                   transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
                                   showsTransport: content.showsTransport,
@@ -1576,7 +1587,8 @@ extension FoldedPlayer {
                                   skip: { await actions.skip() },
                                   onQueue: onQueue,
                                   scrubber: railScrubber,
-                                  announcesQueuedSong: !usedItems.upNextCardVisible) {
+                                  announcesQueuedSong: !usedItems.upNextCardVisible,
+                                  railHeight: railHeight) {
             // #537's ⋯ (Tune, the star, Connections) moves from the header to the rail top.
             if let moreMenu {
                 FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
@@ -1810,9 +1822,13 @@ private struct FoldedOuterHeader: View {
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 44, height: 44)
+                    .contentShape(Circle())
                     .foldedGlass(Circle(), role: .control)
             }
             .buttonStyle(.plain)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel("Back")
             .accessibilityIdentifier("folded.back")
             if !wraps {

@@ -61,6 +61,10 @@ extension StationCarouselArc {
     /// The vertical chrome around the arc row in `StationCarousel`: the outer 8 pt top padding,
     /// the row's 8 pt top, the edge drop plus 16 pt under it, and the outer 24 pt bottom.
     public static let rowVerticalChrome: Double = 8 + 8 + edgeDrop + 16 + 24
+    /// Extra room so a tilted neighbour (and XCUI's unclipped card frame) stays inside the
+    /// window. Without this, testCarouselOnTheClosedDuoSideways on iOS run 47051051027 saw a
+    /// card 9 pt past the 466 pt box. Only applied on the trailing-inset path.
+    public static let heightSafety: Double = 16
     /// The smallest card the height cap gives (the name stays legible, the art recognisable).
     public static let minHeightCappedCardWidth: Double = 160
 
@@ -72,7 +76,7 @@ extension StationCarouselArc {
                                  trailingSystemInset: Double) -> Double {
         let byWidth = widthOnlyCardWidth(containerWidth: containerWidth)
         guard trailingSystemInset > 0.5, containerHeight > 0 else { return byWidth }
-        let byHeight = containerHeight - rowVerticalChrome - cardHeightBeyondWidth
+        let byHeight = containerHeight - rowVerticalChrome - cardHeightBeyondWidth - heightSafety
         return min(byWidth, max(minHeightCappedCardWidth, byHeight))
     }
 }

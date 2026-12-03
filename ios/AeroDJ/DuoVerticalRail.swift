@@ -129,10 +129,19 @@ struct ClosedVerticalRail<More: View>: View {
     /// reads "Queue" and does not announce the next song twice. True (the default) keeps
     /// "Queue. Up next: …" on the iPhone and the closed portrait.
     var announcesQueuedSong = true
+    /// When set (the closed reskin and the open-Duo closed rail), the glass is this tall and
+    /// spacing tightens if the default stack would overflow. Nil keeps the previous
+    /// `maxHeight: .infinity` layout (the book-pose rail column).
+    var railHeight: CGFloat? = nil
     @ViewBuilder let more: () -> More
 
     var body: some View {
-        VStack(spacing: CGFloat(DuoRailLayout.spacing)) {
+        let slots = RailDLayout.slots(hasCollapse: false, showsTransport: showsTransport,
+                                      showsScrubber: scrubber != nil)
+        let metrics = railHeight.map { RailDLayout.stackMetrics(railHeight: Double($0), slots: slots) }
+            ?? RailDLayout.StackMetrics(spacing: DuoRailLayout.spacing,
+                                        capPadding: DuoRailLayout.verticalPadding)
+        let stack = VStack(spacing: CGFloat(metrics.spacing)) {
             more()
             if showsTransport {
                 DuoRailPlayPauseButton(transport: transport, startTimedOut: startTimedOut,
@@ -153,9 +162,15 @@ struct ClosedVerticalRail<More: View>: View {
             }
             DuoLiveDot(state: dj.state)
         }
-        .padding(.vertical, CGFloat(DuoRailLayout.verticalPadding))
+        .padding(.vertical, CGFloat(metrics.capPadding))
         .frame(width: CGFloat(FoldedOuterLayout.closedRailWidth))
-        .frame(maxHeight: .infinity)
+        Group {
+            if let railHeight {
+                stack.frame(height: railHeight, alignment: .top)
+            } else {
+                stack.frame(maxHeight: .infinity)
+            }
+        }
         .modifier(DuoRailGlass())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("folded.closedRail")

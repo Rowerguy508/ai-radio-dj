@@ -93,13 +93,44 @@ public enum RailDLayout {
     /// Height of everything in the scrubber element other than the track.
     public static var scrubberChrome: Double { 2 * (timeLabelHeight + timeGap) }
 
+    /// Tightest spacing and cap padding the rail may use when the window is shorter than the
+    /// default stack (the closed Duo turned sideways). Default spacing (10) and cap padding
+    /// (6) stay on every window the default stack already fits, including every iPhone size.
+    public static let compactSpacing: Double = 4
+    public static let compactCapPadding: Double = 2
+
     /// Height of the rail's stack with the track at zero length: plates, gaps, the scrubber's
     /// labels and the cap padding. A spacer (no scrubber) counts as its minimum.
     public static func fixedHeight(_ slots: [Slot]) -> Double {
+        fixedHeight(slots, spacing: spacing, capPadding: capPadding)
+    }
+
+    public static func fixedHeight(_ slots: [Slot], spacing: Double, capPadding: Double) -> Double {
         let plates = Double(slots.filter { $0 != .scrubber }.count) * controlSize
         let gaps = Double(max(0, slots.count - 1)) * spacing
         let scrubber = slots.contains(.scrubber) ? scrubberChrome : DuoRailLayout.spacerMinLength + spacing
         return plates + gaps + scrubber + capPadding * 2
+    }
+
+    /// Smallest height that holds every plate at 44 pt and a 44 pt track (or the spacer).
+    public static func minimumHeight(_ slots: [Slot]) -> Double {
+        guard slots.contains(.scrubber) else { return fixedHeight(slots) }
+        return fixedHeight(slots) + minTrackLength
+    }
+
+    /// Spacing and inner padding for a rail glass of `railHeight`. Defaults when that
+    /// height already fits; compact values otherwise, so a short window (466 pt) can
+    /// keep 44 pt plates and a 44 pt track instead of overflowing the container.
+    public struct StackMetrics: Equatable, Sendable {
+        public let spacing: Double
+        public let capPadding: Double
+    }
+
+    public static func stackMetrics(railHeight: Double, slots: [Slot]) -> StackMetrics {
+        let defaults = StackMetrics(spacing: spacing, capPadding: capPadding)
+        guard railHeight.isFinite, railHeight > 0 else { return defaults }
+        if fits(railHeight: railHeight, slots: slots) { return defaults }
+        return StackMetrics(spacing: compactSpacing, capPadding: compactCapPadding)
     }
 
     /// Track length left inside a rail glass of `railHeight`.

@@ -22,9 +22,12 @@ final class StationCarouselHeightCapTests: XCTestCase {
     func testClosedDuoSidewaysIsCappedByHeight() {
         // 466 pt window less the large title (about 96 pt): about 370 pt under it.
         let width = StationCarouselArc.cardWidth(containerWidth: 594, containerHeight: 370, trailingSystemInset: 84)
-        XCTAssertEqual(width, 370 - StationCarouselArc.rowVerticalChrome - StationCarouselArc.cardHeightBeyondWidth)
+        XCTAssertEqual(width, 370 - StationCarouselArc.rowVerticalChrome - StationCarouselArc.cardHeightBeyondWidth
+                       - StationCarouselArc.heightSafety)
         XCTAssertLessThan(width, StationCarouselArc.widthOnlyCardWidth(containerWidth: 594))
-        XCTAssertLessThanOrEqual(width + StationCarouselArc.cardHeightBeyondWidth + StationCarouselArc.rowVerticalChrome, 370)
+        XCTAssertLessThanOrEqual(width + StationCarouselArc.cardHeightBeyondWidth
+                                 + StationCarouselArc.rowVerticalChrome
+                                 + StationCarouselArc.heightSafety, 370)
     }
 
     func testHeightCapHasAFloor() {

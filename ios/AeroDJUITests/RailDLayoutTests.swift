@@ -38,8 +38,14 @@ final class RailDLayoutTests: XCTestCase {
     /// `closedLandscapeStatusColumnWidth`, the closed Duo turned sideways.
     private static let closedLandscape = CGSize(width: 678, height: 466)
     private static let closedLandscapeStatusColumn: CGFloat = 84
-    /// `DuoStationsLayout.statusColumnClearance`: the rail's top under the status cluster.
+    /// `DuoStationsLayout.statusColumnClearance`: the rail's top under the status cluster
+    /// on a tall window (closed portrait, the open Duo).
     private static let statusColumnClearance: CGFloat = 124
+    /// `DuoStationsLayout.minStatusClusterClearance`: on the 466 pt closed-landscape
+    /// window, 124 pt of top would overflow the rail (iOS run 47051051027), so the top
+    /// drops to just under the 12:58 / battery stand-in. The test was asserting 124 and
+    /// a full-size rail both inside the box; those cannot both hold on this window.
+    private static let closedLandscapeRailTop: CGFloat = 70
     /// `DuoUpNextTimeline.visibleRowLimit`.
     private static let upNextRowLimit = 3
 
@@ -132,9 +138,11 @@ final class RailDLayoutTests: XCTestCase {
         XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail), "rail \(rail) left the container \(box)")
         let columnMinX = box.maxX - Self.closedLandscapeStatusColumn
         XCTAssertGreaterThanOrEqual(rail.minX, columnMinX - 3, "rail \(rail) is not in the status column of \(box)")
-        // Tucked under the status cluster: the rail starts `statusColumnClearance` below the top.
-        XCTAssertGreaterThanOrEqual(rail.minY, box.minY + Self.statusColumnClearance - 4,
+        // Tucked under the clock/battery stand-in: `closedLandscapeRailTop` (70), not 124.
+        XCTAssertGreaterThanOrEqual(rail.minY, box.minY + Self.closedLandscapeRailTop - 4,
                                     "rail \(rail) is not under the status cluster")
+        XCTAssertLessThanOrEqual(rail.minY, box.minY + Self.closedLandscapeRailTop + 4,
+                                 "rail \(rail) started lower than the 70 pt cluster clearance")
         assertNoHorizontalBar(app)
         let back = app.buttons["folded.back"].firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 5), "Back in the header\n\(app.debugDescription)")
