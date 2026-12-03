@@ -328,8 +328,7 @@ struct DuoStationsHeaderActions {
 }
 
 enum DuoStationsStyle {
-    static let accent = Color(red: FoldedOuterLayout.playRingRed, green: FoldedOuterLayout.playRingGreen,
-                              blue: FoldedOuterLayout.playRingBlue)
+    static let accent = AeroDJPalette.teal
     static let onAccent = Color(red: 3 / 255, green: 35 / 255, blue: 30 / 255)
     static var radius: CGFloat { CGFloat(DuoStationsLayout.tileCornerRadius) }
     static let headerHeight: CGFloat = 52
