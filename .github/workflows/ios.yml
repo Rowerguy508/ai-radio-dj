@@ -976,7 +976,8 @@ jobs:
           exit ${STATUS:-0}
       - name: UI tests on iPad (open, two-zone Studio)
         # Hosted cap: see the iPhone UI step. -Atlas
-        timeout-minutes: ${{ runner.environment == 'self-hosted' && 25 || 70 }}
+        # Hosted 100: run 46713780904 attempt 4 lost ~48 min to SpringBoard animations-complete stalls. -Atlas
+        timeout-minutes: ${{ runner.environment == 'self-hosted' && 25 || 100 }}
         run: |
           # One simulator at a time: the iPhone stays booted after its steps, and a cold iPad
           # booted by xcodebuild mid-run made launches, terminations and accessibility
