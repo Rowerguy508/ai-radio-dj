@@ -209,7 +209,9 @@ public actor SharedInboxReview: ContextSource {
     /// exclusion can't be verified, the folder can't be created, an unreadable file can't be set
     /// aside, or the write itself fails), the review file is removed and every entry drops to
     /// pending, not reconfirmed, so a relaunch can't bring back an approval or a "Read it anyway"
-    /// the change revoked. If even the removal fails, that error is thrown; memory is still reset.
+    /// the change revoked. #593: if the removal fails, the store empties the file in place, and if
+    /// that fails too it ignores the file (`SharedReviewStore.removeSavedChoices`). Memory is reset
+    /// and `reviewChoicesResetUnverified` is thrown in every case.
     private func persistReducingExposure() throws {
         do {
             try persist()
@@ -218,7 +220,7 @@ public actor SharedInboxReview: ContextSource {
                 entries[i].decision = .pending
                 entries[i].isReconfirmed = false
             }
-            try store?.removeSavedChoices()
+            store?.removeSavedChoices()
             throw SharedReviewError.reviewChoicesResetUnverified
         }
     }
