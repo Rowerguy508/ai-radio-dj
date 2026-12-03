@@ -167,6 +167,68 @@ final class NextSongConfirmTimeoutAdvanceTests: XCTestCase {
         }
     }
 
+    // #727 nit 5 (Atlas): after a retry the run owns no attempt until the next start begins, so a
+    // late timeout for the old attempt is ignored and does not spend or finish anything.
+    func testTimeoutForTheOldAttemptAfterARetryIsIgnoredAndKeepsTheRun() {
+        var attempts = PlaybackAttempts()
+        var (run, a1) = run(count: 5, attempts: &attempts)
+        XCTAssertEqual(run.failed(.confirmTimedOut, attempt: a1, attemptIsCurrent: true, queueCount: 5),
+                       .retry(nextIndex: 2))
+        XCTAssertNil(run.attempt, "no attempt is owned between a retry and the next start")
+        XCTAssertEqual(run.failed(.confirmTimedOut, attempt: a1, attemptIsCurrent: true, queueCount: 5), .ignore)
+        XCTAssertEqual(run.retriesUsed, 1)
+        XCTAssertEqual(run.target, 2)
+        XCTAssertFalse(run.isFinished, "the ignored late timeout must not end the run")
+    }
+
+    // App wiring, Atlas nits 1-4 (source checks: these live in the app target).
+    private func musicSource() throws -> String {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: repoRoot.appendingPathComponent("AeroDJ/MusicKitService.swift"), encoding: .utf8)
+    }
+
+    private func body(of signature: String, in source: String) throws -> String {
+        let start = try XCTUnwrap(source.range(of: signature), "missing \(signature)")
+        let rest = source[start.upperBound...]
+        let end = rest.range(of: "\n    }\n")?.lowerBound ?? rest.endIndex
+        return String(rest[..<end])
+    }
+
+    /// Nit 1: the stalled song's break and talk-over do not survive the advance, as in `skip()`.
+    func testTheTimeoutAdvanceStopsTheStalledSongsBreakLikeSkip() throws {
+        let b = try body(of: "private func nextStartTimedOut(_ attempt: PlaybackAttemptID) -> Bool {", in: try musicSource())
+        let stop = try XCTUnwrap(b.range(of: "onBreakMustStop?(nil)"))
+        let skipped = try XCTUnwrap(b.range(of: "onSongSkipped?(failedIndex)"))
+        let send = try XCTUnwrap(b.range(of: "send(advance)"))
+        XCTAssertLessThan(stop.lowerBound, send.lowerBound)
+        XCTAssertLessThan(skipped.lowerBound, send.lowerBound)
+    }
+
+    /// Nit 2: a new attempt and a user pause cancel the next-start watch (not the shared cancel).
+    func testNewAttemptAndPauseCancelTheNextStartWatch() throws {
+        let src = try musicSource()
+        XCTAssertTrue(try body(of: "private func beginAttempt(userChangedQueue: Bool) -> PlaybackAttemptID {", in: src)
+            .contains("cancelNextStartConfirm()"))
+        XCTAssertTrue(try body(of: "    func pause() {", in: src).contains("cancelNextStartConfirm()"))
+        XCTAssertFalse(try body(of: "private func cancelPlaybackConfirmTimeout() {", in: src)
+            .contains("nextStartConfirmTask"), "applyStartFailure calls cancelPlaybackConfirmTimeout")
+    }
+
+    /// Nit 3: a DJ break leaves transport `.playing`, so the owed check also requires no break.
+    func testTheOwedCheckExcludesAnActiveBreak() throws {
+        let b = try body(of: "private func armNextStartConfirm(for attempt: PlaybackAttemptID", in: try musicSource())
+        XCTAssertTrue(b.contains("&& !self.isBreakActive"))
+    }
+
+    /// Nit 4: the retry carries the real fell-back-to-old-queue flag.
+    func testTheRetryCarriesTheRealFellBackFlag() throws {
+        let src = try musicSource()
+        XCTAssertFalse(src.contains("runNextStart(fellBackToOldQueue: false, resumingAfter: attempt)"))
+        XCTAssertTrue(src.contains("runNextStart(fellBackToOldQueue: fellBack, resumingAfter: attempt)"))
+    }
+
     // App wiring (source check: the watchdog and the loop live in the app target).
     func testAppRoutesTheWatchdogTimeoutThroughTheNextSongRun() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
