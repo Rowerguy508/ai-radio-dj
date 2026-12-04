@@ -57,13 +57,16 @@ jobs:
               - '.github/workflows/ios.yml'
             # app = ios minus ios/AeroDJCore/**: an AeroDJCore-only PR (Sources, Tests,
             # Package.swift under ios/AeroDJCore/) leaves it false and skips ONLY the Studio
-            # UI tests and screenshots, the unsigned device build and the Release archive.
-            # It still runs the simulator build, Duo UI, runtime-mode and both core-test jobs,
-            # because Core changes reach runtime behaviour. Anything else under ios/ (app
-            # targets, Studio, project.yml, scripts, Config, the top-level ios/ files) or an
-            # edit to this workflow makes it true, so a mixed PR runs everything as before.
+            # UI tests and screenshots and the unsigned device build. The Release archive
+            # stays on the ios filter (Orion: 4.9 min, and #551 showed Release-only breaks
+            # do happen). It still runs the simulator build, Duo UI, runtime-mode, the
+            # Release archive and both core-test jobs, because Core changes reach runtime
+            # behaviour. Anything else under ios/ (app targets, Studio, project.yml,
+            # scripts, Config, the top-level ios/ files) or an edit to this workflow makes
+            # it true, so a mixed PR runs everything as before.
             # Integration's pull_request run (PR #58, head integration/device-duo, base main)
-            # diffs against main, so it always has app=true and still runs these three. -Atlas
+            # diffs against main, so it always has app=true and still runs Studio and the
+            # device build. -Atlas
             app:
               - 'ios/*'
               - 'ios/!(AeroDJCore)/**'
@@ -567,7 +570,7 @@ jobs:
     # rule. No signing material, no secrets, no export and no upload. Always GitHub-hosted. -Echo
     name: Release archive (Xcode 27.2, unsigned)
     needs: changes
-    if: needs.changes.outputs.app == 'true'
+    if: needs.changes.outputs.ios == 'true'
     runs-on: xcode-27
     timeout-minutes: 60
     env:
