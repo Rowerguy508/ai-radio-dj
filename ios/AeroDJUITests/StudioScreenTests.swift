@@ -103,7 +103,7 @@ final class StudioScreenTests: XCTestCase {
         case "stationTapDuo", "duoWideReady", "duoWideEmpty", "duoWideSpeaking",
              "duoWideOnAir", "duoArrangement":
             ready = ["capture.duoContainer"]
-        case "duoLandscape", "duoLandscapeTune", "duoSidebar":
+        case "duoLandscape", "duoLandscapeSettings", "duoLandscapeTune", "duoSidebar":
             ready = ["capture.duoOpenContainer"]
         case "duoTent":
             ready = ["capture.tentContainer"]
