@@ -1508,9 +1508,6 @@ extension FoldedPlayer {
     private func outerLandscapeBody(in size: CGSize, trailingUnsafeWidth: Double) -> some View {
         let closedSlots = RailDLayout.slots(hasCollapse: false, showsTransport: content.showsTransport,
                                             showsScrubber: railScrubber != nil)
-        let railTop = CGFloat(DuoStationsLayout.railTopInset(trailingUnsafeWidth: trailingUnsafeWidth,
-                                                             containerHeight: Double(size.height),
-                                                             railMinHeight: RailDLayout.minimumHeight(closedSlots)))
         let railTrailing = CGFloat(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: trailingUnsafeWidth))
         let railBlock = Double(railTrailing) + FoldedOuterLayout.closedRailWidth + FoldedOuterLayout.landscapeRailGutter
         let column = FoldedOuterLayout.landscapeColumnWidth(containerWidth: Double(size.width),
@@ -1539,10 +1536,32 @@ extension FoldedPlayer {
                 .frame(width: CGFloat(column))
                 .environment(\.foldedStarBesideTitle, true)
             outerLandscapePage(railGutter: CGFloat(FoldedOuterLayout.landscapeRailGutter))
-            outerClosedRail(railTop: railTop, railTrailing: railTrailing, containerHeight: size.height,
-                            items: items)
+            // The rail's width stays here; the rail is drawn in the overlay below.
+            Color.clear
+                .frame(width: railTrailing + CGFloat(FoldedOuterLayout.closedRailWidth))
+                .accessibilityHidden(true)
         }
         .frame(width: size.width, height: size.height)
+        .overlay(alignment: .topTrailing) {
+            // #718 Studio run 47202432508 (-Nova, owner Q3, the 70 pt tuck): this reader starts
+            // under the transparent navigation bar (no items here: the header draws Back and the
+            // rail draws ⋯), about 64 pt below the window top on the 678 × 466 window. Measured
+            // from the reader, 70 put the rail 134 pt down with 324 pt of glass for a 368 pt
+            // stack, so it ran past the window. The rail alone reads the window's height (top
+            // safe area ignored): 70 pt under the window top, under the status cluster as on
+            // the open Duo, with 388 pt of glass (compact spacing fits). The column, the page and
+            // their hit areas do not move. iPhone never reaches this body (byte-identical).
+            GeometryReader { window in
+                let railTop = CGFloat(DuoStationsLayout.railTopInset(
+                    trailingUnsafeWidth: trailingUnsafeWidth,
+                    containerHeight: Double(window.size.height),
+                    railMinHeight: RailDLayout.minimumHeight(closedSlots)))
+                outerClosedRail(railTop: railTop, railTrailing: railTrailing,
+                                containerHeight: window.size.height, items: items)
+                    .frame(width: window.size.width, height: window.size.height, alignment: .topTrailing)
+            }
+            .ignoresSafeArea(.container, edges: .top)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("folded.outerLandscape")
     }
@@ -1876,7 +1895,13 @@ private struct FoldedOuterHeader: View {
             .buttonStyle(.plain)
             .frame(width: 44, height: 44)
             .contentShape(Circle())
-            .accessibilityElement(children: .ignore)
+            // #718 Studio run 47202432508 (-Nova): `.accessibilityElement(children: .ignore)` here
+            // wrapped the Button in an Other with no button trait (and the glyph still read
+            // "Go Down"), so VoiceOver had no "Back, button" and `app.buttons` missed it. One
+            // Button element, "Back", with this 44 pt frame and the same action. No pixel change.
+            .accessibilityRepresentation {
+                Button("Back", action: dismiss)
+            }
             .accessibilityLabel("Back")
             .accessibilityIdentifier("folded.back")
             if !wraps {
