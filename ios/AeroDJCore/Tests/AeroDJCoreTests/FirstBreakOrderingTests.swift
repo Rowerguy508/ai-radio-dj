@@ -45,7 +45,8 @@ final class FirstBreakOrderingTests: XCTestCase {
             reserve: { session.reserveQueueSetup() },
             play: play,
             scheduleBreakPrep: { session.beginQueueInBackground($0, queue, briefing: briefing, sources: sources) },
-            release: { session.releaseQueueSetup($0) })
+            release: { session.releaseQueueSetup($0) },
+            loadedButDeferred: { _ in false })
     }
 
     func testSongStartDuringPlayIsHeldForTheNewQueueNotTheOldOne() async throws {
@@ -73,7 +74,8 @@ final class FirstBreakOrderingTests: XCTestCase {
             reserve: { order.append("reserve"); return session.reserveQueueSetup() },
             play: { order.append(session.testQueueSetupPending ? "play(pending)" : "play(not pending)") },
             scheduleBreakPrep: { order.append("schedule"); return session.beginQueueInBackground($0, self.tracks("q", 3)) },
-            release: { _ in order.append("release") })
+            release: { _ in order.append("release") },
+            loadedButDeferred: { _ in false })
         XCTAssertEqual(order, ["reserve", "play(pending)", "schedule"])
         await session.stop()
     }
