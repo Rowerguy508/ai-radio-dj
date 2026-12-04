@@ -15,7 +15,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# Fast variables: the production values are 90 / 30 / 1 / 2.
+# Fast variables: the production values are 120 / 30 / 1 / 2.
 export DUO_LAUNCH_HANG_SECONDS=2
 export DUO_LAUNCH_KILL_GRACE_SECONDS=2
 export DUO_LAUNCH_MAX_RECOVERIES=1
@@ -170,6 +170,21 @@ echo 1 > "$tmp/state-two"
 DUO_LAUNCH_MAX_RECOVERIES=2 run_wd hang --state-file "$tmp/state-two"
 [[ $code -eq 65 ]] || fail "second allowed recovery exited $code"
 [[ $(cat "$tmp/state-two") -eq 2 ]] || fail "second recovery not counted"
+
+# 5c. The shipped bound is 120 s in the script default and in the Duo job (healthy launches seen: up
+#     to 106.1 s; hangs: 162.4 s and up), and the other two variables match the PR.
+# shellcheck disable=SC2016 # the script text is matched literally
+grep -qF 'HANG=${DUO_LAUNCH_HANG_SECONDS:-120}' "$WATCHDOG" || fail "script default for DUO_LAUNCH_HANG_SECONDS is not 120"
+# shellcheck disable=SC2016
+grep -qF 'GRACE=${DUO_LAUNCH_KILL_GRACE_SECONDS:-30}' "$WATCHDOG" || fail "script default grace is not 30"
+# shellcheck disable=SC2016
+grep -qF 'MAX_RECOVERIES=${DUO_LAUNCH_MAX_RECOVERIES:-1}' "$WATCHDOG" || fail "script default recoveries is not 1"
+WORKFLOW="$SCRIPT_DIR/../../.github/workflows/ios.yml"
+if [[ -f $WORKFLOW ]]; then
+  grep -qE '^ +DUO_LAUNCH_HANG_SECONDS: 120$' "$WORKFLOW" || fail "ios.yml does not set DUO_LAUNCH_HANG_SECONDS: 120"
+  grep -qE '^ +DUO_LAUNCH_KILL_GRACE_SECONDS: 30$' "$WORKFLOW" || fail "ios.yml does not set DUO_LAUNCH_KILL_GRACE_SECONDS: 30"
+  grep -qE '^ +DUO_LAUNCH_MAX_RECOVERIES: 1$' "$WORKFLOW" || fail "ios.yml does not set DUO_LAUNCH_MAX_RECOVERIES: 1"
+fi
 
 # 6. Bad variables fail loudly.
 set +e

@@ -12,8 +12,11 @@
 # This script runs one xcodebuild command and watches its output. A launch is "stuck" when the
 # last recorded step line ("t =  12.33s     Launch com.aerodj.app") is still the launch itself
 # DUO_LAUNCH_HANG_SECONDS after it appeared. A healthy launch leaves that step within 1 s (median)
-# or about 50 s (slowest in 24 stored job logs); the next step is "Setting up automation session",
-# "Wait for ... to idle" or "Tear Down". Then:
+# or 15 s (p99) in 52 stored job logs (6,497 launches); the next step is "Setting up automation
+# session", "Wait for ... to idle" or "Tear Down". Only 5 of them took over 60 s: 70.6 s and 106.1 s
+# went on to a healthy "Setting up automation session"; 162.4 s, 176.5 s and 188.5 s were hangs
+# (the last is #551 job 145145237779). 120 s sits 14 s above the slowest healthy launch and 42 s
+# below the fastest hang. Then:
 #   1. Recovery (up to DUO_LAUNCH_MAX_RECOVERIES times per job, counted in --state-file so the
 #      ui-launch-timeout-retry.sh rerun shares the count): print a ::warning:: and an
 #      AERODJ-LAUNCH-WATCHDOG marker line, and `simctl terminate` the app (bounded by perl alarm,
@@ -30,7 +33,7 @@
 #   ui-launch-watchdog.sh --udid UDID [--state-file FILE] -- command...
 #
 # Variables (environment; the Duo step sets them):
-#   DUO_LAUNCH_HANG_SECONDS         90   a launch step this old is stuck
+#   DUO_LAUNCH_HANG_SECONDS         120  a launch step this old is stuck
 #   DUO_LAUNCH_KILL_GRACE_SECONDS   30   wait this long after the kill before failing fast
 #   DUO_LAUNCH_MAX_RECOVERIES       1    app kills allowed per job (the "retry once")
 #   DUO_LAUNCH_POLL_SECONDS         2    how often the output is checked
@@ -39,7 +42,7 @@
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
-HANG=${DUO_LAUNCH_HANG_SECONDS:-90}
+HANG=${DUO_LAUNCH_HANG_SECONDS:-120}
 GRACE=${DUO_LAUNCH_KILL_GRACE_SECONDS:-30}
 MAX_RECOVERIES=${DUO_LAUNCH_MAX_RECOVERIES:-1}
 POLL=${DUO_LAUNCH_POLL_SECONDS:-2}
