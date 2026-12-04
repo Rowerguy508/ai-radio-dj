@@ -239,9 +239,7 @@ struct RailDStationHeader: View {
                 .font(.caption2.weight(.bold))
                 .tracking(1.2)
                 .textCase(.uppercase)
-                .foregroundStyle(Color(red: FoldedOuterLayout.playRingRed,
-                                       green: FoldedOuterLayout.playRingGreen,
-                                       blue: FoldedOuterLayout.playRingBlue))
+                .foregroundStyle(AeroDJPalette.teal)
             Text(name)
                 .font(.system(size: nameSize, weight: .heavy))
                 .foregroundStyle(.white)
