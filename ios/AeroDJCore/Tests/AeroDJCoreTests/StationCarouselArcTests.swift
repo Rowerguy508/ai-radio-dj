@@ -54,10 +54,16 @@ final class StationCarouselArcTests: XCTestCase {
     // MARK: Open Duo (build 51: cards under the trailing toolbar, diagonal line on the centred card)
 
     func testOpenDuoIsBothOrientationsAndNeverAnIPhone() {
-        XCTAssertTrue(StationCarouselLayout.isOpenDuo(containerWidth: 640, containerHeight: 820))
-        XCTAssertTrue(StationCarouselLayout.isOpenDuo(containerWidth: 820, containerHeight: 640))
+        let openDuo: [(Double, Double)] = [(640, 820), (820, 640), (951, 669), (669, 951)]
+        for (w, h) in openDuo {
+            XCTAssertTrue(StationCarouselLayout.isOpenDuo(containerWidth: w, containerHeight: h), "\(w) x \(h)")
+            XCTAssertTrue(StationCarouselLayout.clipsRow(containerWidth: w, containerHeight: h), "\(w) x \(h)")
+            XCTAssertEqual(StationCarouselLayout.isOpenDuo(containerWidth: w, containerHeight: h),
+                           FoldedColumnLayout.isOpenDuoWindow(containerWidth: w, containerHeight: h),
+                           "\(w) x \(h)")
+        }
         // 820 × 640 minus a 44 pt nav bar falls under landscapeDuoMinHeight (600). The
-        // toolbar-target gate must use the full window, not the split without the bar.
+        // column alone is not the open Duo; the window-or-column gate is tested below.
         XCTAssertFalse(StationCarouselLayout.isOpenDuo(containerWidth: 820, containerHeight: 640 - 44))
         let phones: [(Double, Double)] = [(320, 568), (375, 667), (390, 844), (393, 852), (402, 874),
                                           (430, 932), (440, 956), (568, 320), (667, 375), (844, 390),
@@ -66,7 +72,44 @@ final class StationCarouselArcTests: XCTestCase {
             XCTAssertFalse(StationCarouselLayout.isOpenDuo(containerWidth: w, containerHeight: h), "\(w) x \(h)")
             XCTAssertFalse(StationCarouselLayout.clipsRow(containerWidth: w, containerHeight: h), "\(w) x \(h)")
         }
-        XCTAssertTrue(StationCarouselLayout.clipsRow(containerWidth: 640, containerHeight: 820))
+    }
+
+    /// Echo (e744a32f): without `openDuoMaxSide`, iPad full-screen and Split View were true
+    /// and leaked the 44 pt / `.plain` toolbar and the row clip. Same sizes as
+    /// `FoldedColumnLayout.isOpenDuoWindow`.
+    func testOpenDuoIsFalseOnIPadFullScreenAndSplitView() {
+        let iPads: [(Double, Double)] = [
+            (820, 1180), (1180, 820), (1024, 1366), (1366, 1024),
+            (678, 1024), (1024, 678), (507, 1024), (1024, 507),
+        ]
+        for (w, h) in iPads {
+            XCTAssertFalse(StationCarouselLayout.isOpenDuo(containerWidth: w, containerHeight: h), "\(w) x \(h)")
+            XCTAssertFalse(StationCarouselLayout.clipsRow(containerWidth: w, containerHeight: h), "\(w) x \(h)")
+            XCTAssertEqual(StationCarouselLayout.isOpenDuo(containerWidth: w, containerHeight: h),
+                           FoldedColumnLayout.isOpenDuoWindow(containerWidth: w, containerHeight: h),
+                           "\(w) x \(h)")
+        }
+    }
+
+    /// Fry: a column that excludes the 44 pt nav bar is 820 × 596, under
+    /// `landscapeDuoMinHeight`. Feeding the 820 × 640 window keeps clip, snap and the
+    /// toolbar gate on. An iPad window stays false even if the column is shorter.
+    func testOpenDuoUsesWindowWhenColumnExcludesTheNavBar() {
+        let columnH = 640.0 - 44
+        XCTAssertFalse(StationCarouselLayout.isOpenDuo(containerWidth: 820, containerHeight: columnH))
+        XCTAssertFalse(StationCarouselLayout.clipsRow(containerWidth: 820, containerHeight: columnH))
+        XCTAssertTrue(StationCarouselLayout.isOpenDuo(columnWidth: 820, columnHeight: columnH,
+                                                      windowWidth: 820, windowHeight: 640))
+        XCTAssertTrue(StationCarouselLayout.clipsRow(columnWidth: 820, columnHeight: columnH,
+                                                     windowWidth: 820, windowHeight: 640))
+        // Portrait: a column under duoMinHeight (716) still matches the 640 × 820 window.
+        XCTAssertFalse(StationCarouselLayout.isOpenDuo(containerWidth: 640, containerHeight: 700))
+        XCTAssertTrue(StationCarouselLayout.isOpenDuo(columnWidth: 640, columnHeight: 700,
+                                                      windowWidth: 640, windowHeight: 820))
+        XCTAssertFalse(StationCarouselLayout.isOpenDuo(columnWidth: 820, columnHeight: 1180 - 44,
+                                                       windowWidth: 820, windowHeight: 1180))
+        XCTAssertFalse(StationCarouselLayout.clipsRow(columnWidth: 820, columnHeight: 1180 - 44,
+                                                      windowWidth: 820, windowHeight: 1180))
     }
 
     func testIPhoneCurveIsUnchanged() {

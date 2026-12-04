@@ -272,12 +272,11 @@ struct StationSplitRoot<Detail: View>: View {
     /// would never expand if it were the only reading. `windowSize` is the same
     /// full-window reading the open-Duo gate already uses.
     private var expandsToolbarTargets: Bool {
-        func isOpen(_ size: CGSize) -> Bool {
-            StationCarouselLayout.isOpenDuo(containerWidth: Double(size.width),
-                                            containerHeight: Double(size.height))
-        }
         // Prefer the full window; also honour a full-size column reading if it is one.
-        return isOpen(windowSize) || isOpen(columnSize)
+        StationCarouselLayout.isOpenDuo(columnWidth: Double(columnSize.width),
+                                        columnHeight: Double(columnSize.height),
+                                        windowWidth: Double(windowSize.width),
+                                        windowHeight: Double(windowSize.height))
     }
 
     /// Half is the adapting width where sidebar and detail cannot sit side by side.
@@ -613,7 +612,8 @@ struct StationSplitRoot<Detail: View>: View {
                     selection.wrappedValue = id
                 }
             } else {
-                StationCarousel(stations: stations, selectedID: selectedStationID) { id in
+                StationCarousel(stations: stations, selectedID: selectedStationID,
+                                windowSize: windowSize) { id in
                     selection.wrappedValue = id
                 }
             }

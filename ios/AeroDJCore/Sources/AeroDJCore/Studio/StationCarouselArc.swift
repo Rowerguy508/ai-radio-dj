@@ -64,15 +64,24 @@ public enum StationCarouselLayout {
     public static let rowTopPadding: Double = 8
     public static var rowBottomPadding: Double { StationCarouselArc.edgeDrop + 16 }
 
-    /// The open Duo, portrait (640 x 820) or turned sideways (820 x 640): the same rule as the
-    /// player's `.duoHorizontal`. Never an iPhone in either orientation (phones are under
-    /// `wideMinWidth` in portrait and at most 440 pt tall in landscape), never narrow Split View.
-    /// The size is the column including its safe areas and bars.
+    /// The open Duo, portrait (640 x 820) or turned sideways (820 x 640, 951 x 669): the same
+    /// rule as `FoldedColumnLayout.isOpenDuoWindow` (`.duoHorizontal` and no side longer than
+    /// `openDuoMaxSide`). Never an iPhone in either orientation (phones are under `wideMinWidth`
+    /// in portrait and at most 440 pt tall in landscape), never a full-screen iPad or iPad
+    /// Split View (those exceed `openDuoMaxSide` on the long side). The size is points of the
+    /// container, never a device check.
     public static func isOpenDuo(containerWidth: Double, containerHeight: Double) -> Bool {
-        guard containerWidth.isFinite, containerHeight.isFinite,
-              containerWidth > 0, containerHeight > 0 else { return false }
-        return FoldedColumnLayout.controlPlacement(containerWidth: containerWidth,
-                                                   containerHeight: containerHeight) == .duoHorizontal
+        FoldedColumnLayout.isOpenDuoWindow(containerWidth: containerWidth,
+                                           containerHeight: containerHeight)
+    }
+
+    /// Same gate as the toolbar-target expansion: prefer the window (safe areas and bars
+    /// included). A column reading that excludes the nav bar can be 820 × 596, under
+    /// `landscapeDuoMinHeight` (600), so it would miss the 820 × 640 window on its own.
+    public static func isOpenDuo(columnWidth: Double, columnHeight: Double,
+                                 windowWidth: Double, windowHeight: Double) -> Bool {
+        isOpenDuo(containerWidth: windowWidth, containerHeight: windowHeight)
+            || isOpenDuo(containerWidth: columnWidth, containerHeight: columnHeight)
     }
 
     /// On the open Duo the card row is clipped to its own frame, which ends at the safe area,
@@ -80,6 +89,13 @@ public enum StationCarouselLayout {
     /// iPhone keeps `scrollClipDisabled` with no clip, exactly as before.
     public static func clipsRow(containerWidth: Double, containerHeight: Double) -> Bool {
         isOpenDuo(containerWidth: containerWidth, containerHeight: containerHeight)
+    }
+
+    /// Window-or-column form, so clip and snap agree with the toolbar gate.
+    public static func clipsRow(columnWidth: Double, columnHeight: Double,
+                                windowWidth: Double, windowHeight: Double) -> Bool {
+        isOpenDuo(columnWidth: columnWidth, columnHeight: columnHeight,
+                  windowWidth: windowWidth, windowHeight: windowHeight)
     }
 
     /// Vertical extent of a card at `phase` in its slot's coordinates (slot top is 0), after

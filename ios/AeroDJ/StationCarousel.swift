@@ -16,6 +16,9 @@ struct StationCarousel: View {
     let selectedID: Station.ID?
     /// The existing selection path. Called only from a tap on a card.
     let onSelect: (Station.ID) -> Void
+    /// The window (safe areas and bars included), same reading the toolbar gate uses.
+    /// Zero when the caller has not measured it; the column size then decides alone.
+    var windowSize: CGSize = .zero
 
     /// The card nearest the centre. Focus only: changing it never selects.
     /// Scene storage, not `@State`: the compact/regular `if` destroys this view.
@@ -43,10 +46,13 @@ struct StationCarousel: View {
     }
 
     /// Build 51 (open Duo): clip the card row and snap the centred card. Every iPhone,
-    /// portrait or landscape, is false and draws exactly what it did.
+    /// portrait or landscape, and every full-screen iPad / iPad Split View, is false and
+    /// draws exactly what it did. Uses the window when the column excludes the nav bar.
     private var isOpenDuo: Bool {
-        StationCarouselLayout.isOpenDuo(containerWidth: Double(columnSize.width),
-                                        containerHeight: Double(columnSize.height))
+        StationCarouselLayout.isOpenDuo(columnWidth: Double(columnSize.width),
+                                        columnHeight: Double(columnSize.height),
+                                        windowWidth: Double(windowSize.width),
+                                        windowHeight: Double(windowSize.height))
     }
 
     var body: some View {
@@ -129,7 +135,8 @@ struct StationCarousel: View {
         // Open Duo only: end the row at its own frame (inside the safe area), so a tilted card
         // never draws or takes taps under the trailing Settings / Shared Items / + bar.
         .modifier(OpenDuoRowClip(enabled: StationCarouselLayout.clipsRow(
-            containerWidth: Double(columnSize.width), containerHeight: Double(columnSize.height))))
+            columnWidth: Double(columnSize.width), columnHeight: Double(columnSize.height),
+            windowWidth: Double(windowSize.width), windowHeight: Double(windowSize.height))))
         // On the scroll view itself: the split root puts `split.sidebar` on the whole column.
         .accessibilityIdentifier("stations.carousel")
         // Only when focus moves between cards, not when it is first set on appear.
