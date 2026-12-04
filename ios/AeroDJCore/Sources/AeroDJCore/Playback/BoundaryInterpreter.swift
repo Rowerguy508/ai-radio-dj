@@ -74,6 +74,12 @@ public struct BoundaryInterpreter: Sendable {
         detector.setSkipLoadInFlight(inFlight)
     }
 
+    /// #367 (-Fry): `startNextTrack`'s own `play()` returned for the next song. See
+    /// `PlaybackBoundaryDetector.noteNextTrackPlayReturned()`.
+    public mutating func noteNextTrackPlayReturned() {
+        detector.noteNextTrackPlayReturned()
+    }
+
     /// #444 (Atlas): a user skip resets the one-rewind-cut cap. See
     /// `PlaybackBoundaryDetector.noteUserSkip()`.
     public mutating func noteUserSkip() {
