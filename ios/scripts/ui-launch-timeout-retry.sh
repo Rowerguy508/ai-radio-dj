@@ -8,7 +8,10 @@
 # passed to -only-testing).
 # Also once: xcodebuild restarted the test runner mid-test and the only failing
 # tests are the ones it cut off, with no error reported for any test.
-# An assertion failure, or any other test failure, is not retried.
+# Also once: a test whose launch ui-launch-watchdog.sh found stuck and killed (its
+# AERODJ-LAUNCH-WATCHDOG marker line), whatever error launch() then reported.
+# An assertion failure, or any other test failure, is not retried; neither is a run the watchdog
+# gave up on (AERODJ-LAUNCH-WATCHDOG-FAILFAST).
 #
 #   ui-launch-timeout-retry.sh --udid UDID -- xcodebuild test-without-building ...
 #   ui-launch-timeout-retry.sh --decide path/to/xcodebuild.log
@@ -42,6 +45,10 @@ STALL_CRASH='The test runner crashed while preparing to run tests'
 STALL_FRAME='handleStalledWait'
 ALL_TESTS='ALL-TESTS'
 LAUNCH_STEP='Launch com.aerodj.app'
+# ios/scripts/ui-launch-watchdog.sh prints these while xcodebuild runs. KILLED names the test whose
+# launch was stuck 90 s and whose app it killed; FAILFAST means it stopped xcodebuild.
+WD_KILLED='AERODJ-LAUNCH-WATCHDOG: killed the app'
+WD_FAILFAST='AERODJ-LAUNCH-WATCHDOG-FAILFAST'
 
 usage() {
   echo "usage: ui-launch-timeout-retry.sh [--udid UDID] -- command..." >&2
@@ -58,7 +65,8 @@ usage() {
 decide() {
   awk -v launch="$LAUNCH_TIMEOUT" -v nopid="$NO_PID" -v bgassert="$BG_ASSERT" -v restart="$RESTART" \
     -v allow="$ALLOWANCE" -v launchstep="$LAUNCH_STEP" \
-    -v stallcrash="$STALL_CRASH" -v stallframe="$STALL_FRAME" -v alltests="$ALL_TESTS" '
+    -v stallcrash="$STALL_CRASH" -v stallframe="$STALL_FRAME" -v alltests="$ALL_TESTS" \
+    -v wdkilled="$WD_KILLED" -v wdfailfast="$WD_FAILFAST" '
     function testid(objc,    class, method, n, i, parts, target, rest) {
       class = objc
       sub(/ .*/, "", class)
@@ -80,7 +88,7 @@ decide() {
       n = split(class, parts, "[.]")
       return parts[n] "." method
     }
-    BEGIN { other = 0; timeouts = ""; failed = ""; restarted = 0; listing = 0; listed = ""; act = ""; curobjc = ""; nstarted = 0; stalled = 0 }
+    BEGIN { other = 0; wdtests = ""; timeouts = ""; failed = ""; restarted = 0; listing = 0; listed = ""; act = ""; curobjc = ""; nstarted = 0; stalled = 0 }
     {
       if (listing) {
         line = $0
@@ -104,6 +112,17 @@ decide() {
         curobjc = line
         act = ""
         nstarted++
+      }
+      # The watchdog gave up (launch still stuck after its kill, or stuck again after its one
+      # recovery): the simulator is shut down and xcodebuild was stopped. Never rerun.
+      if (index($0, wdfailfast)) { other = 1; next }
+      # The watchdog killed the app of the current test while its launch was stuck. Whatever launch()
+      # reports next, that test is a launch hang: retry it (once, like the other launch hangs). An
+      # assertion in any other test still blocks the retry through `failed`/`other`.
+      if (index($0, wdkilled) && curobjc != "") {
+        timeouts = timeouts testid(curobjc) "\n"
+        wdtests = wdtests testid(curobjc) "\n"
+        next
       }
       # The runner crash before any test: the crash wording and the frame, on one line.
       if (index($0, stallcrash) && index($0, stallframe)) { stalled = 1; next }
@@ -150,6 +169,10 @@ decide() {
         if ((index(msg, launch) || index(msg, nopid) || index(msg, bgassert)) && index(msg, "XCTAssert") == 0) {
           timeouts = timeouts testid(objc) "\n"
         } else if (index(msg, allow) && act == launchstep) {
+          timeouts = timeouts testid(objc) "\n"
+        } else if (index("\n" wdtests, "\n" testid(objc) "\n") && index(msg, "XCTAssert") == 0) {
+          # launch() of this test was stuck and the watchdog killed its app; any non-assertion
+          # error it reports now is the launch hang.
           timeouts = timeouts testid(objc) "\n"
         } else {
           other = 1

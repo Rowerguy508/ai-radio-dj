@@ -1326,6 +1326,13 @@ jobs:
           xcrun simctl erase "$DUO_UDID"
           xcrun simctl boot "$DUO_UDID"
           xcrun simctl bootstatus "$DUO_UDID" -b
+      - name: Launch watchdog and retry script tests (no simulator)
+        # Fake xcodebuild and simctl; a few seconds. Fails the job before the simulator is used
+        # if the watchdog or the retry classifier it relies on regress.
+        timeout-minutes: 5
+        run: |
+          ios/scripts/ui-launch-watchdog-test.sh
+          ios/scripts/ui-launch-timeout-retry-test.sh
       - name: Warm up the Duo's UI automation (result not counted)
         # One passing UI test on the freshly booted Duo, so XCTest's automation session and the
         # accessibility server are up before the counted run. Its result bundle is discarded and
@@ -1390,6 +1397,24 @@ jobs:
         #   other passing test took under 116 s.
         #   XCTest rounds the allowance up to whole minutes. ios/scripts/ui-launch-timeout-retry.sh
         #   retries a test that hits it only when its last recorded step is the launch, and only once.
+        #
+        # Launch watchdog (ios/scripts/ui-launch-watchdog.sh). XCUIApplication.launch() cannot be
+        # interrupted from Swift, so a launch that never gets a process ID sat out the whole 180 s
+        # allowance and then xcodebuild restarted the runner: #551 run 47362972559, job 145145237779,
+        # ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement, "does not have a
+        # process ID" at Terminate.swift:110, right after an 81 s warm-up. The retry script could not
+        # classify that shape (the restart cuts the test off before it prints "failed"), and #733's
+        # terminateAtTeardown() is never reached because the hang is inside the first launch().
+        # When the last recorded step is still "Launch com.aerodj.app" DUO_LAUNCH_HANG_SECONDS later,
+        # the watchdog kills the app on the Duo (simctl terminate, bounded like the warm-up one) so
+        # launch() fails as an ordinary test failure and the retry script reruns just that test once.
+        # If the launch is still stuck DUO_LAUNCH_KILL_GRACE_SECONDS after the kill, or hangs again
+        # once the DUO_LAUNCH_MAX_RECOVERIES kills are used up, it prints ::error::, shuts the
+        # simulator down, stops xcodebuild and exits 124 (not retried). Healthy runs are untouched.
+        env:
+          DUO_LAUNCH_HANG_SECONDS: 90
+          DUO_LAUNCH_KILL_GRACE_SECONDS: 30
+          DUO_LAUNCH_MAX_RECOVERIES: 1
         timeout-minutes: 100
         run: |
           set -euo pipefail
@@ -1403,7 +1428,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           xcrun simctl boot "$DUO_UDID" 2>/dev/null || true
           xcrun simctl bootstatus "$DUO_UDID" -b
+          # The watchdog's recovery count lives in this file, so the retry script's rerun shares it.
+          rm -f "$RUNNER_TEMP/duo-launch-watchdog.state"
           ios/scripts/ui-launch-timeout-retry.sh --udid "$DUO_UDID" -- \
+            ios/scripts/ui-launch-watchdog.sh --udid "$DUO_UDID" \
+            --state-file "$RUNNER_TEMP/duo-launch-watchdog.state" -- \
             env TEST_RUNNER_STUDIO_SCREENSHOT_DIR="$SHOTS" xcodebuild test-without-building \
             -project ios/AeroDJ.xcodeproj \
             -scheme AeroDJStudioUI \

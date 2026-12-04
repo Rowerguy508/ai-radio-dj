@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Tests for ui-launch-watchdog.sh with a fake xcodebuild and a fake simctl (no simulator).
+# The step lines are copied from the Duo UI counted run of #551, run 47362972559, job
+# 145145237779 (ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement: Launch at
+# t=0.19s, then 188 s with no further step line).
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+WATCHDOG="$SCRIPT_DIR/ui-launch-watchdog.sh"
+RETRY="$SCRIPT_DIR/ui-launch-timeout-retry.sh"
+TEST_ID='AeroDJUITests/ArrangementPaneTests/testAccessibilitySizeAtTheDuoIsNotTheArrangement'
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Fast variables: the production values are 90 / 30 / 1 / 2.
+export DUO_LAUNCH_HANG_SECONDS=2
+export DUO_LAUNCH_KILL_GRACE_SECONDS=2
+export DUO_LAUNCH_MAX_RECOVERIES=1
+export DUO_LAUNCH_POLL_SECONDS=0.2
+export DUO_LAUNCH_SIMCTL="$tmp/fake-simctl"
+
+cat > "$tmp/fake-simctl" << 'EOF2'
+#!/usr/bin/env bash
+echo "$*" >> "$SIM_CALLS"
+case $1 in
+  terminate) if [[ ${FAKE_UNBLOCK:-1} == 1 ]]; then : > "$KILLED"; fi ;;
+  spawn) echo "UIKitApplication:com.aerodj.app[0x1c2d][rb-legacy]	4321	-" ;;
+esac
+exit 0
+EOF2
+chmod +x "$tmp/fake-simctl"
+
+# MODES is a comma list, one entry per xcodebuild run (by line count of $COUNT): healthy, quiet,
+# hang (stuck launch; ends with the usual failure once the app is killed), stuck (never recovers).
+cat > "$tmp/fake-xcodebuild" << 'EOF2'
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "$@" >> "$CALLS"; echo "--" >> "$CALLS"
+echo x >> "$COUNT"
+n=$(( $(wc -l < "$COUNT") ))
+mode=$(echo "$MODES" | cut -d, -f"$n")
+T='AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement'
+echo "$$" > "$PIDFILE"
+echo "Test Suite 'ArrangementPaneTests' started at 2026-12-04 17:30:53.540."
+echo "Test Case '-[$T]' started."
+echo "    t =     0.04s Start Test at 2026-12-04 17:30:53.578"
+echo "    t =     0.17s Set Up"
+echo "    t =     0.19s Open com.aerodj.app"
+echo "    t =     0.19s     Launch com.aerodj.app"
+echo "2026-12-04 17:30:57.889 xcodebuild[11880:39997] [MT] IDELaunchParametersSnapshot: no debugger version"
+case $mode in
+  healthy)
+    sleep 1
+    echo "    t =     1.40s         Setting up automation session"
+    echo "    t =     1.60s Tear Down"
+    echo "Test Case '-[$T]' passed (1.700 seconds)."
+    exit 0 ;;
+  quiet)
+    # Launch took 1 s, then the automation session sat 3 s with nothing printed (the real
+    # "Wait for com.aerodj.app to idle" is quiet for about 60 s). Longer than the bound: no action.
+    sleep 1
+    echo "    t =     1.40s         Setting up automation session"
+    sleep 3
+    echo "    t =     4.50s         Wait for com.aerodj.app to idle"
+    echo "Test Case '-[$T]' passed (4.700 seconds)."
+    exit 0 ;;
+  hang|hangx)
+    for _ in $(seq 1 150); do [[ -e $KILLED ]] && break; sleep 0.2; done
+    [[ -e $KILLED ]] || exit 99
+    if [[ $mode == hangx ]]; then
+      # An error text none of the retry script's launch patterns know: only the watchdog marker makes it retryable.
+      echo "/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[$T] : Application 'com.aerodj.app' is not running (state 1)"
+    else
+      echo "/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[$T] : Application 'com.aerodj.app' does not have a process ID"
+    fi
+    echo "    t =     4.00s Tear Down"
+    echo "Test Case '-[$T]' failed (4.100 seconds)."
+    echo "Test Case '-[AeroDJUITests.ArrangementPaneTests testCompactCaptureDoesNotShowArrangementPanes]' passed (2.000 seconds)."
+    echo "Failing tests:"
+    echo "	ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement()"
+    echo "** TEST EXECUTE FAILED **"
+    exit 65 ;;
+  stuck)
+    sleep 300
+    exit 0 ;;
+esac
+EOF2
+chmod +x "$tmp/fake-xcodebuild"
+
+run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls in $tmp/sim
+  local modes=$1; shift
+  : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
+  set +e
+  out=$(env MODES="$modes" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" \
+    "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
+  code=$?
+  set -e
+}
+
+# 1. Healthy run: output passes through, status 0, the simulator is never touched.
+run_wd healthy
+[[ $code -eq 0 ]] || fail "healthy run exited $code"
+[[ $out == *"passed (1.700 seconds)"* ]] || fail "healthy output not passed through: $out"
+[[ ! -s $tmp/sim ]] || fail "healthy run touched the simulator: $(cat "$tmp/sim")"
+[[ $out != *WATCHDOG* ]] || fail "healthy run printed a watchdog line"
+
+# 2. A quiet automation-session / idle wait longer than the bound is not a hang (last step is not Launch).
+run_wd quiet
+[[ $code -eq 0 ]] || fail "quiet run exited $code"
+[[ ! -s $tmp/sim ]] || fail "quiet run touched the simulator: $(cat "$tmp/sim")"
+
+# 3. Stuck launch, killing the app unblocks it: one terminate, warning + marker, the test's own
+#    status (65) comes back, and the recovery is counted.
+run_wd hang --state-file "$tmp/state"
+[[ $code -eq 65 ]] || fail "recovered hang exited $code, want 65 (the command's own status)"
+[[ $(grep -c '^terminate FAKE-UDID com.aerodj.app$' "$tmp/sim") -eq 1 ]] || fail "expected one terminate: $(cat "$tmp/sim")"
+! grep -q '^shutdown' "$tmp/sim" || fail "recovered hang shut the simulator down"
+[[ $out == *'::warning::Duo UI launch watchdog: launch of com.aerodj.app stuck'* ]] || fail "no warning: $out"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG: killed the app after '*'s stuck in Launch (AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement)'* ]] || fail "no marker: $out"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG diag launchctl: UIKitApplication:com.aerodj.app'* ]] || fail "no launchctl diag line: $out"
+[[ $(cat "$tmp/state") -eq 1 ]] || fail "recovery was not counted in the state file"
+[[ $out != *'::error::'* ]] || fail "recovered hang printed ::error::"
+printf '%s\n' "$out" > "$tmp/hang.log"
+
+# 3b. The retry script classifies that log: only the killed test is rerun.
+ids=$("$RETRY" --decide "$tmp/hang.log") || fail "watchdog-killed launch was not retryable"
+[[ $ids == "$TEST_ID" ]] || fail "retry ids were: $ids"
+
+# 3c. An error text the retry script does not know is retryable only because of the marker, and
+#     only for the test the watchdog killed. Without the marker line it is not retried.
+run_wd hangx --state-file "$tmp/state-x"
+[[ $code -eq 65 ]] || fail "hangx exited $code"
+printf '%s\n' "$out" > "$tmp/hangx.log"
+ids=$("$RETRY" --decide "$tmp/hangx.log") || fail "marker did not make the unknown launch error retryable"
+[[ $ids == "$TEST_ID" ]] || fail "hangx retry ids were: $ids"
+grep -v 'AERODJ-LAUNCH-WATCHDOG' "$tmp/hangx.log" > "$tmp/hangx-nomarker.log"
+if "$RETRY" --decide "$tmp/hangx-nomarker.log" >/dev/null; then fail "unknown launch error was retried without the marker"; fi
+# The marker does not excuse a real assertion failure in another test.
+{ cat "$tmp/hangx.log"
+  echo "Test Case '-[AeroDJUITests.StudioScreenTests testOther]' started."
+  echo "/x/StudioScreenTests.swift:9: error: -[AeroDJUITests.StudioScreenTests testOther] : XCTAssertEqual failed: (\"1\") is not equal to (\"2\")"
+  echo "Test Case '-[AeroDJUITests.StudioScreenTests testOther]' failed (1.000 seconds)."
+} > "$tmp/hangx-assert.log"
+if "$RETRY" --decide "$tmp/hangx-assert.log" >/dev/null; then fail "marker excused an assertion failure in another test"; fi
+
+# 4. The kill does not help: fail fast after the grace, exit 124, ::error::, simulator shut down,
+#    xcodebuild really gone.
+run_wd stuck --state-file "$tmp/state-stuck"
+[[ $code -eq 124 ]] || fail "unrecoverable hang exited $code, want 124"
+[[ $out == *'::error::Duo UI launch watchdog: launch still stuck'* ]] || fail "no ::error::: $out"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "no failfast marker"
+grep -q '^terminate FAKE-UDID' "$tmp/sim" || fail "app was never killed first"
+grep -q '^shutdown FAKE-UDID' "$tmp/sim" || fail "simulator was not shut down"
+! kill -0 "$(cat "$tmp/pid")" 2>/dev/null || fail "fake xcodebuild is still running"
+printf '%s\n' "$out" > "$tmp/stuck.log"
+if "$RETRY" --decide "$tmp/stuck.log" >/dev/null; then fail "fail-fast log was retryable"; fi
+
+# 5. Hang again after the recovery was used (state already 1): no second kill, fail fast.
+echo 1 > "$tmp/state-used"
+run_wd stuck --state-file "$tmp/state-used"
+[[ $code -eq 124 ]] || fail "second hang exited $code, want 124"
+! grep -q '^terminate' "$tmp/sim" || fail "second hang killed the app again"
+[[ $out == *'::error::Duo UI launch watchdog: launch stuck '*' allowed recovery was already used'* ]] || fail "second-hang error was: $out"
+
+# 5b. DUO_LAUNCH_MAX_RECOVERIES=2 allows a second kill.
+echo 1 > "$tmp/state-two"
+DUO_LAUNCH_MAX_RECOVERIES=2 run_wd hang --state-file "$tmp/state-two"
+[[ $code -eq 65 ]] || fail "second allowed recovery exited $code"
+[[ $(cat "$tmp/state-two") -eq 2 ]] || fail "second recovery not counted"
+
+# 6. Bad variables fail loudly.
+set +e
+DUO_LAUNCH_HANG_SECONDS=abc "$WATCHDOG" --udid U -- true >/dev/null 2>&1; bad=$?
+"$WATCHDOG" -- true >/dev/null 2>&1; nousage=$?
+set -e
+[[ $bad -eq 2 && $nousage -eq 2 ]] || fail "usage errors exited $bad / $nousage"
+
+# 7. End to end through the retry script: the stuck launch is killed, only that test is rerun
+#    once (-only-testing), and the job ends green. State file shared by both runs.
+: > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state"
+set +e
+e2e=$(env MODES="hang,healthy" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" \
+  "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state" -- "$tmp/fake-xcodebuild" -scheme X)
+e2e_code=$?
+set -e
+[[ $e2e_code -eq 0 ]] || fail "end to end exited $e2e_code: $e2e"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "end to end ran xcodebuild $(wc -l < "$tmp/count") times, want 2"
+grep -qx -- "-only-testing:$TEST_ID" "$tmp/calls" || fail "rerun was not narrowed to the killed test"
+[[ $(grep -c -- '-only-testing' "$tmp/calls") -eq 1 ]] || fail "rerun narrowed to more than the killed test"
+[[ $e2e == *'::warning::Retrying UI tests after a simulator launch hang'* || $e2e == *'::warning::Retrying UI tests after'* ]] || fail "no retry warning: $e2e"
+
+# 7b. End to end, the hang repeats in the rerun: second hang fails fast, exit 124, not retried again.
+: > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state2"
+set +e
+e2e2=$(env MODES="hang,stuck" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" \
+  "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state2" -- "$tmp/fake-xcodebuild" -scheme X)
+e2e2_code=$?
+set -e
+[[ $e2e2_code -eq 124 ]] || fail "repeated hang exited $e2e2_code, want 124"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "repeated hang ran xcodebuild $(wc -l < "$tmp/count") times, want 2"
+[[ $e2e2 == *'::error::Duo UI launch watchdog'* ]] || fail "repeated hang printed no ::error::"
+! kill -0 "$(cat "$tmp/pid")" 2>/dev/null || fail "fake xcodebuild survived the second hang"
+
+echo "OK: UI launch watchdog script tests"
