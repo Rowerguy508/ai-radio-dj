@@ -56,6 +56,9 @@ final class StationCarouselArcTests: XCTestCase {
     func testOpenDuoIsBothOrientationsAndNeverAnIPhone() {
         XCTAssertTrue(StationCarouselLayout.isOpenDuo(containerWidth: 640, containerHeight: 820))
         XCTAssertTrue(StationCarouselLayout.isOpenDuo(containerWidth: 820, containerHeight: 640))
+        // 820 × 640 minus a 44 pt nav bar falls under landscapeDuoMinHeight (600). The
+        // toolbar-target gate must use the full window, not the split without the bar.
+        XCTAssertFalse(StationCarouselLayout.isOpenDuo(containerWidth: 820, containerHeight: 640 - 44))
         let phones: [(Double, Double)] = [(320, 568), (375, 667), (390, 844), (393, 852), (402, 874),
                                           (430, 932), (440, 956), (568, 320), (667, 375), (844, 390),
                                           (932, 430), (956, 440), (340, 760), (0, 0), (.nan, 820)]

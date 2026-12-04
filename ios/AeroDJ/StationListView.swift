@@ -265,9 +265,19 @@ struct StationSplitRoot<Detail: View>: View {
     /// Open Duo only: 44 pt toolbar targets on the compact path, where
     /// `SplitMinimumTarget` is otherwise off (`insets == nil`). Every iPhone is false,
     /// so the phone keeps the existing 36 pt system control and its snapshots.
+    ///
+    /// Prefers `windowSize` (the container including safe areas and bars). The
+    /// column reader can come back as the split without the nav bar, and
+    /// 640 − 44 is under `landscapeDuoMinHeight` (600), so the 820 × 640 capture
+    /// would never expand if it were the only reading. `windowSize` is the same
+    /// full-window reading the open-Duo gate already uses.
     private var expandsToolbarTargets: Bool {
-        StationCarouselLayout.isOpenDuo(containerWidth: Double(columnSize.width),
-                                        containerHeight: Double(columnSize.height))
+        func isOpen(_ size: CGSize) -> Bool {
+            StationCarouselLayout.isOpenDuo(containerWidth: Double(size.width),
+                                            containerHeight: Double(size.height))
+        }
+        // Prefer the full window; also honour a full-size column reading if it is one.
+        return isOpen(windowSize) || isOpen(columnSize)
     }
 
     /// Half is the adapting width where sidebar and detail cannot sit side by side.
@@ -430,11 +440,16 @@ struct StationSplitRoot<Detail: View>: View {
                         leading: .topBarLeading, trailing: .topBarTrailing)) {
                         Button(action: onOpenSettings) {
                             Label("Settings", systemImage: "gearshape")
+                                // On the Label too: XCUI reports this frame, not the Button's
+                                // (StudioScreenTests, iOS 26.5). The 44 pt box is around the
+                                // same glyph; neighbours stay put because the bar already
+                                // reserved a 44 pt slot around the 36 pt system control.
+                                .modifier(OpenDuoToolbarTarget(enabled: expandsToolbarTargets))
                         }
-                        // On the Button, not the Label: XCUI measures the button, and a
-                        // Label min-frame stays 36 pt inside a toolbar item (hosted #551).
                         .modifier(OpenDuoToolbarTarget(enabled: expandsToolbarTargets))
+                        .modifier(OpenDuoToolbarButtonStyle(enabled: expandsToolbarTargets))
                         .modifier(SplitMinimumTarget(enabled: insets != nil))
+                        .accessibilityLabel("Settings")
                         .accessibilityIdentifier("stations.settings")
                     }
                 }
@@ -446,8 +461,11 @@ struct StationSplitRoot<Detail: View>: View {
                             showSharedInbox = true
                         } label: {
                             Label("Shared Items", systemImage: "square.and.arrow.up")
+                                .modifier(OpenDuoToolbarTarget(enabled: expandsToolbarTargets))
                         }
                         .modifier(OpenDuoToolbarTarget(enabled: expandsToolbarTargets))
+                        .modifier(OpenDuoToolbarButtonStyle(enabled: expandsToolbarTargets))
+                        .accessibilityLabel("Shared Items")
                         // Identifier only (UI tests): no visual or VoiceOver change.
                         .accessibilityIdentifier("stations.sharedInbox")
                     }
