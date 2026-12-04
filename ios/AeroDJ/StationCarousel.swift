@@ -14,11 +14,13 @@ struct StationCarousel: View {
     let stations: [Station]
     /// The split root's selection. Drawn as a ring on that card and the `.isSelected` trait.
     let selectedID: Station.ID?
-    /// The existing selection path. Called only from a tap on a card.
-    let onSelect: (Station.ID) -> Void
     /// The window (safe areas and bars included), same reading the toolbar gate uses.
     /// Zero when the caller has not measured it; the column size then decides alone.
+    /// Declared before `onSelect` so a trailing-closure call can pass `windowSize:`
+    /// (Release archive 47353249959 failed when this property sat after the closure).
     var windowSize: CGSize = .zero
+    /// The existing selection path. Called only from a tap on a card.
+    let onSelect: (Station.ID) -> Void
 
     /// The card nearest the centre. Focus only: changing it never selects.
     /// Scene storage, not `@State`: the compact/regular `if` destroys this view.
