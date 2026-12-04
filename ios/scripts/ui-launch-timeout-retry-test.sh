@@ -105,6 +105,142 @@ set -e
 [[ $other_code -ne 0 ]] || fail "unclassified failure was retried: $other_ids"
 [[ -z $other_ids ]] || fail "unclassified failure printed retry ids: $other_ids"
 
+# Refs #654: launch() blocks inside XCTest for 130-260 s (runs 143208502048, 142282274705); the Duo
+# step caps each test at 180 s. A test that hits the allowance while its last recorded step is the
+# launch is retried, in either report shape. Step lines copied from run 142282274705 (with timestamps).
+cat > "$tmp/allow-line.log" << 'EOF'
+2026-12-01T07:56:56.3395890Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideStationsIsAGridOfTheCarouselCards]' started.
+2026-12-01T07:57:05.5398660Z     t =    12.33s Open com.aerodj.app
+2026-12-01T07:57:05.5400970Z     t =    12.33s     Launch com.aerodj.app
+2026-12-01T07:57:09.4820040Z 2026-12-01 07:57:08.750 xcodebuild[15294:49566] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-01T08:00:12.0000000Z Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideStationsIsAGridOfTheCarouselCards]' failed (180.100 seconds).
+2026-12-01T08:00:12.0000001Z Test exceeded the execution time allowance of 180 seconds.
+2026-12-01T08:00:30.0000000Z Test Case '-[AeroDJUITests.AppWideLayoutTests testNarrowSplitLibraryKeepsThePhoneList]' passed (17.000 seconds).
+EOF
+allow_line_ids=$("$RETRY" --decide "$tmp/allow-line.log") || fail "allowance timeout in launch (own line) should be retried"
+[[ $allow_line_ids == 'AeroDJUITests/AppWideLayoutTests/testDuoWideStationsIsAGridOfTheCarouselCards' ]] \
+  || fail "allowance (own line) retry ids were: $allow_line_ids"
+
+cat > "$tmp/allow-error.log" << 'EOF'
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' started.
+    t =     1.65s Open com.aerodj.app
+    t =     1.65s     Launch com.aerodj.app
+/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/AppWideLayoutTests.swift:1: error: -[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane] : Test exceeded the execution time allowance of 180 seconds
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' failed (180.200 seconds).
+EOF
+allow_error_ids=$("$RETRY" --decide "$tmp/allow-error.log") || fail "allowance timeout in launch (error: line) should be retried"
+[[ $allow_error_ids == 'AeroDJUITests/AppWideLayoutTests/testDuoLandscapeLibraryTwoPane' ]] \
+  || fail "allowance (error: line) retry ids were: $allow_error_ids"
+
+# xcodebuild restarts the runner after a timeout kill (#706's restart path); the allowance
+# timeout is still what gets retried, and only that test.
+{ cat "$tmp/allow-line.log"; echo "Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches."; } > "$tmp/allow-restart.log"
+allow_restart_ids=$("$RETRY" --decide "$tmp/allow-restart.log") || fail "allowance timeout plus runner restart should be retried"
+[[ $allow_restart_ids == 'AeroDJUITests/AppWideLayoutTests/testDuoWideStationsIsAGridOfTheCarouselCards' ]] \
+  || fail "allowance plus restart retry ids were: $allow_restart_ids"
+
+# The same timeout while the test was doing something else (a real hang) is not retried.
+cat > "$tmp/allow-hang.log" << 'EOF'
+Test Case '-[AeroDJUITests.StudioScreenTests testClosedStatesDark]' started.
+    t =     1.65s Open com.aerodj.app
+    t =     1.65s     Launch com.aerodj.app
+    t =     9.10s         Setting up automation session
+    t =    20.00s         Wait for com.aerodj.app to idle
+Test Case '-[AeroDJUITests.StudioScreenTests testClosedStatesDark]' failed (180.100 seconds).
+Test exceeded the execution time allowance of 180 seconds.
+EOF
+set +e
+allow_hang_ids=$("$RETRY" --decide "$tmp/allow-hang.log")
+allow_hang_code=$?
+set -e
+[[ $allow_hang_code -ne 0 && -z $allow_hang_ids ]] || fail "allowance timeout outside launch was retried: $allow_hang_ids"
+
+# A timeout with no recorded step at all is not retried either.
+cat > "$tmp/allow-nostep.log" << 'EOF'
+Test Case '-[AeroDJUITests.StudioScreenTests testClosedStatesDark]' failed (180.100 seconds).
+Test exceeded the execution time allowance of 180 seconds.
+EOF
+set +e
+allow_nostep_ids=$("$RETRY" --decide "$tmp/allow-nostep.log")
+allow_nostep_code=$?
+set -e
+[[ $allow_nostep_code -ne 0 && -z $allow_nostep_ids ]] || fail "allowance timeout with no step was retried: $allow_nostep_ids"
+
+# An allowance timeout next to an assertion failure is not retried.
+{ cat "$tmp/allow-line.log"; cat << 'EOF'
+/Users/runner/AppWideLayoutTests.swift:40: error: -[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom] : XCTAssertEqual failed: ("1") is not equal to ("2")
+Test Case '-[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom]' failed (9.000 seconds).
+EOF
+} > "$tmp/allow-assert.log"
+set +e
+allow_assert_ids=$("$RETRY" --decide "$tmp/allow-assert.log")
+allow_assert_code=$?
+set -e
+[[ $allow_assert_code -ne 0 && -z $allow_assert_ids ]] || fail "allowance timeout plus assertion was retried: $allow_assert_ids"
+
+# Refs #654, run 47073013001 / job 144137089986 (#722, Duo UI counted step): the runner crashed in
+# XCTWaiter handleStalledWait 415 s in, before any test started. Lines copied from the job log
+# (timestamps kept). The kAXErrorServerNotFound of that job was in the warm-up step, a separate
+# xcodebuild, so it is not in this log and is not a co-signal.
+cat > "$tmp/stall.log" << 'EOF'
+2026-12-03T13:35:37.5962870Z Command line invocation:
+2026-12-03T13:36:17.9845480Z Writing result bundle at path:
+2026-12-03T13:36:19.5366920Z 2026-12-03 13:36:19.534 xcodebuild[12196:41960] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-03T13:36:43.7412530Z 2026-12-03 13:36:42.949982+0000 AeroDJUITests-Runner[14051:47059] [Default] Running tests...
+2026-12-03T13:39:13.0014410Z 2026-12-03 13:39:12.889 xcodebuild[12196:41960] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-03T13:43:13.7142740Z 2026-12-03 13:43:13.695 xcodebuild[12196:41960] [MT] IDETestOperationsObserverDebug: 414.972 elapsed -- Testing started completed.
+2026-12-03T13:43:14.0684260Z 
+2026-12-03T13:43:14.0940480Z Testing failed:
+2026-12-03T13:43:14.0943770Z 	AeroDJUITests-Runner (14051) encountered an error (The test runner crashed while preparing to run tests: AeroDJUITests-Runner at -[XCTWaiter(StallHandling) handleStalledWait:])
+2026-12-03T13:43:14.1120820Z 
+2026-12-03T13:43:14.1418920Z ** TEST EXECUTE FAILED **
+EOF
+stall_ids=$("$RETRY" --decide "$tmp/stall.log") || fail "runner stall crash before any test should be retried"
+[[ $stall_ids == 'ALL-TESTS' ]] || fail "stall retry ids were: $stall_ids"
+
+# Tests started and one failed for real, then the same crash line: not retried.
+{ cat << 'EOF'
+Test Case '-[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom]' started.
+/Users/runner/StudioScreenTests.swift:72: error: -[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom] : XCTAssertLessThanOrEqual failed: ("678.5") is greater than ("436.0") - Zones do not overlap
+Test Case '-[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom]' failed (8.813 seconds).
+EOF
+cat "$tmp/stall.log"; } > "$tmp/stall-real-failure.log"
+set +e
+stall_real_ids=$("$RETRY" --decide "$tmp/stall-real-failure.log")
+stall_real_code=$?
+set -e
+[[ $stall_real_code -ne 0 && -z $stall_real_ids ]] || fail "stall crash after a real failure was retried: $stall_real_ids"
+
+# A test had started (and passed) before the crash: not this case.
+{ printf "Test Case '-[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom]' started.\nTest Case '-[AeroDJUITests.StudioScreenTests testOpenDuoIsTwoZoneControlRoom]' passed (8.813 seconds).\n"; cat "$tmp/stall.log"; } > "$tmp/stall-started.log"
+set +e
+stall_started_ids=$("$RETRY" --decide "$tmp/stall-started.log")
+stall_started_code=$?
+set -e
+[[ $stall_started_code -ne 0 && -z $stall_started_ids ]] || fail "stall crash after a test started was retried: $stall_started_ids"
+
+# handleStalledWait named without the runner-crash wording (a sampled stack in a failing run's
+# output), and 0 tests started: not retried.
+cat > "$tmp/stall-frame-only.log" << 'EOF'
+2026-12-03T13:36:43.7412530Z 2026-12-03 13:36:42.949982+0000 AeroDJUITests-Runner[14051:47059] [Default] Running tests...
+2026-12-03T13:41:00.0000000Z 0   AeroDJUITests-Runner   -[XCTWaiter(StallHandling) handleStalledWait:] + 120
+2026-12-03T13:43:14.0940480Z Testing failed:
+2026-12-03T13:43:14.1418920Z ** TEST EXECUTE FAILED **
+EOF
+set +e
+stall_frame_ids=$("$RETRY" --decide "$tmp/stall-frame-only.log")
+stall_frame_code=$?
+set -e
+[[ $stall_frame_code -ne 0 && -z $stall_frame_ids ]] || fail "handleStalledWait without the crash wording was retried: $stall_frame_ids"
+
+# The crash wording for some other frame, 0 tests started: not retried either.
+sed 's/handleStalledWait:/someOtherFrame:/' "$tmp/stall.log" > "$tmp/stall-other-frame.log"
+set +e
+stall_other_ids=$("$RETRY" --decide "$tmp/stall-other-frame.log")
+stall_other_code=$?
+set -e
+[[ $stall_other_code -ne 0 && -z $stall_other_ids ]] || fail "crash in another frame was retried: $stall_other_ids"
+
 cat > "$tmp/fake-xcodebuild" << 'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -113,6 +249,7 @@ echo >> "$CALLS"
 echo x >> "$COUNT"
 n=$(( $(wc -l < "$COUNT") ))
 if [[ ${MODE:-} == always ]]; then
+  mkdir -p "$BUNDLE"
   cat "$FIXTURE"
   exit 65
 fi
@@ -137,6 +274,10 @@ out=$("$RETRY" -- \
   || fail "missing retry warning:
 $out"
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "timeout run was not retried exactly once"
+# The first attempt's bundle is kept as NAME-attempt1.xcresult, not deleted, so the "tests
+# actually ran" guard can count it (the rerun's bundle only holds the retried tests).
+[[ -d "$tmp/phone-attempt1.xcresult" ]] || fail "first attempt's bundle was not kept as phone-attempt1.xcresult"
+[[ ! -e "$tmp/phone.xcresult" ]] || fail "first attempt's bundle is still in the way of the rerun"
 
 : > "$tmp/count"
 set +e
@@ -159,6 +300,7 @@ set -e
 [[ $always_run -eq 65 ]] || fail "second timeout exited $always_run"
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "launch timeout was retried more than once"
 [[ $always_out == *'::warning::'* ]] || fail "second-timeout run did not warn"
+[[ -d "$tmp/again-attempt1.xcresult" ]] || fail "second-timeout run lost the first attempt's bundle"
 
 # A missing pid is retried once, after a reboot, and the warning names the real cause.
 : > "$tmp/count"
@@ -174,6 +316,20 @@ set -e
   || fail "missing-pid warning was:
 $nopid_out"
 [[ $nopid_out != *'launch timeout'* ]] || fail "missing-pid warning still says launch timeout"
+
+# A launch hang that hit the allowance is retried once, and the warning names that cause.
+: > "$tmp/count"
+set +e
+allow_out=$("$RETRY" -- \
+  env MODE=always FIXTURE="$tmp/allow-line.log" COUNT="$tmp/count" CALLS="$tmp/calls" BUNDLE="$tmp/allow.xcresult" \
+  "$tmp/fake-xcodebuild" -resultBundlePath "$tmp/allow.xcresult")
+allow_run=$?
+set -e
+[[ $allow_run -eq 65 ]] || fail "allowance rerun exited $allow_run"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "allowance timeout was not retried exactly once"
+[[ $allow_out == *'launch hang past the test time allowance: AeroDJUITests/AppWideLayoutTests/testDuoWideStationsIsAGridOfTheCarouselCards'* ]] \
+  || fail "allowance warning was:
+$allow_out"
 
 # Shape from iOS run 46448926255 attempt 1 (#629, Duo UI): two no-PID launches,
 # then launch() got a pid but could not take a background assertion. GitHub
@@ -313,5 +469,42 @@ grep -qx -- '-only-testing:AeroDJUITests/RailDLayoutTests/testOpenLandscapeCentr
 [[ $restart_out == *'::warning::Retrying UI tests after a simulator test-runner restart: AeroDJUITests/RailDLayoutTests/testOpenLandscapeCentredVoiceUnavailable'* ]] \
   || fail "runner-restart warning was:
 $restart_out"
+
+# End to end: the stall crash reruns the whole command once (no -only-testing), after the reboot,
+# and the warning names the cause.
+cat > "$tmp/fake-stall-xcodebuild" << 'EOF'
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$@" >> "$CALLS"
+echo "--" >> "$CALLS"
+echo x >> "$COUNT"
+if [[ ${MODE:-} == always || $(wc -l < "$COUNT") -eq 1 ]]; then
+  mkdir -p "$BUNDLE"
+  cat "$FIXTURE"
+  exit 65
+fi
+exit 0
+EOF
+chmod +x "$tmp/fake-stall-xcodebuild"
+: > "$tmp/count"; : > "$tmp/stall-calls"
+stall_out=$("$RETRY" -- \
+  env FIXTURE="$tmp/stall.log" COUNT="$tmp/count" CALLS="$tmp/stall-calls" BUNDLE="$tmp/stall.xcresult" \
+  "$tmp/fake-stall-xcodebuild" -resultBundlePath "$tmp/stall.xcresult" CODE_SIGNING_ALLOWED=NO)
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "stall crash was not retried exactly once"
+! grep -q -- '-only-testing' "$tmp/stall-calls" || fail "stall rerun was narrowed with -only-testing"
+[[ -d "$tmp/stall-attempt1.xcresult" ]] || fail "stall run's first bundle was not kept"
+[[ $stall_out == *'::warning::Retrying UI tests after a simulator test-runner stall crash before any test started: all tests (none had started)'* ]] \
+  || fail "stall warning was:
+$stall_out"
+# A second crash is not retried again, and the original status comes back.
+: > "$tmp/count"
+set +e
+env MODE=always FIXTURE="$tmp/stall.log" COUNT="$tmp/count" CALLS="$tmp/stall-calls" BUNDLE="$tmp/stall2.xcresult" \
+  "$RETRY" -- env MODE=always FIXTURE="$tmp/stall.log" COUNT="$tmp/count" CALLS="$tmp/stall-calls" BUNDLE="$tmp/stall2.xcresult" \
+  "$tmp/fake-stall-xcodebuild" -resultBundlePath "$tmp/stall2.xcresult" >/dev/null 2>&1
+stall2_code=$?
+set -e
+[[ $stall2_code -eq 65 ]] || fail "second stall crash exited $stall2_code, want 65"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "stall crash was retried more than once"
 
 echo "OK: UI launch-timeout retry script tests"

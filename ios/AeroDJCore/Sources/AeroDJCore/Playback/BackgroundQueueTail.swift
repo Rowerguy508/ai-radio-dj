@@ -14,6 +14,8 @@ import Foundation
 ///   so MusicKit advances on its own if the app is suspended.
 /// - Only when the next song is not the queue's last: the last-song boundary is where the station
 ///   refill runs (`StationQueueFeed.queueForNextSong`), so that boundary keeps today's path.
+///   #304 (-Fry): in the background the app first appends the station's next songs there
+///   (`StationQueueFeed.takeForTailFill`, asked at most every `fillAskSeconds`), then asks again.
 /// - Before a break plays, the tail is trimmed back to one song, so a DJ line never talks over
 ///   the next song. Back in the foreground the tail is trimmed too.
 /// - When the player is found on the tail (the app woke, or the poll was alive at the end), the
@@ -52,7 +54,8 @@ public struct BackgroundQueueTail: Equatable, Sendable {
         case settling
         case boundaryWorkArmed
         case noNextSong
-        /// The next song is the queue's last: its boundary runs the station refill.
+        /// The next song is the queue's last: its boundary runs the station refill. The app may
+        /// append station songs (`mayAskForFill`) and ask again.
         case refillBoundary
     }
 
@@ -91,9 +94,22 @@ public struct BackgroundQueueTail: Equatable, Sendable {
     /// A poll gap longer than this means the app was suspended in between.
     public static let awakeGapSeconds: TimeInterval = 2.5
 
+    /// #304 R1 refill boundary (-Fry): at the boundary before the queue's last song the app asks the
+    /// station for songs to append (`StationQueueFeed.takeForTailFill`) before the tail can be
+    /// queued. While they are not ready, the 1 Hz background poll asks again only this often, so a
+    /// failed build is not refetched (and its keep not logged) every second.
+    public static let fillAskSeconds: TimeInterval = 15
+
+    private struct FillAsk: Equatable, Sendable {
+        let afterIndex: Int
+        let generation: Int
+        let uptime: TimeInterval
+    }
+
     public private(set) var phase: Phase = .foreground
     public private(set) var pending: Pending?
     private var lastSampleUptime: TimeInterval?
+    private var lastFillAsk: FillAsk?
 
     public init() {}
 
@@ -119,6 +135,18 @@ public struct BackgroundQueueTail: Equatable, Sendable {
         guard next < queueCount else { return .keepOneSong(.noNextSong) }
         guard next < queueCount - 1 else { return .keepOneSong(.refillBoundary) }
         return .queueNext(afterIndex: queueIndex, nextIndex: next)
+    }
+
+    /// #304 R1 refill boundary (-Fry): whether to ask the station for songs to append behind the queue
+    /// now (`widen` kept one song with `.refillBoundary`). True on the first ask for this boundary
+    /// of this queue, then again once `fillAskSeconds` have passed since the last ask.
+    public mutating func mayAskForFill(afterIndex: Int, generation: Int, uptime: TimeInterval) -> Bool {
+        if let last = lastFillAsk, last.afterIndex == afterIndex, last.generation == generation,
+           uptime - last.uptime < Self.fillAskSeconds {
+            return false
+        }
+        lastFillAsk = FillAsk(afterIndex: afterIndex, generation: generation, uptime: uptime)
+        return true
     }
 
     /// The tail was inserted into the player. Call before awaiting the insert, so a poll that
