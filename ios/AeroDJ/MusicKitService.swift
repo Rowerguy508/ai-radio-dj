@@ -92,6 +92,10 @@ final class MusicKitService: ObservableObject {
     /// next songs (`appendStationSongs`) when the Skip lands on the queue's last song or past it,
     /// so the Skip after it still has a next song. Nil, or nothing appended: today's path.
     var stationSongsBeforeSkip: (@MainActor (_ fromIndex: Int) -> Void)?
+    /// #304 R1 refill boundary (-Fry): in the background, song `playingIndex` plays and the next song
+    /// is the queue's last. The station player appends its next songs (`appendStationSongs`), so the
+    /// tail can be queued there too. Without it a suspended app stopped at that boundary.
+    var stationSongsBeforeTail: (@MainActor (_ playingIndex: Int) -> Void)?
     /// Station queue (-Atlas; flagged for Claude): a new queue replaced the old one (a tap or a station
     /// hand-off), so `StationQueuePlayer` knows which station the playing queue belongs to.
     var onQueueReplaced: (@MainActor () -> Void)?
@@ -1082,10 +1086,23 @@ final class MusicKitService: ObservableObject {
     private func queueNextSongIfAllowed(headPlaying: Bool, headPosition: TimeInterval?) {
         let index = queueIndex
         let loaded = loadedTarget.flatMap { $0.generation == attempts.queueGeneration ? $0.index : nil }
-        let decision = queueTail.widen(queueIndex: index, queueCount: queue.count,
-                                       loadedIndex: skipCoordinator.hasPendingSkipWork ? nil : loaded,
-                                       headPlaying: headPlaying, headPosition: headPosition,
-                                       boundaryWorkArmed: boundaryIsArmed(index))
+        let widen = {
+            self.queueTail.widen(queueIndex: index, queueCount: self.queue.count,
+                                 loadedIndex: self.skipCoordinator.hasPendingSkipWork ? nil : loaded,
+                                 headPlaying: headPlaying, headPosition: headPosition,
+                                 boundaryWorkArmed: self.boundaryIsArmed(index))
+        }
+        var decision = widen()
+        if decision == .keepOneSong(.refillBoundary),
+           queueTail.mayAskForFill(afterIndex: index, generation: attempts.queueGeneration,
+                                   uptime: ProcessInfo.processInfo.systemUptime) {
+            // #304 R1 refill boundary (-Fry): the station's next songs go behind the queue first, so
+            // the next song is no longer the last; then the tail policy is asked again. Nothing
+            // appended (not a station queue, not built yet): one song, as before.
+            let count = queue.count
+            stationSongsBeforeTail?(index)
+            if queue.count > count { decision = widen() }
+        }
         guard case let .queueNext(afterIndex, nextIndex) = decision else {
             if case let .keepOneSong(reason) = decision { noteQueueTailKept(index: index, reason: reason) }
             return
