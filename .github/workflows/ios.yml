@@ -15,16 +15,25 @@ on:
         description: "Capture the iOS 27 system vertical bars shots on an iPad iOS 27.2 simulator (#652)"
         type: boolean
         default: false
+      # Full run on the dispatched ref: every job the PR run has, with no path skipping. Started
+      # nightly by ios-nightly.yml on integration/device-duo (it cannot be a `schedule` here: a
+      # schedule only fires from the default branch's file and would check out main). -Atlas
+      full_run:
+        description: "Run the whole iOS workflow on the chosen ref, with no path skipping (nightly integration check)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   pull-requests: read # paths-filter lists PR files via the API
 
 # A new push to a PR branch cancels that branch's stale run. Pushes to main
-# are not cancelled mid-run. workflow_dispatch (the system bars capture) and schedule
-# (none here) keep their own group via github.ref and are not cancelled.
+# are not cancelled mid-run. workflow_dispatch (the system bars capture) keeps its own group via
+# github.ref and is not cancelled. A full_run dispatch (nightly integration check) has its own
+# group, which no PR or push run shares, and is never cancelled: a second dispatch queues behind
+# it instead of cancelling it. -Atlas
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (inputs.full_run == true && format('full-{0}', github.ref)) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # macOS jobs: the owner's self-hosted Mac (labels self-hosted, macOS, aerodj) runs only
@@ -38,17 +47,26 @@ concurrency:
 # SKTestSession Code=3 is fixed (#383 / #384). -Orion
 jobs:
   changes:
-    # Not on a dispatch: it would diff the dispatched ref against the default branch and
+    # Not on a plain dispatch: it would diff the dispatched ref against the default branch and
     # start every macOS job. The capture job does not need it. -Fry
-    if: github.event_name != 'workflow_dispatch'
+    # A full_run dispatch does run it, but skips the path filter (there is no PR diff) and forces
+    # every output to true, so every job runs. -Atlas
+    if: github.event_name != 'workflow_dispatch' || inputs.full_run == true
     runs-on: ubuntu-latest
     outputs:
-      ios: ${{ steps.filter.outputs.ios }}
-      core: ${{ steps.filter.outputs.core }}
+      ios: ${{ steps.filter.outputs.ios || steps.force.outputs.ios }}
+      core: ${{ steps.filter.outputs.core || steps.force.outputs.core }}
     steps:
       - uses: actions/checkout@v4
+      - name: Full run - no path filter, run everything
+        id: force
+        if: github.event_name == 'workflow_dispatch' && inputs.full_run == true
+        run: |
+          echo "ios=true" >> "$GITHUB_OUTPUT"
+          echo "core=true" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@v3
         id: filter
+        if: github.event_name != 'workflow_dispatch'
         with:
           filters: |
             ios:
