@@ -15,6 +15,9 @@ private struct WiringVoice: VoiceProvider {
 @MainActor
 final class LatinHostWiringTests: XCTestCase {
     private static let allStyles = Set(SpanishVoiceStyle.allCases)
+    /// A fixed wall clock, so the clock line ("Clock says 6:05" vs "just after 6:05") can't differ
+    /// between sessions built a few seconds apart on a slow runner.
+    private static let fixedNow = Date(timeIntervalSince1970: 1_780_000_000)
     private static let genreTags: [[String]] = [[], ["rock"]] + LatinGenre.allCases.map { [$0.rawValue] }
 
     private func session(_ config: StationConfiguration, styles: Set<SpanishVoiceStyle>?,
@@ -33,10 +36,10 @@ final class LatinHostWiringTests: XCTestCase {
         let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", cadence: config.cadence())
         if let styles {
             return (DJBreakSession(preparer: preparer, station: station, dj: DJPresentationStore(), seed: seed,
-                                   hour: { 14 }, spanishVoiceStyles: styles), station)
+                                   hour: { 14 }, now: { Self.fixedNow }, spanishVoiceStyles: styles), station)
         }
         return (DJBreakSession(preparer: preparer, station: station, dj: DJPresentationStore(), seed: seed,
-                               hour: { 14 }), station)
+                               hour: { 14 }, now: { Self.fixedNow }), station)
     }
 
     /// Every planned cue, in boundary order, as its boundary and text (cue ids are random UUIDs).
