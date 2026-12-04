@@ -61,6 +61,9 @@ public struct FactInterludeComposer: Sendable {
                 guard fact.isLive(at: airBy) else { counts.expired += 1; continue }
                 if weatherHouseStyle, case .weather(let w) = fact.payload {
                     // House style: fresh-only, and the first template in rotation that fits the cap.
+                    // `variant / 2` is the template rotation and is coupled to the order above: even
+                    // variants put weather first, so weather only ever sees even `variant`, and the
+                    // halving keeps successive weather breaks on successive templates.
                     switch WeatherHouseStyle.shortLine(w, fact: fact, airBy: airBy, variant: variant / 2,
                                                        capSeconds: maxExtraLineSeconds) {
                     case .line(let line): counts.kept += 1; return line

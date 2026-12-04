@@ -6,11 +6,22 @@ import XCTest
 
 private let t0 = Date(timeIntervalSince1970: 1_793_000_000)
 
-private func wx(_ condition: String, _ temp: Int, unit: TemperatureUnit = .fahrenheit, high: Int? = nil, low: Int? = nil,
-                rain: Int? = nil, observedAgo: TimeInterval = 60, expiresIn: TimeInterval = 20 * 60) -> BroadcastFact {
+/// Fixture condition text -> the WeatherKit code the provider would send with it. The sample
+/// texts ("light rain", "mostly sunny") are fixtures: WeatherKit's own descriptions are "Rain",
+/// "Mostly Clear" and so on, and the line group comes from the code, never the text.
+private let fixtureCodes = [
+    "clear": "clear", "mostly sunny": "mostlyClear", "sunny": "clear", "light rain": "rain", "heavy rain": "heavyRain",
+    "snow": "snow", "light snow": "snow", "windy": "windy", "thunderstorms": "thunderstorms",
+    "cloudy": "cloudy", "partly cloudy": "partlyCloudy",
+]
+
+private func wx(_ condition: String, _ temp: Int, code: String? = nil, unit: TemperatureUnit = .fahrenheit,
+                high: Int? = nil, low: Int? = nil, rain: Int? = nil, observedAgo: TimeInterval = 60,
+                expiresIn: TimeInterval = 20 * 60) -> BroadcastFact {
     BroadcastFact(kind: .weather,
                   payload: .weather(WeatherFact(condition: condition, temperature: temp, unit: unit, high: high, low: low,
-                                                precipitationChancePercent: rain)),
+                                                precipitationChancePercent: rain,
+                                                conditionCode: code ?? fixtureCodes[condition])),
                   observedAt: t0.addingTimeInterval(-observedAgo), expiresAt: t0.addingTimeInterval(expiresIn),
                   attribution: .appleWeather(legalURL: nil))
 }
@@ -35,22 +46,64 @@ final class WeatherHouseStyleTests: XCTestCase {
 
     // MARK: Template selection
 
-    func testBucketsComeFromTheConditionThenTheTemperature() {
-        func b(_ c: String, _ t: Int, _ u: TemperatureUnit = .fahrenheit) -> WeatherHouseStyle.Bucket {
-            WeatherHouseStyle.bucket(condition: c, temperature: t, unit: u)
+    func testBucketsComeFromTheConditionCodeThenTheTemperature() {
+        func b(_ c: String?, _ t: Int, _ u: TemperatureUnit = .fahrenheit) -> WeatherHouseStyle.Bucket {
+            WeatherHouseStyle.bucket(conditionCode: c, temperature: t, unit: u)
         }
-        XCTAssertEqual(b("scattered thunderstorms", 95), .severe)
+        XCTAssertEqual(b("scatteredThunderstorms", 95), .severe)
         XCTAssertEqual(b("flurries", 30), .snow)
-        XCTAssertEqual(b("wintry mix", 34), .snow)
-        XCTAssertEqual(b("heavy rain", 95), .rain, "precipitation beats temperature")
+        XCTAssertEqual(b("wintryMix", 34), .snow)
+        XCTAssertEqual(b("freezingRain", 31), .snow)
+        XCTAssertEqual(b("heavyRain", 95), .rain, "precipitation beats temperature")
         XCTAssertEqual(b("breezy", 70), .windy)
-        XCTAssertEqual(b("mostly clear", 91), .hot)
-        XCTAssertEqual(b("mostly clear", 89), .clear)
+        XCTAssertEqual(b("mostlyClear", 91), .hot)
+        XCTAssertEqual(b("mostlyClear", 89), .clear)
         XCTAssertEqual(b("cloudy", 32), .cold)
         XCTAssertEqual(b("cloudy", 33), .general)
-        XCTAssertEqual(b("sunny", 32, .celsius), .hot)
-        XCTAssertEqual(b("sunny", 0, .celsius), .cold)
+        XCTAssertEqual(b("clear", 32, .celsius), .hot)
+        XCTAssertEqual(b("clear", 0, .celsius), .cold)
         XCTAssertEqual(b("foggy", 50), .general)
+        XCTAssertEqual(b("hot", 60), .hot, "WeatherKit's own hot")
+        XCTAssertEqual(b("frigid", 60), .cold, "WeatherKit's own frigid")
+    }
+
+    func testEveryWeatherKitConditionHasAGroupAndTheCodesArePinned() {
+        // WeatherCondition's cases (Apple docs, iOS 16+). A new Apple case must be added on purpose.
+        let appleCases: Set<String> = [
+            "blowingDust", "clear", "cloudy", "foggy", "haze", "mostlyClear", "mostlyCloudy", "partlyCloudy", "smoky",
+            "breezy", "windy", "drizzle", "heavyRain", "isolatedThunderstorms", "rain", "sunShowers",
+            "scatteredThunderstorms", "strongStorms", "thunderstorms", "frigid", "hot", "flurries", "sleet", "snow",
+            "sunFlurries", "wintryMix", "blizzard", "blowingSnow", "freezingDrizzle", "freezingRain", "heavySnow",
+            "hail", "hurricane", "tropicalStorm",
+        ]
+        XCTAssertEqual(Set(WeatherHouseStyle.ConditionCode.allCases.map(\.rawValue)), appleCases)
+        let expected: [String: WeatherHouseStyle.Bucket] = [
+            "sleet": .snow, "hail": .severe, "blizzard": .severe, "drizzle": .rain, "sunShowers": .rain,
+            "blowingSnow": .snow, "heavySnow": .snow, "freezingDrizzle": .snow, "tropicalStorm": .severe,
+            "strongStorms": .severe, "sunFlurries": .snow, "windy": .windy,
+        ]
+        for (code, bucket) in expected {
+            XCTAssertEqual(WeatherHouseStyle.bucket(conditionCode: code, temperature: 60, unit: .fahrenheit), bucket, code)
+        }
+    }
+
+    func testTheSpokenTextNeverPicksTheGroup() {
+        // Word fragments ("ice", "wind", "shower") in free text, or an unknown or missing code: general.
+        for text in ["police report", "slice of sun", "window weather", "shower of ideas", "icy"] {
+            for code in [nil, "notACondition", ""] as [String?] {
+                XCTAssertEqual(WeatherHouseStyle.bucket(conditionCode: code, temperature: 60, unit: .fahrenheit), .general, "\(text)/\(code ?? "nil")")
+            }
+        }
+        var counts = FactCueCounts()
+        let fact = wx("heavy snow", 50, code: "partlyCloudy")
+        XCTAssertEqual(house.extraLine(from: [fact], airBy: t0, counts: &counts)?.text,
+                       "It's 50 degrees and heavy snow out there, per Apple Weather.", "the code decides: general, not snow")
+        XCTAssertEqual(WeatherHouseStyle.bucket(conditionCode: nil, temperature: 95, unit: .fahrenheit), .hot, "temperature still applies")
+    }
+
+    func testTheFlagIsTheSharedWeatherInterludesSwitch() {
+        XCTAssertEqual(WeatherHouseStyle.isEnabled, WeatherInterludes.isEnabled)
+        XCTAssertFalse(WeatherInterludes.isEnabled)
     }
 
     func testEachBucketSpeaksItsOwnTemplateAndCreditsAppleWeather() {

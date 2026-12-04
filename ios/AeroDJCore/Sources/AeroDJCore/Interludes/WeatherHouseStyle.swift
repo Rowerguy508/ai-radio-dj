@@ -13,7 +13,8 @@ import Foundation
 // Rules:
 // - Every spoken value is a validated WeatherKit field (`FactInterludeComposer.values`). The only
 //   words not from a field are template words: a mood bucket ("a hot one", "bundle up") is picked
-//   from the condition text and the temperature against fixed thresholds, never from a guess.
+//   from WeatherKit's condition code (an exact enum match) and the temperature against fixed
+//   thresholds, never from a guess.
 // - A fact older than `maxAge` at air time, or past its expiry, is stale: the line is skipped and
 //   counted (`FactCueCounts.expired`), never held for a later show. Missing fields: skipped and
 //   counted as `unavailable`. Over the cap: skipped and counted as `overCap`.
@@ -22,8 +23,9 @@ import Foundation
 // - Lines never name the listener's place.
 
 public enum WeatherHouseStyle {
-    /// The feature flag. Off until the owner OKs the spoken copy (PR body has samples).
-    public static let isEnabled = false
+    /// The shared flag, `WeatherInterludes.isEnabled` (off until the owner OKs the spoken copy;
+    /// the PR body has the samples). A passthrough, not a second switch.
+    public static var isEnabled: Bool { WeatherInterludes.isEnabled }
 
     /// A reading older than this at air time is not spoken, even if its expiry says it may be.
     /// Matches `WeatherKitWeatherProvider.maximumValidity`.
@@ -46,22 +48,50 @@ public enum WeatherHouseStyle {
         case severe, snow, rain, windy, hot, cold, clear, general
     }
 
+    /// Every case of WeatherKit's `WeatherCondition`, by its raw value (Apple docs, iOS 16+). The
+    /// raw value is stable and not localized, unlike `condition.description`. Core builds on Linux
+    /// without WeatherKit, so the codes are mirrored here and pinned by a test.
+    public enum ConditionCode: String, CaseIterable, Sendable {
+        case blowingDust, clear, cloudy, foggy, haze, mostlyClear, mostlyCloudy, partlyCloudy, smoky
+        case breezy, windy
+        case drizzle, heavyRain, isolatedThunderstorms, rain, sunShowers, scatteredThunderstorms,
+             strongStorms, thunderstorms
+        case frigid, hot
+        case flurries, sleet, snow, sunFlurries, wintryMix
+        case blizzard, blowingSnow, freezingDrizzle, freezingRain, heavySnow
+        case hail, hurricane, tropicalStorm
+
+        /// The line group a condition belongs to by itself. Nil: decided by the temperature
+        /// (hot and cold) and then the general or clear groups.
+        var bucket: Bucket? {
+            switch self {
+            case .isolatedThunderstorms, .scatteredThunderstorms, .strongStorms, .thunderstorms, .hail,
+                 .hurricane, .tropicalStorm, .blizzard: return .severe
+            case .flurries, .sleet, .snow, .sunFlurries, .wintryMix, .blowingSnow, .freezingDrizzle,
+                 .freezingRain, .heavySnow: return .snow
+            case .drizzle, .heavyRain, .rain, .sunShowers: return .rain
+            case .breezy, .windy: return .windy
+            case .hot: return .hot
+            case .frigid: return .cold
+            case .clear, .mostlyClear, .blowingDust, .cloudy, .foggy, .haze, .mostlyCloudy, .partlyCloudy, .smoky: return nil
+            }
+        }
+        var isClear: Bool { self == .clear || self == .mostlyClear }
+    }
+
     /// Hot at or above 90 F / 32 C, cold at or below 32 F / 0 C.
     public static func isHot(_ t: Int, _ unit: TemperatureUnit) -> Bool { unit == .celsius ? t >= 32 : t >= 90 }
     public static func isCold(_ t: Int, _ unit: TemperatureUnit) -> Bool { unit == .celsius ? t <= 0 : t <= 32 }
 
-    /// Precipitation and wind come from the condition text; hot and cold from the temperature.
-    public static func bucket(condition: String, temperature: Int, unit: TemperatureUnit) -> Bucket {
-        let c = condition.lowercased()
-        func has(_ words: [String]) -> Bool { words.contains { c.contains($0) } }
-        if has(["thunder", "hail", "hurricane", "tropical", "blizzard", "tornado"]) { return .severe }
-        if has(["snow", "flurr", "sleet", "wintry", "freezing", "ice", "icy"]) { return .snow }
-        if has(["rain", "drizzle", "shower"]) { return .rain }
-        if has(["wind", "breez", "blustery"]) { return .windy }
+    /// The group comes from WeatherKit's condition code (an exact enum match, never a word in the
+    /// spoken text). A code with no group of its own falls to the temperature (hot, cold), then
+    /// clear, then general. A nil or unknown code is general (or hot or cold by temperature).
+    public static func bucket(conditionCode: String?, temperature: Int, unit: TemperatureUnit) -> Bucket {
+        let code = conditionCode.flatMap(ConditionCode.init(rawValue:))
+        if let own = code?.bucket { return own }
         if isHot(temperature, unit) { return .hot }
         if isCold(temperature, unit) { return .cold }
-        if has(["clear", "sunny"]) { return .clear }
-        return .general
+        return code?.isClear == true ? .clear : .general
     }
 
     // MARK: - Templates (fact fields only; every line names {source})
@@ -179,7 +209,7 @@ public enum WeatherHouseStyle {
         guard isFresh(fact, airBy: airBy) else { return .stale }
         let v = FactInterludeComposer.values(w, credit: fact.attribution)
         guard let t = v[.temperature].flatMap(Int.init), v[.condition] != nil, v[.source] != nil else { return .missingData }
-        let pool = short[bucket(condition: w.condition, temperature: t, unit: w.unit)] ?? short[.general]!
+        let pool = short[bucket(conditionCode: w.conditionCode, temperature: t, unit: w.unit)] ?? short[.general]!
         var filledAny = false
         for i in 0..<pool.count {
             guard let (text, fields) = FactLineTemplates.fill(singular(pool[(abs(variant) + i) % pool.count], v), v) else { continue }
@@ -207,7 +237,7 @@ public enum WeatherHouseStyle {
             text += " " + rain
             used += rainFields
         }
-        if let close = closing[bucket(condition: w.condition, temperature: t, unit: w.unit)],
+        if let close = closing[bucket(conditionCode: w.conditionCode, temperature: t, unit: w.unit)],
            estimatedSeconds(text + " " + close) <= capSeconds {
             text += " " + close
         }
