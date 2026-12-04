@@ -161,6 +161,18 @@ final class StationQueuePlayer {
                                                      sameSong: { $0.id == $1.id }) else { return }
             _ = self.appendStationSongs(tracks, after: first)
         }
+        // #304 R1 refill boundary (-Fry): in the background the player queues the next song behind
+        // the playing one, except before the queue's last song, where the refill needs the app
+        // awake. There the station's songs are appended first, like the #367 Skip fill (same
+        // owner check, same append, so the DJ session plans their breaks).
+        music.stationSongsBeforeTail = { [weak self] playingIndex in
+            guard let self, self.stationOwnsQueue, let first = self.music.queue.first,
+                  let tracks = self.feed.takeForTailFill(playing: playingIndex, in: self.music.queue,
+                                                         active: self.station.active,
+                                                         playbackMayStart: self.music.mayAutoResume,
+                                                         sameSong: { $0.id == $1.id }) else { return }
+            _ = self.appendStationSongs(tracks, after: first)
+        }
         music.stationQueueForIdlePlay = { [weak self] in
             guard let self, let tracks = self.feed.takeForIdleStart(active: self.station.active) else { return nil }
             return { await self.play(tracks, .idlePlayStart) }
@@ -361,12 +373,14 @@ final class StationQueuePlayer {
                                                        briefing: offer.briefing, sources: offer.sources,
                                                        stationName: stationRef?.name, stationID: stationID)
             },
-            release: { djSession.releaseQueueSetup($0) })
+            release: { djSession.releaseQueueSetup($0) },
+            // #145: a held start keeps the new queue's DJ breaks (the catch below counts it as started).
+            loadedButDeferred: LoadedButDeferredStart.isLoadedButDeferred)
             lastStartedStationKey = StationQueueKey(committed)
             return .started
         } catch MusicKitError.superseded {
             return .superseded
-        } catch let MusicKitError.playbackFailed(message) where message == PlaybackFailureCopy.message(for: .onHold) {
+        } catch LoadedButDeferredStart.onHold {
             lastStartedStationKey = StationQueueKey(committed)
             return .started
         } catch {

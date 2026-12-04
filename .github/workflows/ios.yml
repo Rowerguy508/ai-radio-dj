@@ -919,7 +919,8 @@ jobs:
           exit ${STATUS:-0}
       - name: UI tests on iPad (open, two-zone Studio)
         # Hosted cap: see the iPhone UI step. -Atlas
-        timeout-minutes: ${{ runner.environment == 'self-hosted' && 25 || 70 }}
+        # Hosted 100: run 46713780904 attempt 4 lost ~48 min to SpringBoard animations-complete stalls. -Atlas
+        timeout-minutes: ${{ runner.environment == 'self-hosted' && 25 || 100 }}
         run: |
           # One simulator at a time: the iPhone stays booted after its steps, and a cold iPad
           # booted by xcodebuild mid-run made launches, terminations and accessibility
@@ -976,9 +977,17 @@ jobs:
           ls "$SHOTS" | grep -q '^duo-tent_' || { echo "missing duo-tent screenshot"; exit 1; }
           # Mockup D: the full trailing rail with the vertical song-position bar, one shot per
           # frame of the mock (RailDLayoutTests), required as in #551's pattern. -Nova
-          for shot in rail-d-iphone rail-d-duo-closed rail-d-duo-open-portrait rail-d-duo-open-portrait-sidebar \
+          for shot in rail-d-iphone rail-d-duo-closed rail-d-duo-closed-status-column \
+                      rail-d-duo-closed-status-column-ax5 rail-d-duo-closed-status-column-ax3 \
+                      rail-d-duo-open-portrait rail-d-duo-open-portrait-sidebar \
                       rail-d-duo-open-landscape-spread rail-d-duo-open-landscape-centred \
                       rail-d-duo-open-landscape-sidebar; do
+            ls "$SHOTS" | grep -q "^${shot}_" || { echo "missing $shot screenshot"; exit 1; }
+          done
+          # #460: the open Duo with the rail collapsed keeps Rail D on the right, upright,
+          # sideways and with the Stations sidebar (RailDLayoutTests). -Nova
+          for shot in rail-d-duo-open-portrait-collapsed rail-d-duo-open-landscape-collapsed \
+                      rail-d-duo-open-landscape-sidebar-collapsed; do
             ls "$SHOTS" | grep -q "^${shot}_" || { echo "missing $shot screenshot"; exit 1; }
           done
           # Open-Duo Stations (owner, 2026-11-17): the three designs in the book pose and upright,
@@ -1265,13 +1274,19 @@ jobs:
         # accessibility server are up before the counted run. Its result bundle is discarded and
         # a failure here only warns: every test, this one included, runs again in the next step,
         # which is the one that decides the job. -Atlas
+        #
+        # perl's alarm caps xcodebuild at 12 min, inside the 15 min step timeout, so a hung
+        # teardown (run 46309458561: the app took 84 s to terminate, then Tear Down hung about
+        # 5 min) ends in the warning below instead of failing the job. The test itself gets
+        # 240 s; it passes in well under that. -Fry
         timeout-minutes: 15
         run: |
           set -uo pipefail
-          if ! xcodebuild test-without-building \
+          if ! perl -e 'alarm shift; exec @ARGV' 720 \
+            xcodebuild test-without-building \
             -project ios/AeroDJ.xcodeproj \
             -scheme AeroDJStudioUI \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 600 \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
             -destination "id=$DUO_UDID" \
             -derivedDataPath "$DERIVED_DATA" \
             -resultBundlePath "$RUNNER_TEMP/duo-ui-warmup.xcresult" \
@@ -1279,6 +1294,10 @@ jobs:
             CODE_SIGNING_ALLOWED=NO; then
             echo "::warning::Duo UI warm-up test failed; the counted run below still runs every test."
           fi
+          # If the alarm killed xcodebuild, the app may still be running on the Duo. Stop it
+          # (bounded, best effort) so the counted step starts from a clean launch. -Fry
+          perl -e 'alarm shift; exec @ARGV' 60 \
+            xcrun simctl terminate "$DUO_UDID" com.aerodj.app >/dev/null 2>&1 || true
           rm -rf "$RUNNER_TEMP/duo-ui-warmup.xcresult"
       - name: Run AeroDJStudioUI on iPhone Duo
         # One pass of the existing UI suite. Per-test allowance matches the Studio UI job
@@ -1299,6 +1318,21 @@ jobs:
         #   layout.compact (860 x 610 frame) instead of layout.studio, because the probe
         #   (StudioCapture.swift) is sized for an iPhone window's safe area. Fixing that is a
         #   capture-harness change, not a workflow change.
+        # - All of AppWideLayoutTests (#654). Its containers are 640 x 820, 820 x 640 and 340 x 760
+        #   and each test XCTSkips when the window is smaller; the iPhone Duo window is 466 x 678,
+        #   so they skip here (every one that got as far as its window check skipped in run
+        #   46807292334). They were the first launches after the simulator boot and the main victims
+        #   of the launch flake (kAXErrorServerNotFound, no process ID), each costing 130-260 s to
+        #   fail a test that would have skipped. The iPad step of the Studio UI job still runs
+        #   the class.
+        # - Per-test cap of 180 s (was 600), this step only (#654). XCUIApplication.launch() can block
+        #   inside XCTest for 130-260 s and then report "does not have a process ID" (runs 143208502048,
+        #   142282274705); no script or Swift helper wait is involved, so the allowance is the only
+        #   cap. Across the 38 failed-job logs the slowest passing test outside AppWideLayoutTests
+        #   took 146 s (testStandardGlassTransport as the warm-up, which has its own step); every
+        #   other passing test took under 116 s.
+        #   XCTest rounds the allowance up to whole minutes. ios/scripts/ui-launch-timeout-retry.sh
+        #   retries a test that hits it only when its last recorded step is the launch, and only once.
         timeout-minutes: 100
         run: |
           set -euo pipefail
@@ -1308,6 +1342,7 @@ jobs:
             echo "- AeroDJUITests/RailDLayoutTests/testIPhoneRail"
             echo "- AeroDJUITests/StudioScreenTests/testCompactToRegularDoesNotSearchOrPlay"
             echo "- AeroDJUITests/StudioScreenTests/testPendingTuneSurvivesFold"
+            echo "- AeroDJUITests/AppWideLayoutTests (whole class; its containers need a window larger than 466 x 678)"
           } >> "$GITHUB_STEP_SUMMARY"
           xcrun simctl boot "$DUO_UDID" 2>/dev/null || true
           xcrun simctl bootstatus "$DUO_UDID" -b
@@ -1315,10 +1350,12 @@ jobs:
             env TEST_RUNNER_STUDIO_SCREENSHOT_DIR="$SHOTS" xcodebuild test-without-building \
             -project ios/AeroDJ.xcodeproj \
             -scheme AeroDJStudioUI \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 600 \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 180 -maximum-test-execution-time-allowance 180 \
             -skip-testing:AeroDJUITests/RailDLayoutTests/testIPhoneRail \
             -skip-testing:AeroDJUITests/StudioScreenTests/testCompactToRegularDoesNotSearchOrPlay \
             -skip-testing:AeroDJUITests/StudioScreenTests/testPendingTuneSurvivesFold \
+            -skip-testing:AeroDJUITests/AppWideLayoutTests \
             -destination "id=$DUO_UDID" \
             -derivedDataPath "$DERIVED_DATA" \
             -resultBundlePath "$RUNNER_TEMP/duo-ui.xcresult" \
@@ -1329,8 +1366,13 @@ jobs:
         # The floor is 1 because phone-idiom skips depend on the Duo window, which this
         # job does not know ahead of the run. -Echo
         run: |
+          # --also-xcresult: when ui-launch-timeout-retry.sh reran failed tests it kept the first
+          # attempt as duo-ui-attempt1.xcresult; the rerun's bundle only holds the retried tests,
+          # which can all skip on the iPhone Duo window (run 46541822640). Refs #654.
           ios/scripts/check-xcresult-test-count.sh --bundle AeroDJUITests --min 1 \
-            --xcresult "$RUNNER_TEMP/duo-ui.xcresult" --log "$RUNNER_TEMP/duo-ui.log"
+            --xcresult "$RUNNER_TEMP/duo-ui.xcresult" \
+            --also-xcresult "$RUNNER_TEMP/duo-ui-attempt1.xcresult" \
+            --log "$RUNNER_TEMP/duo-ui.log"
       - name: Upload Duo UI screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1345,6 +1387,14 @@ jobs:
         with:
           name: duo-ui-xcresult
           path: ${{ runner.temp }}/duo-ui.xcresult
+          retention-days: 5
+          if-no-files-found: ignore
+      - name: Upload Duo UI first-attempt result (only when a rerun kept one)
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: duo-ui-xcresult-attempt1
+          path: ${{ runner.temp }}/duo-ui-attempt1.xcresult
           retention-days: 5
           if-no-files-found: ignore
 

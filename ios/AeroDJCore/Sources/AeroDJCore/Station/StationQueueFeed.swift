@@ -121,6 +121,10 @@ public enum StationQueueTrigger: String, Equatable, Sendable, CaseIterable {
     /// #367: a Skip landed on (or past) the queue's last song, so the natural-boundary refill
     /// before that song never ran. Station songs are appended behind the playing queue.
     case skipFill
+    /// #304 R1 (-Fry): the app is in the background at the boundary before the queue's last song,
+    /// where the refill would need the app awake. Station songs are appended behind the playing
+    /// queue so the next song can be queued behind the playing one (`BackgroundQueueTail`).
+    case tailFill
 }
 
 /// Diagnostics. Enums and counts only.
@@ -231,6 +235,8 @@ public final class StationQueueFeed<Item: Sendable> {
     public private(set) var queueStartReported = false
     private var observedKey: StationQueueKey?
     private var observing = false
+    /// The station `follow` follows (#298: `listenerQueueKeptAfterStationTap`).
+    private weak var followedStation: StationConfigurationModel?
     /// #204: the last hand-off, until its start reports. A failed start puts it back.
     private var pendingHandOff: PendingHandOff?
     /// The trigger of the hand-off just returned and not yet finished (#332, -Fry): lets the player
@@ -625,6 +631,34 @@ public final class StationQueueFeed<Item: Sendable> {
         return fresh
     }
 
+    /// #304 R1 refill boundary (-Fry): the app is in the background playing song `playingIndex` of
+    /// `queue`, and the next song is the queue's last. `BackgroundQueueTail` queues no next song
+    /// there (`.refillBoundary`), because the station refill (`queueForNextSong`) runs at that
+    /// boundary and needs the app awake, so a suspended app stopped at the end of the playing song.
+    /// Returns the staged station songs to append behind the queue (screened, songs already in
+    /// `queue` left out); the next song then has a song after it and the tail can be queued. The
+    /// last song itself is kept as it is, exactly like the refill. Nil, with nothing taken, when
+    /// the next song is not the queue's last, the playing queue is not `active`'s station (a switch
+    /// keeps today's path), playback is held, or the station's songs are not built yet. A fill
+    /// starts the build for the next one at once, so the next refill boundary can fill too.
+    public func takeForTailFill(playing playingIndex: Int, in queue: [Item], active: StationConfiguration,
+                                playbackMayStart: Bool, sameSong: (Item, Item) -> Bool) -> [Item]? {
+        let next = playingIndex + 1
+        guard playingIndex >= 0, next == queue.count - 1 else { return nil }
+        guard let key = StationQueueKey(active), key == playingKey else { return keep(.tailFill, .noStation) }
+        guard playbackMayStart else { return keep(.tailFill, .playbackHeld) }
+        guard let ready = staged, ready.key == key else {
+            prefetch(active)
+            return keep(.tailFill, .notReady)
+        }
+        let fresh = screened(ready.items, for: key).filter { item in !queue.contains { sameSong($0, item) } }
+        staged = nil
+        prefetch(active)
+        guard !fresh.isEmpty else { return keep(.tailFill, .notReady) }
+        log(.handedOff(.tailFill, songs: fresh.count))
+        return fresh
+    }
+
     // MARK: Playback hooks
 
     /// A queue started (any queue: a search tap or a hand-off). It belongs to `committed`, the
@@ -637,6 +671,17 @@ public final class StationQueueFeed<Item: Sendable> {
         playingKey = StationQueueKey(committed)
         queueStartReported = true
         if let songCount, songCount <= refillLead { prefetch(committed) }
+    }
+
+    /// #298 (-Atlas): a song or search tap started the listener's queue while a station row tap was
+    /// still applying its recipe, so `queueStarted` gave that queue the station committed before the
+    /// recipe was staged. The later tap wins: the queue now belongs to the station committed now
+    /// (including the change the station tap staged), so the next natural boundary keeps the tapped
+    /// songs, the tapped station stays selected, and a later idle Play starts it. Never touches
+    /// playback or `staged`. No-op before `follow`.
+    public func listenerQueueKeptAfterStationTap() {
+        guard let station = followedStation else { return }
+        queueStarted(for: station.committedDisplayed)
     }
 
     /// The one call at a natural boundary, after the break, before the next song loads. `queue` is
@@ -803,6 +848,7 @@ public final class StationQueueFeed<Item: Sendable> {
     public func follow(_ station: StationConfigurationModel) {
         guard !observing else { return }
         observing = true
+        followedStation = station
         track(station)
     }
 

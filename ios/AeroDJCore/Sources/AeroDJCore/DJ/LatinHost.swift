@@ -120,6 +120,8 @@ public struct ResolvedHostLanguage: Equatable, Sendable {
     }
 }
 
+/// Checks a preference against the device's Spanish voices and downgrades it rather than promise
+/// a voice the device lacks. Pure: no voice lookup happens here (#197 supplies `availableStyles`).
 public enum DJHostLanguageResolver {
     /// Order used when the requested style is missing: neutral first, then the declared order.
     static let fallbackOrder: [SpanishVoiceStyle] = [.neutralLatinAmerican, .caribbean, .mexican]
@@ -260,6 +262,7 @@ public enum LatinHostScriptRules {
         "de donde yo soy", "en mi país", "in my country",
     ]
 
+    /// Why a line breaks the script rules. An empty problem list means the line may be spoken.
     public enum Problem: Equatable, Sendable {
         case wrongLanguage
         /// A Spanglish line that is mostly in the other language, not the base.
@@ -372,6 +375,7 @@ public enum LatinHostScriptRules {
 /// Facts stay out: only the next title and artist slots. No instruments, tempo, genre claims
 /// or verdicts on the song ("nunca falla", "un temazo"): the copy has no song data to back them.
 public enum LatinHostCopy {
+    /// Every closing template. Which ones a host may use is decided by `closingPool(host:genre:)`.
     public static let closing: [LatinHostLine] = [
         // Spanish only.
         .init([.es("Seguimos con {nextTitle}, de {nextArtist}.")]),
