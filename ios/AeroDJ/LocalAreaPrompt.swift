@@ -31,8 +31,11 @@ struct LocalAreaPrompt: View {
             if layout.mode == .twoPane {
                 twoPaneBody(layout)
             } else {
+                // Top-aligned as on 49e6a7d5 (owner, #615 follow-up): do not
+                // vertically center the single-column body. Landscape two-pane
+                // is unchanged. -Nova
                 singleColumnBody
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
         .interactiveDismissDisabled(false)

@@ -411,6 +411,7 @@ genre step ("Filter genres"). Both fetch once from Apple Music and filter on the
 - Talk-over ON for everyone: stays owner A/B only until T-2 to T-7 pass on this phone.
 - Intro-only fallback if ducking doesn't work: not built.
 - The Test Station is Debug-only and isn't in TestFlight builds.
+- Session-path artwork retry after a failed load (iOS 27 NowPlaying, CarPlay; #714): see [carplay-session-artwork-load-device-check.md](carplay-session-artwork-load-device-check.md). For the owner's Duo device checklist. NOT TESTED.
 - Queue editing (reorder or delete) in the Queue sheet: read-only by design.
 
 ## How to report

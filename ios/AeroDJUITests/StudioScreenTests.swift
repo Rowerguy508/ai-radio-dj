@@ -67,10 +67,14 @@ final class StudioScreenTests: XCTestCase {
             app.launchArguments += ["-AeroDJSplitPre499Guard", "YES"]
         }
         XCUIDevice.shared.orientation = orientation
-        app.launchAfterLeftoverExits()
+        let scenarioName = scenario ?? "playing"
+        app.launchUntilAccessible(readyIdentifiers: Self.accessibleIdentifiers(for: scenarioName), in: self)
+        // Fail by name before the loading/shell waits, so a capture.failed ready-hit
+        // is not reported as a 20 s missing-shell or still-loading timeout.
+        let failed = app.descendants(matching: .any)["capture.failed"]
+        if failed.exists { XCTFail(failed.label) }
         // The capture view loads the station before rendering. Never screenshot on a timer:
         // wait for loading to end, and fail by name if the capture could not set up.
-        let scenarioName = scenario ?? "playing"
         if scenarioName == "shell" {
             // Shell replaces capture.loading with capture.shell once auth is settled.
             // Waiting on the positive ready marker avoids a stale ProgressView match on iPad.
@@ -83,9 +87,48 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertEqual(XCTWaiter().wait(for: [done], timeout: 20), .completed,
                            "Studio capture still loading after 20 s (scenario \(scenarioName))\n\(visibleIdentifiers(app))\n\(app.debugDescription)")
         }
-        let failed = app.descendants(matching: .any)["capture.failed"]
-        if failed.exists { XCTFail(failed.label) }
         return app
+    }
+
+    /// Identifiers #655's launch helper can wait for after this scenario has loaded.
+    /// PlayingScreen is `layout.compact`, `layout.studio`, or `layout.studioStacked` depending
+    /// on the window and Dynamic Type, so those three are tried as an any-of.
+    /// Every list includes `capture.failed` so a failed capture is ready immediately and
+    /// the existing `capture.failed` check can fail by name, instead of a 30 s probe timeout.
+    private static func accessibleIdentifiers(for scenario: String) -> [String] {
+        let ready: [String]
+        switch scenario {
+        case "shell", "stationTap":
+            ready = ["capture.shell"]
+        case "stationTapDuo", "duoWideReady", "duoWideEmpty", "duoWideSpeaking",
+             "duoWideOnAir", "duoArrangement":
+            ready = ["capture.duoContainer"]
+        case "duoLandscape", "duoLandscapeTune", "duoSidebar":
+            ready = ["capture.duoOpenContainer"]
+        case "duoLandscapeLocalArea", "duoLandscapeCloudConsent":
+            // AppWideCapture scenarios: the container id is capture.appWideContainer,
+            // not capture.duoOpenContainer. Listed so a StudioScreenTests launch
+            // (the #690/#611 ready-id path) does not fall through to PlayingScreen
+            // layout ids and time out. -Nova
+            ready = ["capture.appWideContainer"]
+        case "duoTent":
+            ready = ["capture.tentContainer"]
+        case "duoContinuity":
+            ready = ["continuity.container"]
+        case "stations":
+            ready = ["split.sidebar"]
+        case "splitView":
+            ready = ["split.container"]
+        case "resize", "resizeTune":
+            ready = ["layout.compact"]
+        default:
+            if scenario.hasPrefix("railD") {
+                ready = ["capture.railDContainer"]
+            } else {
+                ready = ["layout.compact", "layout.studio", "layout.studioStacked"]
+            }
+        }
+        return ready + ["capture.failed"]
     }
 
     /// Which layout this simulator's window gets, read from the app itself rather than the
@@ -585,6 +628,9 @@ final class StudioScreenTests: XCTestCase {
     /// container (compact) and unfolds to the 640×820 Duo (regular), which since #542 is the
     /// 2.0 rail layout. Playback, the selected station, the stored scroll anchor and the load
     /// count stay. Row 4 on screen is checked while folded; unfolded, row 4 must exist.
+    /// The stored-anchor readout is a predicate wait, not a delay: `ScrollAnchorMachine`
+    /// holds the id until the new scroller adopts it or the user scrolls, with no
+    /// main-queue turn. Unfold in this capture also disables the 0.45s animation.
     @MainActor
     func testOpeningThePhoneKeepsPlaybackScrollAndStation() throws {
         try XCTSkipUnless(isOpenLayout, "The unfolded 640 × 820 pt container needs an iPad-size simulator window")
@@ -660,6 +706,11 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(any["continuity.scroller"].waitForExistence(timeout: 5),
                       "the rail layout has no continuity scroller\n\(app.debugDescription)")
         XCTAssertTrue(row.waitForExistence(timeout: 5), "row 4 is missing from the rail layout")
+        // #578 (-Nova): the stored id surviving is not enough. The unfolded shot on run
+        // 45339925855 showed rows 0-1 under the hero, so the rail column must scroll row 4 on.
+        let rowBack = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: row)
+        XCTAssertEqual(XCTWaiter().wait(for: [rowBack], timeout: 5), .completed,
+                       "row 4 is not on screen after unfolding: \(row.frame)\n\(app.debugDescription)")
         XCTAssertEqual(readout(app, "continuity.station"), "morning-calm")
         XCTAssertTrue(any["station.title"].label.contains("Morning Calm"))
         XCTAssertEqual(readout(app, "continuity.playback"), playback)
@@ -667,6 +718,66 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertEqual(readout(app, "continuity.loads"), loads, "opening the phone reloaded")
         assertCallsStayZero(app, "opening the phone must not search or play")
         save(app, "duo-continuity-unfolded")
+    }
+
+    /// Atlas on 42a53bc6: once the rebuilt scroller holds the stored id, a real swipe must
+    /// release the guard and be stored, whether or not a drag gesture fires. iOS 18+ reads
+    /// `onScrollPhaseChange`, iOS 17 the drag, and a move to another id releases on any OS.
+    /// Unfold with row 4 stored, wait until the guard holds it (adopted, or armed if the
+    /// scroller has not echoed it yet), swipe the rail's scroller, and the stored-anchor
+    /// readout must leave row 4. Predicate waits only, no delay.
+    @MainActor
+    func testASwipeAfterUnfoldingReleasesTheHeldScrollAnchor() throws {
+        try XCTSkipUnless(isOpenLayout, "The unfolded 640 × 820 pt container needs an iPad-size simulator window")
+        let app = launch(scenario: "duoContinuity")
+        let any = app.descendants(matching: .any)
+        XCTAssertTrue(any["layout.compact"].waitForExistence(timeout: 15), app.debugDescription)
+        let unfold = app.buttons["continuity.unfold"]
+        let scrollTo = app.buttons["continuity.scrollToRow"]
+        XCTAssertTrue(unfold.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(scrollTo.waitForExistence(timeout: 5))
+        scrollTo.tap()
+        let anchor = any["continuity.anchor"]
+        let phase = any["continuity.anchorPhase"]
+        XCTAssertTrue(phase.waitForExistence(timeout: 5), "anchor phase readout missing\n\(app.debugDescription)")
+        let stored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "continuity.row.4"),
+                                               object: anchor)
+        XCTAssertEqual(XCTWaiter().wait(for: [stored], timeout: 5), .completed,
+                       "row 4 was not stored: \(anchor.label)")
+
+        unfold.tap()
+        XCTAssertTrue(any["folded.trackColumn"].waitForExistence(timeout: 10),
+                      "the unfolded Duo is the rail layout\n\(app.debugDescription)")
+        // The id lands on the ScrollView and on a wrapping Other, so `any` matches twice
+        // and a swipe needs one element: query the scroll view itself.
+        let scroller = app.scrollViews["continuity.scroller"].firstMatch
+        XCTAssertTrue(scroller.waitForExistence(timeout: 5),
+                      "the rail layout has no continuity scroller\n\(app.debugDescription)")
+        // The fold arms the guard for the new scroller; adoption is the scroller echoing row 4.
+        let holding = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label IN %@", ["armed", "adopted"]),
+                                                object: phase)
+        XCTAssertEqual(XCTWaiter().wait(for: [holding], timeout: 5), .completed,
+                       "the guard is not holding row 4 after the fold: \(phase.label)")
+        let adopted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "adopted"), object: phase)
+        let adoptedResult = XCTWaiter().wait(for: [adopted], timeout: 5)
+        XCTContext.runActivity(named: "guard phase before the swipe: \(phase.label) (\(adoptedResult.rawValue))") { _ in }
+        XCTAssertEqual(anchor.label, "continuity.row.4", "the fold lost the stored anchor")
+
+        // Row 4 sits near the end of the rail column, so swipe toward the top: that
+        // always moves the top id, whatever the clamp at the bottom.
+        // At the top edge the scroll position can report no id, so the swipe may store
+        // none: that is the user's scroll kept, not dropped. Dropped means row 4 stays.
+        scroller.swipeDown()
+        let moved = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label != %@", "continuity.row.4"),
+            object: anchor)
+        XCTAssertEqual(XCTWaiter().wait(for: [moved], timeout: 5), .completed,
+                       "a swipe after the fold was dropped; anchor \(anchor.label), phase \(phase.label)")
+        let released = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "released"),
+                                                 object: phase)
+        XCTAssertEqual(XCTWaiter().wait(for: [released], timeout: 5), .completed,
+                       "the guard did not release after the swipe: \(phase.label)")
+        assertCallsStayZero(app, "scrolling the player must not search or play")
     }
 
     @MainActor
@@ -747,6 +858,9 @@ final class StudioScreenTests: XCTestCase {
     }
 
     /// Collapse leaves the unfolded rail and shows the centred column. Playback stays up.
+    /// #460 (-Nova): this container has no side status column, like every iPad window, so the
+    /// collapsed player keeps the pinned column (`FoldAwareness.flatRailColumn` is nil). The
+    /// open Duo's status column is covered by the RailDLayoutTests collapsed frames.
     @MainActor
     func testCollapseUnfoldedRailShowsTheFoldedColumn() throws {
         try XCTSkipUnless(isOpenLayout, "The 640 × 820 pt container needs an iPad-size simulator window")
@@ -767,6 +881,8 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["layout.compact"].exists)
         XCTAssertFalse(app.descendants(matching: .any)["folded.systemBar"].exists)
         XCTAssertTrue(app.buttons["transport.playPause"].exists, "playback stays on screen")
+        XCTAssertFalse(app.descendants(matching: .any)["folded.collapsedRailD"].exists,
+                       "no side status column, so no collapsed Rail D (#460)")
     }
 
     /// #502: the unfolded Duo (640 × 820 pt) with the DJ on air, so the owner can see that
@@ -958,7 +1074,8 @@ final class StudioScreenTests: XCTestCase {
     /// Build 51 issue 1: the open Duo held sideways (820 × 640 pt with its navigation bar) showed
     /// the centred column with the scrubber cut off and no Play/Skip. Now it is the rail; after
     /// Collapse the transport is pinned on screen, ⋯ and Show rail sit in the top header row,
-    /// and Show rail brings the rail back.
+    /// and Show rail brings the rail back. #460 (-Nova): no side status column here, so the
+    /// collapsed column stays the pinned one (the iPad-window path); see RailDLayoutTests.
     @MainActor
     func testOpenDuoLandscapeKeepsTheTransportOnScreenWithAndWithoutTheRail() throws {
         try XCTSkipUnless(isOpenLayout, "The 820 × 640 pt container needs an iPad-size simulator window")
@@ -980,6 +1097,7 @@ final class StudioScreenTests: XCTestCase {
         let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: bar)
         XCTAssertEqual(XCTWaiter().wait(for: [gone], timeout: 5), .completed, "collapse left the rail up")
         XCTAssertTrue(any["folded.wideColumn"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(any["folded.collapsedRailD"].exists, "no side status column, so no collapsed Rail D (#460)")
         assertTransportOnScreen(app, window: window, box: box, "landscape, rail collapsed")
         let expand = app.buttons["folded.expandRail"]
         XCTAssertTrue(expand.waitForExistence(timeout: 5), "no way back to the rail\n\(app.debugDescription)")
