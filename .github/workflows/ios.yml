@@ -45,6 +45,7 @@ jobs:
     outputs:
       ios: ${{ steps.filter.outputs.ios }}
       core: ${{ steps.filter.outputs.core }}
+      app: ${{ steps.filter.outputs.app }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -53,6 +54,22 @@ jobs:
           filters: |
             ios:
               - 'ios/**'
+              - '.github/workflows/ios.yml'
+            # app = ios minus ios/AeroDJCore/**: an AeroDJCore-only PR (Sources, Tests,
+            # Package.swift under ios/AeroDJCore/) leaves it false and skips ONLY the Studio
+            # UI tests and screenshots, the unsigned device build and the Release archive.
+            # It still runs the simulator build, Duo UI, runtime-mode and both core-test jobs,
+            # because Core changes reach runtime behaviour. Anything else under ios/ (app
+            # targets, Studio, project.yml, scripts, Config, the top-level ios/ files) or an
+            # edit to this workflow makes it true, so a mixed PR runs everything as before.
+            # Integration's pull_request run (PR #58, head integration/device-duo, base main)
+            # diffs against main, so it always has app=true and still runs these three. -Atlas
+            app:
+              - 'ios/*'
+              - 'ios/!(AeroDJCore)/**'
+              # picomatch's !(AeroDJCore) is a prefix lookahead: it misses a sibling dir that
+              # merely starts with AeroDJCore (say ios/AeroDJCoreUI/). This catches it.
+              - 'ios/AeroDJCore?*/**'
               - '.github/workflows/ios.yml'
             # AeroDJCore tests also read these docs (repoFile in CloudVoiceAllLinesTests and
             # friends), so a copy edit must run both core-test jobs. #509 skipped them and
@@ -372,7 +389,7 @@ jobs:
   device-build:
     name: iOS device build (unsigned)
     needs: [changes, mini-route]
-    if: needs.changes.outputs.ios == 'true'
+    if: needs.changes.outputs.app == 'true'
     runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
     env:
       XCODEGEN_VERSION: 2.46.0
@@ -550,7 +567,7 @@ jobs:
     # rule. No signing material, no secrets, no export and no upload. Always GitHub-hosted. -Echo
     name: Release archive (Xcode 27.2, unsigned)
     needs: changes
-    if: needs.changes.outputs.ios == 'true'
+    if: needs.changes.outputs.app == 'true'
     runs-on: xcode-27
     timeout-minutes: 60
     env:
@@ -765,7 +782,7 @@ jobs:
   studio-screenshots:
     name: Studio UI tests and screenshots (closed + open)
     needs: [changes, mini-route]
-    if: needs.changes.outputs.ios == 'true'
+    if: needs.changes.outputs.app == 'true'
     # Mini when AERODJ_SELF_HOSTED=1 (all-mini) or AERODJ_MINI_STUDIO=1 (this job only),
     # and only on a same-repo pull_request. Otherwise macos-latest.
     runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
