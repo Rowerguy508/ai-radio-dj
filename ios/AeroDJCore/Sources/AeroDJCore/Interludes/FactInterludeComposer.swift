@@ -257,7 +257,8 @@ public final class FactExtraLineSource: DJBreakExtraLineSource, @unchecked Senda
             counts.expired += skipped.expired
             counts.overCap += skipped.overCap
             counts.unavailable += skipped.unavailable
-            counts.kept += skipped.kept
+            // Not `kept`: an offer is not a line in a break. `DJScriptWriter.plan` counts kept
+            // when it takes the line (`DJSessionPlan.briefingFactSkips`).
             return DJBriefingExtraLines(lines: lines.map(\.extraLine), skipped: skipped)
         }
     }

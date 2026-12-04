@@ -582,19 +582,21 @@ public struct DJScriptWriter: Sendable {
                         if let source = extraLineSource {
                             let offered = source.briefingLines(budgetSeconds: max(0, Int((limit - spent).rounded(.down))))
                             var skips = offered.skipped
+                            skips.kept = 0   // kept only once the break takes the line (below)
                             for extra in offered.lines {
                                 let text = extra.text.trimmingCharacters(in: .whitespacesAndNewlines)
                                 guard !text.isEmpty, !text.contains(where: { "{}\n\r".contains($0) }) else {
-                                    skips.unavailable += 1; skips.kept = max(0, skips.kept - 1); continue
+                                    skips.unavailable += 1; continue
                                 }
                                 guard spent + estimate(text) <= limit else {
-                                    skips.overCap += 1; skips.kept = max(0, skips.kept - 1); continue
+                                    skips.overCap += 1; continue
                                 }
                                 var cue = transitionCue(text, order: &order, provenance: extra.plannedProvenance)
                                 cue.expiresAt = extra.expiresAt   // dropped at the take once stale
                                 attributions[cue.id] = extra.attribution.resolvingTrackOrigins(in: tracks)
                                 cues.append(cue)
                                 spent += estimate(text)
+                                skips.kept += 1
                             }
                             if skips != FactCueCounts() { briefingFactSkips[boundary] = skips }
                         }

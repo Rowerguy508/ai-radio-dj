@@ -104,7 +104,38 @@ final class BriefingWeatherCallerTests: XCTestCase {
         // The plain composer ignores `variant`, so the text is stable; the call must still succeed and
         // count every offer, one weather fact each time.
         for _ in 0..<3 { XCTAssertEqual(source.briefingLines(budgetSeconds: 45).lines.map(\.text), [weatherText]) }
-        XCTAssertEqual(source.takeCounts().kept, 3)
+        XCTAssertEqual(source.takeCounts().kept, 0, "offers are not kept")
+    }
+
+    func testKeptCountsOnlyLinesTheWriterTakes() throws {
+        /// Offers one long line and claims it kept, ignoring the budget.
+        struct Pushy: DJBreakExtraLineSource {
+            let text: String
+            func extraLine(after previous: DJTrack, before next: DJTrack, shape: DJBreakShape) -> DJExtraLine? { nil }
+            func briefingLines(budgetSeconds: Int) -> DJBriefingExtraLines {
+                var c = FactCueCounts(); c.kept = 1
+                return DJBriefingExtraLines(lines: [DJExtraLine(text: text, attribution: .presenter,
+                                                                provenance: "fact:weather:x", expiresAt: nil)], skipped: c)
+            }
+        }
+        func run(_ text: String, cap: Int) -> (DJSessionPlan, Int) {
+            var w = DJScriptWriter(cadence: .init(talkFraction: 0, minSongsBetweenBreaks: 2, maxBriefingBreakSeconds: cap), seed: 1)
+            w.extraLineSource = Pushy(text: text)
+            let p = w.plan(tracks: tracks(4), briefing: briefing(), hour: 8)
+            return (p, p.breaks.first { $0.cues.contains { $0.isContent } }!.afterTrack)
+        }
+        let long = Array(repeating: "word", count: 120).joined(separator: " ") + "."
+        let (rejected, b1) = run(long, cap: 45)
+        XCTAssertFalse(rejected.breaks.flatMap(\.cues).contains { $0.text == long })
+        XCTAssertEqual(rejected.briefingFactSkips[b1]?.kept, 0, "offered, rejected by the cap: not kept")
+        XCTAssertEqual(rejected.briefingFactSkips[b1]?.overCap, 1)
+        let (taken, b2) = run("Short and sweet.", cap: 45)
+        XCTAssertEqual(taken.briefingFactSkips[b2]?.kept, 1)
+        // The real source: an offer alone is never counted kept.
+        let source = FactExtraLineSource(now: { t0 }, briefingWeather: true)
+        source.update([weather()])
+        XCTAssertEqual(source.briefingLines(budgetSeconds: 45).lines.count, 1)
+        XCTAssertEqual(source.takeCounts().kept, 0)
     }
 
     func testOrdinaryBreaksAndOtherSourcesAreUnchanged() {
