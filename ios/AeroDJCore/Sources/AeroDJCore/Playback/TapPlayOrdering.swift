@@ -32,6 +32,10 @@ public enum TapPlaySequence {
     /// new queue loaded and waits for the hold to end) is not a failed play. The new queue's break
     /// prep is scheduled, so the later resume narrates against it, never the old queue, and the
     /// error is still rethrown so the hold banner shows. Every other throw releases as before.
+    ///
+    /// `loadedButDeferred` is required (no default), so a caller can never leave it out and fall back
+    /// to "every throw is a failed play": a live tap path passes `LoadedButDeferredStart.isLoadedButDeferred`;
+    /// a caller with no hold semantics passes `{ _ in false }` on purpose.
     @MainActor
     @discardableResult
     public static func run<Reservation>(
@@ -39,7 +43,7 @@ public enum TapPlaySequence {
         play: @MainActor () async throws -> Void,
         scheduleBreakPrep: @MainActor (Reservation) -> Task<Void, Never>,
         release: @MainActor (Reservation) -> Void,
-        loadedButDeferred: @MainActor (any Error) -> Bool = { _ in false }
+        loadedButDeferred: @MainActor (any Error) -> Bool
     ) async throws -> Task<Void, Never> {
         let reservation = reserve()
         do {
