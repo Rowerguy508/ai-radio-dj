@@ -401,8 +401,8 @@ public enum LatinHostCopy {
         .init([.en("Let's get into {nextTitle},"), .es("dale.")], genres: [.reggaeton, .dembow]),
         // Conversational: up to two switches.
         .init([.es("Seguimos un rato."), .en("And next,"), .es("{nextTitle}.")]),
-        .init([.es("Un poquito de contexto,"), .en("then {nextTitle}.")]),
-        .init([.en("Up next,"), .es("una de {nextArtist}"), .en("you might know.")]),
+        .init([.es("Sin prisa,"), .en("then {nextTitle}.")]),
+        .init([.en("Up next,"), .es("una de {nextArtist}.")]),
         .init([.en("Coming up,"), .es("una más,"), .en("{nextTitle}.")]),
     ]
 
