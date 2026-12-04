@@ -142,7 +142,7 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(either.waitForExistence(timeout: 15),
                       "Neither layout.studio nor layout.compact appeared\n\(visibleIdentifiers(app))")
         let open = any["layout.studio"].exists || any["folded.systemBar"].waitForExistence(timeout: 5)
-        app.terminateIfRunning()
+        app.terminateAtTeardown()
         Self.probedOpenLayout = open
         return open
     }
@@ -1105,7 +1105,7 @@ final class StudioScreenTests: XCTestCase {
 
         expand.tap()
         XCTAssertTrue(bar.waitForExistence(timeout: 5), "Show rail did not bring the rail back\n\(app.debugDescription)")
-        app.terminateIfRunning()
+        app.terminateAtTeardown()
     }
 
     /// #461 PR 1 (-Nova): Open-Duo Landscape (820 x 640) Station Tuner renders two scrollable panes
@@ -1173,7 +1173,7 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(barFrame.minX, sidebarFrame.maxX - 1, "the rail overlaps the sidebar")
         }
         save(app, "open-sidebar-rail")
-        app.terminateIfRunning()
+        app.terminateAtTeardown()
     }
 
     /// 640 × 820, nothing playing and playing. Every control in the content column is
@@ -1252,7 +1252,7 @@ final class StudioScreenTests: XCTestCase {
                                "\(name) is still in the content column in \(scenario)")
             }
         }
-        app.terminateIfRunning()
+        app.terminateAtTeardown()
     }
 
     /// The column id names one container. More than one match means the id was copied onto its controls.
@@ -2246,8 +2246,9 @@ final class StudioScreenTests: XCTestCase {
     private func shootDuoLandscapeSlice(_ example: String, width: CGFloat, span: String, before: Bool) throws {
         let height: CGFloat = 640
         let app = launch(scenario: "splitView", splitExample: example, splitPre499Guard: before)
-        // Bounded terminate (#703): fails the test, instead of hanging, if the process will not leave.
-        defer { app.terminateIfRunning() }
+        // Bounded teardown: skips terminate() on a slow/relaunched session (it can sit ~60 s and blow
+        // the test's time allowance); the next launch evicts the process. Refs #703.
+        defer { app.terminateAtTeardown() }
         let any = app.descendants(matching: .any)
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 5), "no window")
@@ -2354,7 +2355,7 @@ final class StudioScreenTests: XCTestCase {
                                   sideBar: sample.name != "narrow")
         }
         save(app, sample.shot)
-        app.terminateIfRunning()
+        app.terminateAtTeardown()
     }
 
     @MainActor
