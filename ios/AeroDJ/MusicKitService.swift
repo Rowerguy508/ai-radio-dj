@@ -860,6 +860,9 @@ final class MusicKitService: ObservableObject {
             let attempt = beginAttempt(userChangedQueue: false)
             do {
                 try await startTrack(at: target, autoplay: true, attempt: attempt)
+                // #367 (-Fry): this song is MusicKit's last entry. One lock-screen Next that cuts
+                // it in its first 2 s is the user's Next, not a failed start.
+                if isPlaying, attempts.isCurrent(attempt) { boundaries.noteNextTrackPlayReturned() }
                 if fellBackToOldQueue, attempts.isCurrent(attempt) {
                     // The old queue plays on: the failed hand-off's banner no longer applies. A held
                     // (deferred) load leaves `.preparing` honestly, like a refused start.
@@ -1108,6 +1111,8 @@ final class MusicKitService: ObservableObject {
     private func adoptQueueTail(finished: Int, next: Int, woke: Bool) {
         let armed = boundaryIsArmed(finished)
         boundaries.userRequestedChange()
+        // #444 (-Fry): a second lock-screen Next that cuts this song in its first 2 s is a Next.
+        boundaries.noteQueueTailAdopted()
         finishedEntryID = nil
         queueIndex = next
         currentTrack = queue[next]
