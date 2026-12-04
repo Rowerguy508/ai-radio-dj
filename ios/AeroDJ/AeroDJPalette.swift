@@ -1,3 +1,4 @@
+import AeroDJCore
 import SwiftUI
 import UIKit
 
@@ -9,6 +10,10 @@ import UIKit
 /// until light type clears WCAG AA, because that art does not follow the system
 /// appearance.
 enum AeroDJPalette {
+    /// The one teal (sRGB 47, 212, 190, the Morning Calm tint). The same value in every appearance,
+    /// built from the components `FoldedOuterLayout` already pins, so there is one source for it.
+    static let teal = Color(red: FoldedOuterLayout.playRingRed, green: FoldedOuterLayout.playRingGreen,
+                            blue: FoldedOuterLayout.playRingBlue)
     /// Body and caption text. 4.5:1 on system backgrounds and on the station wash.
     static var secondaryText: Color { color(light: 0x4A4A50, dark: 0xD1D1D6, lightHC: 0x3C3C43, darkHC: 0xEBEBF5) }
     /// Captions on the translucent Connections card (#311). The light sheet is glass over the
@@ -23,8 +28,6 @@ enum AeroDJPalette {
     static var statusProblem: Color { color(light: 0xB42318, dark: 0xFF6961, lightHC: 0x8C1C14, darkHC: 0xFFC7C3) }
     /// Links and "applies next" captions that used to be `.tint`.
     static var accentText: Color { color(light: 0x0844A8, dark: 0x8ECAFF, lightHC: 0x003E99, darkHC: 0xE7F1FF) }
-    /// On Air capsule. White type clears 4.5:1 on this fill in both appearances.
-    static var onAirFill: Color { color(light: 0x9B1B1B, dark: 0x9B1B1B, lightHC: 0x6E1010, darkHC: 0x6E1010) }
     /// Selected tag chip. White type clears 4.5:1 on this fill in both appearances.
     static var chipSelectedFill: Color { color(light: 0x0A4FBF, dark: 0x0A4FBF, lightHC: 0x003E99, darkHC: 0x003E99) }
     /// Light type drawn on station art and on the fills above. Same value in Any and Dark.

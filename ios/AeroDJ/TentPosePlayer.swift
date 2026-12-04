@@ -22,7 +22,7 @@ private enum TentStyle {
     static let faceBase = Color(red: 5 / 255, green: 7 / 255, blue: 10 / 255)
     static let lowerBase = Color(red: 2 / 255, green: 3 / 255, blue: 4 / 255)
     /// Morning Calm tint in the mockup (rgb 47, 212, 190). Station label and the right glow.
-    static let teal = Color(red: 47 / 255, green: 212 / 255, blue: 190 / 255)
+    static let teal = AeroDJPalette.teal
     /// The tally. Red is reserved for On Air on this face.
     static let tally = Color(red: 224 / 255, green: 38 / 255, blue: 28 / 255)
     static let tallyGlow = Color(red: 1, green: 59 / 255, blue: 47 / 255)
