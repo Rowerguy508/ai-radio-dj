@@ -286,6 +286,10 @@ public struct DJSessionPlan: Equatable, Sendable {
     /// What the ordinary-break caps left out. Fact-free presenter lines only: no briefing cue is
     /// ever counted here (those are in `briefingReport`).
     public var ordinaryCapReport = OrdinaryBreakCapReport()
+    /// #200 (-Echo): briefing-break fact lines (weather) left out, by boundary: counts only
+    /// (expired, unavailable, overCap; `kept` is what aired in the plan). A boundary is present
+    /// only when the extra-line source offered or skipped something there.
+    public var briefingFactSkips: [Int: FactCueCounts] = [:]
 }
 
 /// Ordinary-break lines omitted by `DJCadence.maxTransitionSeconds` or
@@ -481,6 +485,7 @@ public struct DJScriptWriter: Sendable {
 
         var breaks: [DJBreak] = []
         var capReport = OrdinaryBreakCapReport()
+        var briefingFactSkips: [Int: FactCueCounts] = [:]
         var lastBreak: Int?
         var order = 0
         for boundary in 0..<max(0, tracks.count - 1) {
@@ -572,6 +577,27 @@ public struct DJScriptWriter: Sendable {
                             outcomes[cue.id] = .scheduled(.afterTrack(boundary))
                             attributions[cue.id] = .personalContext(itemID: cue.sourceItemID!, source: cue.source!, provenance: cue.provenance!)
                         }
+                        // #200 (-Echo): a weather segment after the updates, from the extra-line
+                        // source (none by default; `WeatherInterludes.isEnabled`), inside this cap.
+                        if let source = extraLineSource {
+                            let offered = source.briefingLines(budgetSeconds: max(0, Int((limit - spent).rounded(.down))))
+                            var skips = offered.skipped
+                            for extra in offered.lines {
+                                let text = extra.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !text.isEmpty, !text.contains(where: { "{}\n\r".contains($0) }) else {
+                                    skips.unavailable += 1; skips.kept = max(0, skips.kept - 1); continue
+                                }
+                                guard spent + estimate(text) <= limit else {
+                                    skips.overCap += 1; skips.kept = max(0, skips.kept - 1); continue
+                                }
+                                var cue = transitionCue(text, order: &order, provenance: extra.plannedProvenance)
+                                cue.expiresAt = extra.expiresAt   // dropped at the take once stale
+                                attributions[cue.id] = extra.attribution.resolvingTrackOrigins(in: tracks)
+                                cues.append(cue)
+                                spent += estimate(text)
+                            }
+                            if skips != FactCueCounts() { briefingFactSkips[boundary] = skips }
+                        }
                         // A short sign-off, only when it still fits the briefing cap.
                         if let outro = briefingOutro.nextPicked(filling: [:], using: &phrasing), spent + estimate(outro.text) <= limit {
                             cues.append(add(outro.text, .presenter, pool: SpokenLinePool.briefingOutro, template: outro.template))
@@ -649,6 +675,7 @@ public struct DJScriptWriter: Sendable {
         }
         var sessionPlan = DJSessionPlan(breaks: breaks, briefingReport: NarrationScheduleReport(entries: entries))
         sessionPlan.ordinaryCapReport = capReport
+        sessionPlan.briefingFactSkips = briefingFactSkips
         return sessionPlan
     }
 

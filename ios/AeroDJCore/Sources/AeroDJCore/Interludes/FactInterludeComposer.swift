@@ -210,12 +210,16 @@ public final class FactExtraLineSource: DJBreakExtraLineSource, @unchecked Senda
     private let now: @Sendable () -> Date
     /// How far ahead a planned line may air. A fact that ends sooner is not offered.
     private let airLead: TimeInterval
+    /// #200 (-Echo): offer a weather line to briefing breaks. `WeatherInterludes.isEnabled` (off).
+    private let briefingWeather: Bool
 
     public init(composer: FactInterludeComposer = FactInterludeComposer(), airLead: TimeInterval = 5 * 60,
-                now: @escaping @Sendable () -> Date = DJBreakPreparer.systemNow) {
+                now: @escaping @Sendable () -> Date = DJBreakPreparer.systemNow,
+                briefingWeather: Bool = WeatherInterludes.isEnabled) {
         self.composer = composer
         self.airLead = airLead
         self.now = now
+        self.briefingWeather = briefingWeather
     }
 
     public func update(_ facts: [BroadcastFact]) { lock.withLock { self.facts = facts } }
@@ -230,6 +234,25 @@ public final class FactExtraLineSource: DJBreakExtraLineSource, @unchecked Senda
             facts.removeAll { !$0.isLive(at: now()) }
             defer { variant += 1 }
             return composer.extraLine(from: facts, airBy: airBy, variant: variant, counts: &counts)?.extraLine
+        }
+    }
+
+    /// #200 (-Echo): the weather line for a briefing break, from `composer.briefingLines` (weather
+    /// facts only), fitted to `budgetSeconds`. Flag off: nothing, and nothing counted. A fact that
+    /// is not true at air time is counted `expired` and stays out: never kept for a later show.
+    public func briefingLines(budgetSeconds: Int) -> DJBriefingExtraLines {
+        guard briefingWeather, budgetSeconds > 0 else { return DJBriefingExtraLines() }
+        return lock.withLock {
+            let airBy = now().addingTimeInterval(airLead)
+            var fitted = composer
+            fitted.maxBriefingSeconds = budgetSeconds
+            var skipped = FactCueCounts()
+            let lines = fitted.briefingLines(from: facts.filter { $0.kind == .weather }, airBy: airBy, counts: &skipped)
+            counts.expired += skipped.expired
+            counts.overCap += skipped.overCap
+            counts.unavailable += skipped.unavailable
+            counts.kept += skipped.kept
+            return DJBriefingExtraLines(lines: lines.map(\.extraLine), skipped: skipped)
         }
     }
 }
