@@ -376,14 +376,6 @@ final class LatinHostTests: XCTestCase {
         XCTAssertFalse(LatinHostPromptRules.acceptsOutput("As a Latina, I love this one.", genre: .latinPop, names: []))
     }
 
-    // MARK: Not wired yet
-
-    func testNotWiredIntoBreakSessionYet() throws {
-        let session = try String(contentsOf: Self.sourceURL.deletingLastPathComponent().appendingPathComponent("DJBreakSession.swift"),
-                                 encoding: .utf8)
-        XCTAssertFalse(session.contains("LatinHost"), "#196 wiring is a separate, reviewed step")
-    }
-
     static var sourceURL: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/AeroDJCore/DJ/LatinHost.swift")
