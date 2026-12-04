@@ -69,11 +69,68 @@ jobs:
               - 'docs/site/DRAFT-privacy-tester-voice.md'
               - 'docs/PRIVACY_MATRIX.md'
 
+  # Mini fallback (-Atlas, needs Fry's OK). The gated macOS jobs use claudio-mini only when it
+  # passes a preflight; otherwise they run on macos-latest instead of going red. The existing
+  # AERODJ_SELF_HOSTED / AERODJ_MINI_STUDIO conditions are unchanged: each runs-on and
+  # timeout-minutes only gained `&& needs.mini-route.outputs.mini != 'down'`, so the self-hosted
+  # timeouts and the hosted ones are exactly as before.
+  # No job in THIS workflow ever waits on the mini for a verdict. The preflight lives in its
+  # own workflow (mini-preflight.yml) that cancels itself when the mini does not answer, so an
+  # offline mini cannot leave this run queued for GitHub's 24 h limit. See ios/scripts/ci-mini-route.sh.
+  mini-route:
+    name: Mini route
+    needs: changes
+    if: ${{ needs.changes.outputs.ios == 'true' || needs.changes.outputs.core == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Reads the mini-preflight run of this commit, and re-runs it on a re-run of this
+      # workflow (actions: write). The runners API needs an admin token GITHUB_TOKEN lacks.
+      actions: write
+    outputs:
+      mini: ${{ steps.route.outputs.mini }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      MINI_ELIGIBLE: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'true' || 'false' }}
+      WAIT_SECONDS: 300
+    steps:
+      # Every step here is written so the job succeeds with mini=down on any script problem:
+      # a failed route job would SKIP the gated jobs (skipped reports success).
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      - name: Decide mini or macos-latest
+        id: route
+        run: |
+          if [ -x ios/scripts/ci-mini-route.sh ] && ios/scripts/ci-mini-route.sh; then
+            exit 0
+          fi
+          echo "::warning::Mini route script failed or is missing; using macos-latest"
+          echo "mini=down" >> "$GITHUB_OUTPUT"
+
+  # Not on the routing path: a red result here cannot skip or reroute anything.
+  mini-route-selftest:
+    name: Mini route script tests
+    needs: changes
+    if: ${{ needs.changes.outputs.ios == 'true' || needs.changes.outputs.core == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Route and preflight scripts (fake gh, fake Xcode tools)
+        run: bash ios/scripts/ci-mini-route-test.sh
+
   core-tests:
     name: AeroDJCore tests
-    needs: changes
+    needs: [changes, mini-route]
     if: needs.changes.outputs.core == 'true'
-    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -314,9 +371,9 @@ jobs:
 
   device-build:
     name: iOS device build (unsigned)
-    needs: changes
+    needs: [changes, mini-route]
     if: needs.changes.outputs.ios == 'true'
-    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-device
@@ -583,10 +640,10 @@ jobs:
 
   runtime-mode:
     name: Runtime mode on simulator (Debug vs Release)
-    needs: changes
+    needs: [changes, mini-route]
     if: needs.changes.outputs.ios == 'true'
-    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    timeout-minutes: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 40 || 360 }}
+    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    timeout-minutes: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 360 }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-runtime
@@ -707,12 +764,12 @@ jobs:
 
   studio-screenshots:
     name: Studio UI tests and screenshots (closed + open)
-    needs: changes
+    needs: [changes, mini-route]
     if: needs.changes.outputs.ios == 'true'
     # Mini when AERODJ_SELF_HOSTED=1 (all-mini) or AERODJ_MINI_STUDIO=1 (this job only),
     # and only on a same-repo pull_request. Otherwise macos-latest.
-    runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 40 || 150 }}
+    runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 150 }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-ui
