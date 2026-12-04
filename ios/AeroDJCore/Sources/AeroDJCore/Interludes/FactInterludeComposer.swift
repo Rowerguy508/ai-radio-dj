@@ -82,7 +82,8 @@ public struct FactInterludeComposer: Sendable {
     /// Weather (then approved sentences) for a briefing interlude, fitted to `maxBriefingSeconds`
     /// (estimate). News is ordinary-break only this round and is skipped here. Facts not true at
     /// `airBy` are dropped and counted, never moved to a later show.
-    public func briefingLines(from facts: [BroadcastFact], airBy: Date, counts: inout FactCueCounts) -> [FactLine] {
+    public func briefingLines(from facts: [BroadcastFact], airBy: Date, variant: Int = 0,
+                              counts: inout FactCueCounts) -> [FactLine] {
         var lines: [FactLine] = []
         var budget = maxBriefingSeconds
         let ordered = facts.filter { $0.kind == .weather } + facts.filter { [.personal, .artistInfo].contains($0.kind) }
@@ -205,6 +206,9 @@ public final class FactExtraLineSource: DJBreakExtraLineSource, @unchecked Senda
     private let lock = NSLock()
     private var facts: [BroadcastFact] = []
     private var variant = 0
+    /// #200 (-Echo): one step per briefing offered, so successive briefings rotate the phrasing
+    /// (the composer's `variant`). Separate from `variant`, which pairs with the ordinary-break order.
+    private var briefingVariant = 0
     private var counts = FactCueCounts()
     private let composer: FactInterludeComposer
     private let now: @Sendable () -> Date
@@ -247,7 +251,9 @@ public final class FactExtraLineSource: DJBreakExtraLineSource, @unchecked Senda
             var fitted = composer
             fitted.maxBriefingSeconds = budgetSeconds
             var skipped = FactCueCounts()
-            let lines = fitted.briefingLines(from: facts.filter { $0.kind == .weather }, airBy: airBy, counts: &skipped)
+            defer { briefingVariant += 1 }
+            let lines = fitted.briefingLines(from: facts.filter { $0.kind == .weather }, airBy: airBy,
+                                             variant: briefingVariant, counts: &skipped)
             counts.expired += skipped.expired
             counts.overCap += skipped.overCap
             counts.unavailable += skipped.unavailable

@@ -97,6 +97,16 @@ final class BriefingWeatherCallerTests: XCTestCase {
         XCTAssertEqual(p.briefingFactSkips[brk.afterTrack]?.overCap, 1)
     }
 
+    func testEachBriefingOfferedStepsTheVariantAndTheSharedFlagIsUsed() {
+        XCTAssertEqual(WeatherInterludes.isEnabled, false)
+        let source = FactExtraLineSource(now: { t0 }, briefingWeather: true)
+        source.update([weather()])
+        // The plain composer ignores `variant`, so the text is stable; the call must still succeed and
+        // count every offer, one weather fact each time.
+        for _ in 0..<3 { XCTAssertEqual(source.briefingLines(budgetSeconds: 45).lines.map(\.text), [weatherText]) }
+        XCTAssertEqual(source.takeCounts().kept, 3)
+    }
+
     func testOrdinaryBreaksAndOtherSourcesAreUnchanged() {
         struct Legacy: DJBreakExtraLineSource {
             func extraLine(after previous: DJTrack, before next: DJTrack, shape: DJBreakShape) -> DJExtraLine? { nil }
