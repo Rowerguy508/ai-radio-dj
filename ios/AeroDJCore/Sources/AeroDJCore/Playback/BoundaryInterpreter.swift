@@ -74,6 +74,12 @@ public struct BoundaryInterpreter: Sendable {
         detector.setSkipLoadInFlight(inFlight)
     }
 
+    /// #367 (-Fry): `startNextTrack`'s own `play()` returned for the next song. See
+    /// `PlaybackBoundaryDetector.noteNextTrackPlayReturned()`.
+    public mutating func noteNextTrackPlayReturned() {
+        detector.noteNextTrackPlayReturned()
+    }
+
     /// #444 (Atlas): a user skip resets the one-rewind-cut cap. See
     /// `PlaybackBoundaryDetector.noteUserSkip()`.
     public mutating func noteUserSkip() {
@@ -90,6 +96,12 @@ public struct BoundaryInterpreter: Sendable {
     /// `PlaybackBoundaryDetector.noteOwnPlayReturned()`.
     public mutating func noteOwnPlayReturned() {
         detector.noteOwnPlayReturned()
+    }
+
+    /// #444 (-Fry): MusicKit moved to the queued tail song on its own and the app adopted it
+    /// (#304 R1). See `PlaybackBoundaryDetector.noteQueueTailAdopted()`.
+    public mutating func noteQueueTailAdopted() {
+        detector.noteQueueTailAdopted()
     }
 
     /// #444: true once when that load was cleared or rewound before it played. Not a failed start.

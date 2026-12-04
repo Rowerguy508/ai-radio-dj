@@ -120,6 +120,8 @@ struct AppDependencies {
                                        personalUpdates: PersonalUpdateLedger(store: UserDefaultsPersonalUpdatePlayStore()),
                                        extraLineSource: localFacts.wiring.source,
                                        lineMemory: FileSpokenLineMemoryStore(fileURL: supportURL("DJLineMemory/recent-templates.json")))
+        // #145 edge (-Fry): a failed tap right after a held tap follows the queue MusicKit has loaded.
+        djSession.loadedQueueTrackIDs = { MusicKitService.shared.queue.map(\.id) }
         let interlude = makeInterlude(session: djSession, playback: MusicKitService.shared, dj: dj)
         interlude.acknowledgementClip = interruptionAcknowledgement(voice: voice, userID: "listener", stationID: "default")
         let talkover = TalkoverCoordinator(music: MusicKitService.shared, interlude: interlude, djSession: djSession)

@@ -41,6 +41,62 @@ enum LeftoverLaunchPolicy {
     }
 }
 
+/// What the end-of-test cleanup should do with the app it launched, isolated so it can be
+/// unit-tested without a simulator.
+enum TeardownTerminateDecision: Equatable {
+    /// The process is already gone (or is not worth special handling): use `terminateIfRunning()`.
+    case terminate
+    /// The launch was slow or needed an accessibility relaunch, and the process is still the
+    /// foreground app. Leave it for the next `launchAfterLeftoverExits()` to evict.
+    case leaveForNextLaunch
+}
+
+enum TeardownTerminatePolicy {
+    /// A launch that took longer than this (including any leftover eviction and the one
+    /// accessibility relaunch) marks a degraded hosted simulator session.
+    static let slowLaunchSeconds: TimeInterval = 30
+
+    /// `XCUIApplication.terminate()` is synchronous, runs on the main thread and cannot be
+    /// interrupted. On a degraded session it sat on XCTest's ~60 s "Failed to terminate" path,
+    /// then the runner stalled further, so the case blew the 3-minute execution-time allowance
+    /// and xcodebuild exited 65 (#718 job 144965156044, #611 job 145030913449). The expected-failure
+    /// matcher absorbs the issue but not the time. A cleanup `terminate()` is not needed for
+    /// correctness: every launch in these tests goes through `launchAfterLeftoverExits()`, which
+    /// evicts a foreground leftover at the start of the next launch (about 9 s in the same logs,
+    /// with a fresh budget).
+    static func decide(isRunningForeground: Bool, launchSeconds: TimeInterval?,
+                       relaunched: Bool) -> TeardownTerminateDecision {
+        guard isRunningForeground else { return .terminate }
+        if relaunched { return .leaveForNextLaunch }
+        if let launchSeconds, launchSeconds > slowLaunchSeconds { return .leaveForNextLaunch }
+        return .terminate
+    }
+}
+
+/// How the most recent `launchUntilAccessible` went for one app, so cleanup can tell a healthy
+/// session from a degraded one. Keyed by the app object (weak), so a stale value from an earlier
+/// test never applies to a new `XCUIApplication`.
+@MainActor
+enum LaunchHealth {
+    private static weak var app: XCUIApplication?
+    private static var seconds: TimeInterval?
+    private static var relaunched = false
+
+    static func record(_ app: XCUIApplication, seconds: TimeInterval, relaunched: Bool) {
+        self.app = app
+        self.seconds = seconds
+        self.relaunched = relaunched
+    }
+
+    static func launchSeconds(for app: XCUIApplication) -> TimeInterval? {
+        self.app === app ? seconds : nil
+    }
+
+    static func relaunched(for app: XCUIApplication) -> Bool {
+        self.app === app && relaunched
+    }
+}
+
 extension XCUIApplication {
     /// How long to wait for a leftover or just-terminated process to leave.
     /// One such wait is used per evict attempt; the total added wait is 10 s.
@@ -104,6 +160,34 @@ extension XCUIApplication {
         StuckProcess.afterFailedTerminate = true
         XCTFail("Process did not exit within \(Int(Self.exitWait)) s after terminate() (bundle com.aerodj.app, state \(state.rawValue)); launch skipped")
         return false
+    }
+
+    /// End-of-test cleanup. Same as `terminateIfRunning()` except when this app's launch was slow
+    /// (over `TeardownTerminatePolicy.slowLaunchSeconds`) or needed the accessibility relaunch and
+    /// it is still the foreground app: then `terminate()` is not called, a clear line is logged
+    /// (`::warning::`, `AERODJ-TERMINATE-SKIPPED` and an XCTContext activity), and no failure is
+    /// recorded. The next `launchUntilAccessible` evicts it through `launchAfterLeftoverExits()`.
+    ///
+    /// Use this only where the next thing that touches the app is another
+    /// `launchUntilAccessible` (or the test simply ends). Keep `terminateIfRunning()` where the
+    /// process must be gone before the code continues without a launch.
+    @MainActor
+    @discardableResult
+    func terminateAtTeardown(in test: XCTestCase) -> Bool {
+        let seconds = LaunchHealth.launchSeconds(for: self)
+        switch TeardownTerminatePolicy.decide(isRunningForeground: state == .runningForeground,
+                                              launchSeconds: seconds,
+                                              relaunched: LaunchHealth.relaunched(for: self)) {
+        case .terminate:
+            return terminateIfRunning(in: test)
+        case .leaveForNextLaunch:
+            let took = seconds.map { String(format: "%.0f", $0) } ?? "?"
+            let note = "UI-test teardown: launch took \(took) s (slow or relaunched); skipping terminate() so a stuck process cannot pass the test's time allowance; the next launch evicts it"
+            print("::warning::\(note)")
+            NSLog("AERODJ-TERMINATE-SKIPPED %@", note)
+            XCTContext.runActivity(named: note) { _ in }
+            return true
+        }
     }
 
     /// If a leftover process is already on its way out (not in the foreground),

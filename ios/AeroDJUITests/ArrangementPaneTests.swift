@@ -79,7 +79,7 @@ final class ArrangementPaneTests: XCTestCase {
         XCTAssertTrue(either.waitForExistence(timeout: 15), app.debugDescription)
         // #542: a wide iPad window is the rail layout (`folded.systemBar`), or the Studio.
         let wide = any["layout.studio"].exists || any["folded.systemBar"].waitForExistence(timeout: 5)
-        app.terminateIfRunning(in: self)
+        app.terminateAtTeardown(in: self)
         Self.probedWide = wide
         return wide
     }

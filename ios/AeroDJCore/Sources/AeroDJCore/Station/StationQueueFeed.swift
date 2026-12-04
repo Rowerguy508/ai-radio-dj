@@ -121,6 +121,10 @@ public enum StationQueueTrigger: String, Equatable, Sendable, CaseIterable {
     /// #367: a Skip landed on (or past) the queue's last song, so the natural-boundary refill
     /// before that song never ran. Station songs are appended behind the playing queue.
     case skipFill
+    /// #304 R1 (-Fry): the app is in the background at the boundary before the queue's last song,
+    /// where the refill would need the app awake. Station songs are appended behind the playing
+    /// queue so the next song can be queued behind the playing one (`BackgroundQueueTail`).
+    case tailFill
 }
 
 /// Diagnostics. Enums and counts only.
@@ -624,6 +628,34 @@ public final class StationQueueFeed<Item: Sendable> {
             return keep(.skipFill, .notReady)
         }
         log(.handedOff(.skipFill, songs: fresh.count))
+        return fresh
+    }
+
+    /// #304 R1 refill boundary (-Fry): the app is in the background playing song `playingIndex` of
+    /// `queue`, and the next song is the queue's last. `BackgroundQueueTail` queues no next song
+    /// there (`.refillBoundary`), because the station refill (`queueForNextSong`) runs at that
+    /// boundary and needs the app awake, so a suspended app stopped at the end of the playing song.
+    /// Returns the staged station songs to append behind the queue (screened, songs already in
+    /// `queue` left out); the next song then has a song after it and the tail can be queued. The
+    /// last song itself is kept as it is, exactly like the refill. Nil, with nothing taken, when
+    /// the next song is not the queue's last, the playing queue is not `active`'s station (a switch
+    /// keeps today's path), playback is held, or the station's songs are not built yet. A fill
+    /// starts the build for the next one at once, so the next refill boundary can fill too.
+    public func takeForTailFill(playing playingIndex: Int, in queue: [Item], active: StationConfiguration,
+                                playbackMayStart: Bool, sameSong: (Item, Item) -> Bool) -> [Item]? {
+        let next = playingIndex + 1
+        guard playingIndex >= 0, next == queue.count - 1 else { return nil }
+        guard let key = StationQueueKey(active), key == playingKey else { return keep(.tailFill, .noStation) }
+        guard playbackMayStart else { return keep(.tailFill, .playbackHeld) }
+        guard let ready = staged, ready.key == key else {
+            prefetch(active)
+            return keep(.tailFill, .notReady)
+        }
+        let fresh = screened(ready.items, for: key).filter { item in !queue.contains { sameSong($0, item) } }
+        staged = nil
+        prefetch(active)
+        guard !fresh.isEmpty else { return keep(.tailFill, .notReady) }
+        log(.handedOff(.tailFill, songs: fresh.count))
         return fresh
     }
 

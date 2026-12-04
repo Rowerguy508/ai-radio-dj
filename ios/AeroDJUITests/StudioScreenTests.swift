@@ -142,7 +142,7 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(either.waitForExistence(timeout: 15),
                       "Neither layout.studio nor layout.compact appeared\n\(visibleIdentifiers(app))")
         let open = any["layout.studio"].exists || any["folded.systemBar"].waitForExistence(timeout: 5)
-        app.terminateIfRunning(in: self)
+        app.terminateAtTeardown(in: self)
         Self.probedOpenLayout = open
         return open
     }
@@ -852,6 +852,9 @@ final class StudioScreenTests: XCTestCase {
     }
 
     /// Collapse leaves the unfolded rail and shows the centred column. Playback stays up.
+    /// #460 (-Nova): this container has no side status column, like every iPad window, so the
+    /// collapsed player keeps the pinned column (`FoldAwareness.flatRailColumn` is nil). The
+    /// open Duo's status column is covered by the RailDLayoutTests collapsed frames.
     @MainActor
     func testCollapseUnfoldedRailShowsTheFoldedColumn() throws {
         try XCTSkipUnless(isOpenLayout, "The 640 × 820 pt container needs an iPad-size simulator window")
@@ -872,6 +875,8 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["layout.compact"].exists)
         XCTAssertFalse(app.descendants(matching: .any)["folded.systemBar"].exists)
         XCTAssertTrue(app.buttons["transport.playPause"].exists, "playback stays on screen")
+        XCTAssertFalse(app.descendants(matching: .any)["folded.collapsedRailD"].exists,
+                       "no side status column, so no collapsed Rail D (#460)")
     }
 
     /// #502: the unfolded Duo (640 × 820 pt) with the DJ on air, so the owner can see that
@@ -1063,7 +1068,8 @@ final class StudioScreenTests: XCTestCase {
     /// Build 51 issue 1: the open Duo held sideways (820 × 640 pt with its navigation bar) showed
     /// the centred column with the scrubber cut off and no Play/Skip. Now it is the rail; after
     /// Collapse the transport is pinned on screen, ⋯ and Show rail sit in the top header row,
-    /// and Show rail brings the rail back.
+    /// and Show rail brings the rail back. #460 (-Nova): no side status column here, so the
+    /// collapsed column stays the pinned one (the iPad-window path); see RailDLayoutTests.
     @MainActor
     func testOpenDuoLandscapeKeepsTheTransportOnScreenWithAndWithoutTheRail() throws {
         try XCTSkipUnless(isOpenLayout, "The 820 × 640 pt container needs an iPad-size simulator window")
@@ -1085,6 +1091,7 @@ final class StudioScreenTests: XCTestCase {
         let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: bar)
         XCTAssertEqual(XCTWaiter().wait(for: [gone], timeout: 5), .completed, "collapse left the rail up")
         XCTAssertTrue(any["folded.wideColumn"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(any["folded.collapsedRailD"].exists, "no side status column, so no collapsed Rail D (#460)")
         assertTransportOnScreen(app, window: window, box: box, "landscape, rail collapsed")
         let expand = app.buttons["folded.expandRail"]
         XCTAssertTrue(expand.waitForExistence(timeout: 5), "no way back to the rail\n\(app.debugDescription)")
@@ -1098,7 +1105,7 @@ final class StudioScreenTests: XCTestCase {
 
         expand.tap()
         XCTAssertTrue(bar.waitForExistence(timeout: 5), "Show rail did not bring the rail back\n\(app.debugDescription)")
-        app.terminateIfRunning(in: self)
+        app.terminateAtTeardown(in: self)
     }
 
     /// #461 PR 1 (-Nova): Open-Duo Landscape (820 x 640) Station Tuner renders two scrollable panes
@@ -1166,7 +1173,7 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(barFrame.minX, sidebarFrame.maxX - 1, "the rail overlaps the sidebar")
         }
         save(app, "open-sidebar-rail")
-        app.terminateIfRunning(in: self)
+        app.terminateAtTeardown(in: self)
     }
 
     /// 640 × 820, nothing playing and playing. Every control in the content column is
@@ -1245,7 +1252,7 @@ final class StudioScreenTests: XCTestCase {
                                "\(name) is still in the content column in \(scenario)")
             }
         }
-        app.terminateIfRunning(in: self)
+        app.terminateAtTeardown(in: self)
     }
 
     /// The column id names one container. More than one match means the id was copied onto its controls.
@@ -2239,7 +2246,9 @@ final class StudioScreenTests: XCTestCase {
     private func shootDuoLandscapeSlice(_ example: String, width: CGFloat, span: String, before: Bool) throws {
         let height: CGFloat = 640
         let app = launch(scenario: "splitView", splitExample: example, splitPre499Guard: before)
-        defer { app.terminate() }
+        // Bounded teardown: skips terminate() on a slow/relaunched session (it can sit ~60 s and blow
+        // the test's time allowance); the next launch evicts the process. Refs #703.
+        defer { app.terminateAtTeardown(in: self) }
         let any = app.descendants(matching: .any)
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 5), "no window")
@@ -2346,7 +2355,7 @@ final class StudioScreenTests: XCTestCase {
                                   sideBar: sample.name != "narrow")
         }
         save(app, sample.shot)
-        app.terminateIfRunning(in: self)
+        app.terminateAtTeardown(in: self)
     }
 
     @MainActor
