@@ -1111,6 +1111,8 @@ final class MusicKitService: ObservableObject {
     private func adoptQueueTail(finished: Int, next: Int, woke: Bool) {
         let armed = boundaryIsArmed(finished)
         boundaries.userRequestedChange()
+        // #444 (-Fry): a second lock-screen Next that cuts this song in its first 2 s is a Next.
+        boundaries.noteQueueTailAdopted()
         finishedEntryID = nil
         queueIndex = next
         currentTrack = queue[next]
