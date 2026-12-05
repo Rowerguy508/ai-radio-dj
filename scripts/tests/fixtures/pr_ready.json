@@ -5,7 +5,8 @@
     "base": "integration/device-duo",
     "state": "open",
     "merged": false,
-    "device_line": "NOT TESTED"
+    "device_line": "NOT TESTED",
+    "pending_reviewers": []
   },
   "base_head": "c77584179c08b4cbdffe013cad698bcb34174a99",
   "merge_base": "c77584179c08b4cbdffe013cad698bcb34174a99",
