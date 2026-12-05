@@ -503,6 +503,29 @@ def run_blocks(text):
     return blocks
 
 
+def job_blocks(text):
+    """Map job id -> the job's YAML body (comment lines kept). jobs at 2 spaces."""
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    lines = code.splitlines()
+    try:
+        start = lines.index("jobs:") + 1
+    except ValueError:
+        return {}
+    out, current, buf = {}, None, []
+    def flush():
+        if current is not None:
+            out[current] = "\n".join(buf) + "\n"
+    for line in lines[start:]:
+        m = re.match(r"^  ([A-Za-z_][\w-]*):\s*$", line)
+        if m:
+            flush()
+            current, buf = m.group(1), [line]
+        else:
+            buf.append(line)
+    flush()
+    return out
+
+
 class WorkflowFile(unittest.TestCase):
     def setUp(self):
         with open(WORKFLOW) as f:
@@ -543,30 +566,50 @@ class WorkflowFile(unittest.TestCase):
         self.assertIn("--check", self.code)
         self.assertIn('--expect-head "$EXPECT_HEAD"', self.code)
 
-    def test_every_checkout_is_the_pr_base_sha(self):
-        """Sentinel / #748: the script and its config come from the base, never the PR head."""
-        uses = [m.start() for m in re.finditer(r"uses:\s*actions/checkout@v4", self.code)]
-        self.assertEqual(len(uses), 2)
-        for i, pos in enumerate(uses):
-            nxt = uses[i + 1] if i + 1 < len(uses) else len(self.code)
-            block = self.code[pos:nxt]
-            self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", block, block)
-            self.assertIn("persist-credentials: false", block)
-            self.assertNotIn("github.event.pull_request.head.sha", block)
-            self.assertNotIn("github.sha", block)
+    def test_gate_job_checks_out_the_pr_base_sha(self):
+        """Orion option A: only the gate job checks out the base; it never runs head code."""
+        jobs = job_blocks(self.text)
+        self.assertIn("merge-readiness", jobs)
+        gate = jobs["merge-readiness"]
+        self.assertIn("uses: actions/checkout@v4", gate)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", gate)
+        self.assertIn("persist-credentials: false", gate)
+        self.assertIn('got="$(git rev-parse HEAD)"', gate)
+        self.assertIn('[ "$got" != "$BASE_SHA" ]', gate)
+        self.assertIn("Base script has no --check", gate)
+        self.assertIn('if [ "$enforce" -eq 0 ]; then', gate)
+        # The gate has the token, but its checkout is the base, not the head.
+        self.assertIn("GH_TOKEN: ${{ github.token }}", gate)
+        self.assertNotIn("github.event.pull_request.head.sha }}", gate.split("EXPECT_HEAD:", 1)[0])
+        self.assertNotIn("ref: ${{ github.sha }}", gate)
+        self.assertNotIn("ref: ${{ github.event.pull_request.head.sha }}", gate)
 
-    def test_no_step_checks_out_or_runs_head_code(self):
-        blocks = "\n".join(run_blocks(self.text))
-        for forbidden in ("git checkout", "git switch", "git clone", "git fetch", "git pull",
-                          "github.event.pull_request.head", "github.sha", "refs/pull/",
-                          "actions/checkout"):
-            self.assertNotIn(forbidden, blocks, forbidden)
-        # Self-check: the running tree must be the base sha from env (API metadata, not a checkout of head).
-        self.assertIn('got="$(git rev-parse HEAD)"', blocks)
-        self.assertIn('[ "$got" != "$BASE_SHA" ]', blocks)
-        # Bootstrap: if the base script has no --check, report-only and do not fail the job.
-        self.assertIn("Base script has no --check", blocks)
-        self.assertIn('if [ "$enforce" -eq 0 ]; then', blocks)
+    def test_tests_job_runs_pr_code_without_a_token(self):
+        """Orion option A: tests use the default pull_request checkout, no token, no secrets."""
+        jobs = job_blocks(self.text)
+        self.assertIn("merge-readiness-tests", jobs)
+        tests = jobs["merge-readiness-tests"]
+        self.assertIn("uses: actions/checkout@v4", tests)
+        self.assertIn("persist-credentials: false", tests)
+        self.assertNotIn("ref:", tests)
+        self.assertNotIn("github.event.pull_request.base.sha", tests)
+        self.assertRegex(tests, r"(?m)^    permissions:\s*\{\}\s*$")
+        for forbidden in ("secrets.", "vars.", "GH_TOKEN", "github.token", "GITHUB_TOKEN"):
+            self.assertNotIn(forbidden, tests, forbidden)
+        self.assertIn("python3 -m unittest discover -s scripts/tests", tests)
+
+    def test_no_other_job_runs_head_code_with_a_token(self):
+        jobs = job_blocks(self.text)
+        self.assertEqual(set(jobs), {"merge-readiness", "merge-readiness-tests"})
+        for name, body in jobs.items():
+            has_token = any(s in body for s in ("GH_TOKEN", "github.token", "GITHUB_TOKEN", "secrets."))
+            checks_out_base = "ref: ${{ github.event.pull_request.base.sha }}" in body
+            checks_out_default = "uses: actions/checkout@v4" in body and "ref:" not in body
+            if has_token:
+                self.assertTrue(checks_out_base, f"{name} has a token but does not check out the base")
+                self.assertFalse("ref:" not in body, f"{name} has a token and a default (PR) checkout")
+            if checks_out_default:
+                self.assertFalse(has_token, f"{name} runs head code with a token")
 
     def test_not_ready_exit_is_captured_under_bash_e(self):
         # The runner uses `bash -e`. A bare `python3 ...; rc=$?` never assigns rc when

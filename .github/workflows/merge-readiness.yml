@@ -11,10 +11,12 @@ name: Merge readiness
 #      PR is excluded),
 #   4. no reviewer is pending (requested reviewers and teams empty, no unanswered change request).
 #
-# The script, its tests, and the ios.yml / ci.yml it parses are taken from the PR *base*
-# (`github.event.pull_request.base.sha`). PR metadata (head sha, check runs, comments, reviews,
-# body) is read only through the API. Nothing from the PR head is checked out or executed
-# (Sentinel on #748).
+# Split (Orion, option A on #748): the merge-readiness *gate* job checks out the PR *base*
+# (`github.event.pull_request.base.sha`) and runs that copy of the script. The ios.yml / ci.yml
+# it parses also come from that tree (or from the API at the base head). PR metadata (head sha,
+# check runs, comments, reviews, body) is read only through the API. The *tests* job uses the
+# default pull_request checkout of the PR's own code, with job-level `permissions: {}`, no
+# GITHUB_TOKEN, no secrets and no vars. Only the gate job has a token, and it does not run head code.
 #
 # Under `pull_request`, the workflow YAML itself still comes from the PR's merge ref, so a PR
 # that edits this file is reviewed like any other change. The check stays advisory. Switching
@@ -132,29 +134,17 @@ jobs:
           exit "$rc"
 
   # The script's tests need no network: fixtures only. Nothing ran them before (#556 item 4).
-  # Same rule as the check job: run the base copy, never the PR head.
+  # Orion option A: this job tests the PR's own code (default pull_request checkout). It has
+  # no token, no secrets and no vars. Only the gate job above checks out the base.
   merge-readiness-tests:
     name: Merge readiness script tests
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    permissions: {}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-      - name: Run scripts/tests from the PR base
-        run: |
-          set -uo pipefail
-          if [ -z "${BASE_SHA:-}" ]; then
-            echo "::error::No PR base sha; refusing to run."
-            exit 1
-          fi
-          got="$(git rev-parse HEAD)"
-          if [ "$got" != "$BASE_SHA" ]; then
-            echo "::error::Checkout is $got, not the PR base $BASE_SHA. Refusing to run."
-            exit 1
-          fi
-          python3 -m unittest discover -s scripts/tests -v
+      - name: Run scripts/tests
+        run: python3 -m unittest discover -s scripts/tests -v
