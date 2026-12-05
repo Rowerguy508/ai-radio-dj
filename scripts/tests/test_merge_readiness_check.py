@@ -543,6 +543,31 @@ class WorkflowFile(unittest.TestCase):
         self.assertIn("--check", self.code)
         self.assertIn('--expect-head "$EXPECT_HEAD"', self.code)
 
+    def test_every_checkout_is_the_pr_base_sha(self):
+        """Sentinel / #748: the script and its config come from the base, never the PR head."""
+        uses = [m.start() for m in re.finditer(r"uses:\s*actions/checkout@v4", self.code)]
+        self.assertEqual(len(uses), 2)
+        for i, pos in enumerate(uses):
+            nxt = uses[i + 1] if i + 1 < len(uses) else len(self.code)
+            block = self.code[pos:nxt]
+            self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", block, block)
+            self.assertIn("persist-credentials: false", block)
+            self.assertNotIn("github.event.pull_request.head.sha", block)
+            self.assertNotIn("github.sha", block)
+
+    def test_no_step_checks_out_or_runs_head_code(self):
+        blocks = "\n".join(run_blocks(self.text))
+        for forbidden in ("git checkout", "git switch", "git clone", "git fetch", "git pull",
+                          "github.event.pull_request.head", "github.sha", "refs/pull/",
+                          "actions/checkout"):
+            self.assertNotIn(forbidden, blocks, forbidden)
+        # Self-check: the running tree must be the base sha from env (API metadata, not a checkout of head).
+        self.assertIn('got="$(git rev-parse HEAD)"', blocks)
+        self.assertIn('[ "$got" != "$BASE_SHA" ]', blocks)
+        # Bootstrap: if the base script has no --check, report-only and do not fail the job.
+        self.assertIn("Base script has no --check", blocks)
+        self.assertIn('if [ "$enforce" -eq 0 ]; then', blocks)
+
     def test_not_ready_exit_is_captured_under_bash_e(self):
         # The runner uses `bash -e`. A bare `python3 ...; rc=$?` never assigns rc when
         # the script exits 2, so the report never prints (run 47513390208).
