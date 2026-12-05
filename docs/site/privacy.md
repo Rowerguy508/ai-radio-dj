@@ -1,6 +1,6 @@
 # OnAirly Privacy Policy
 
-_Last updated: November 23, 2026_
+_Last updated: December 2, 2026_
 
 ## The short version
 
@@ -28,7 +28,7 @@ Your coordinates and your location itself are never sent, but a local news line 
 
 How it's stored: our server keeps a short technical log without the text, plus the App Attest security and quota records described under Data we collect below. Model training is turned off for our ElevenLabs account, but zero retention is not enabled, and ElevenLabs may keep the text and audio it receives under [its own privacy policy](https://elevenlabs.io/privacy-policy).
 
-You can switch back to the on-device voice at any time in Settings. Turning the cloud voice off stops future sends from the next line and deletes the saved cloud clips on your device. It does not delete text or audio already sent to ElevenLabs (governed by ElevenLabs' privacy policy), and server-side App Attest records expire automatically on the timers below. Cloud clips of library songs and station names are kept between launches, for up to 7 days, so the same words aren't sent again. "Delete DJ clips, ratings and location" deletes them, along with the cloud clips made from your calendar, notes and shared items.
+You can switch back to the on-device voice at any time in Tune → DJ. Turning the cloud voice off stops future sends from the next line and deletes the saved cloud clips on your device. It does not delete text or audio already sent to ElevenLabs (governed by ElevenLabs' privacy policy), and server-side App Attest records expire automatically on the timers below. Cloud clips of library songs and station names are kept between launches, for up to 7 days, so the same words aren't sent again. "Delete DJ clips, ratings and location" deletes them, along with the cloud clips made from your calendar, notes and shared items.
 
 ## Local news and weather
 
@@ -66,7 +66,7 @@ OnAirly is rated 13+.
 
 ## Your choices
 
-You can deny or revoke calendar, Apple Music and location access in iOS Settings, stop using your calendar or Markdown notes in the app's Connections, delete shared items in the app, or turn off cloud voice in Settings. "Delete DJ clips, ratings and location" removes saved spoken clips, ratings and location data on your device. Deleting the app removes everything it stored on your device. Server-side App Attest records expire automatically (90-day sliding TTL for key records; 2-day TTL for daily counters; 90 days for a revocation entry) and are not deleted on demand; text already sent to ElevenLabs while cloud voice was on cannot be remotely deleted by OnAirly and remains subject to ElevenLabs' privacy policy.
+You can deny or revoke calendar, Apple Music and location access in iOS Settings, stop using your calendar or Markdown notes in the app's Connections, delete shared items in the app, or turn off cloud voice in Tune → DJ. "Delete DJ clips, ratings and location" removes saved spoken clips, ratings and location data on your device. Deleting the app removes everything it stored on your device. Server-side App Attest records expire automatically (90-day sliding TTL for key records; 2-day TTL for daily counters; 90 days for a revocation entry) and are not deleted on demand; text already sent to ElevenLabs while cloud voice was on cannot be remotely deleted by OnAirly and remains subject to ElevenLabs' privacy policy.
 
 ## Changes
 
