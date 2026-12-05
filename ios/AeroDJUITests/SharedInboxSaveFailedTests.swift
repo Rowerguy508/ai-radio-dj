@@ -34,12 +34,20 @@ final class SharedInboxSaveFailedTests: XCTestCase {
         let alert = app.alerts["Something went wrong"]
         let trailing = CGVector(dx: 0.95, dy: 0.5)
         var shown = false
-        for _ in 0..<3 where !shown {
+        for attempt in 1...3 where !shown {
             let ready = XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "exists == true AND isHittable == true"),
                 object: toggle
             )
             XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, app.debugDescription)
+            // #728: the first tap can be dropped while the list is still settling. Later taps
+            // already happen only while no alert is showing; log them so repeats show up in CI,
+            // same as the #654 relaunch warning.
+            if attempt > 1 {
+                let note = "#728 save-failed: first tap on the include switch raised no alert; tapping again (attempt \(attempt) of 3, \(name))"
+                print("::warning::\(note)")
+                NSLog("AERODJ-TAP-RETRY %@", note)
+            }
             toggle.coordinate(withNormalizedOffset: trailing).tap()
             shown = alert.waitForExistence(timeout: 5)
         }
