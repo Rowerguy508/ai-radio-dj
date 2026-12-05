@@ -38,11 +38,16 @@ public struct FactInterludeComposer: Sendable {
     /// A news summary line ("From <outlet>: <summary>.") in an ordinary break.
     public var maxNewsLineSeconds: Int
     public static let rainChanceToMention = 40
+    /// #200 (-Echo): weather lines in the DJ house style (`WeatherHouseStyle`) instead of the plain
+    /// templates. Defaults to `WeatherHouseStyle.isEnabled` (off) until the owner OKs the copy.
+    public var weatherHouseStyle: Bool
 
-    public init(cadence: DJCadence = DJCadence(), maxExtraLineSeconds: Int = 5, maxNewsLineSeconds: Int = 7) {
+    public init(cadence: DJCadence = DJCadence(), maxExtraLineSeconds: Int = 5, maxNewsLineSeconds: Int = 7,
+                weatherHouseStyle: Bool = WeatherHouseStyle.isEnabled) {
         self.maxExtraLineSeconds = maxExtraLineSeconds
         self.maxBriefingSeconds = cadence.maxBriefingBreakSeconds
         self.maxNewsLineSeconds = maxNewsLineSeconds
+        self.weatherHouseStyle = weatherHouseStyle
     }
 
     /// One fact line for an ordinary break, if a fact is still true at `airBy`: weather or a local
@@ -54,6 +59,20 @@ public struct FactInterludeComposer: Sendable {
         for kind in order {
             for fact in facts where fact.kind == kind {
                 guard fact.isLive(at: airBy) else { counts.expired += 1; continue }
+                if weatherHouseStyle, case .weather(let w) = fact.payload {
+                    // House style: fresh-only, and the first template in rotation that fits the cap.
+                    // `variant / 2` is the template rotation and is coupled to the order above: even
+                    // variants put weather first, so weather only ever sees even `variant`, and the
+                    // halving keeps successive weather breaks on successive templates.
+                    switch WeatherHouseStyle.shortLine(w, fact: fact, airBy: airBy, variant: variant / 2,
+                                                       capSeconds: maxExtraLineSeconds) {
+                    case .line(let line): counts.kept += 1; return line
+                    case .stale: counts.expired += 1
+                    case .missingData: counts.unavailable += 1
+                    case .overCap: counts.overCap += 1
+                    }
+                    continue
+                }
                 let written: (String, [BroadcastFactField])?
                 let cap: Int
                 switch fact.payload {
@@ -82,12 +101,25 @@ public struct FactInterludeComposer: Sendable {
     /// Weather (then approved sentences) for a briefing interlude, fitted to `maxBriefingSeconds`
     /// (estimate). News is ordinary-break only this round and is skipped here. Facts not true at
     /// `airBy` are dropped and counted, never moved to a later show.
-    public func briefingLines(from facts: [BroadcastFact], airBy: Date, counts: inout FactCueCounts) -> [FactLine] {
+    public func briefingLines(from facts: [BroadcastFact], airBy: Date, variant: Int = 0,
+                              counts: inout FactCueCounts) -> [FactLine] {
         var lines: [FactLine] = []
         var budget = maxBriefingSeconds
         let ordered = facts.filter { $0.kind == .weather } + facts.filter { [.personal, .artistInfo].contains($0.kind) }
         for fact in ordered {
             guard fact.isLive(at: airBy) else { counts.expired += 1; continue }
+            if weatherHouseStyle, case .weather(let w) = fact.payload {
+                switch WeatherHouseStyle.briefingLine(w, fact: fact, airBy: airBy, variant: variant, capSeconds: budget) {
+                case .line(let line):
+                    budget -= line.estimatedSeconds
+                    counts.kept += 1
+                    lines.append(line)
+                case .stale: counts.expired += 1
+                case .missingData: counts.unavailable += 1
+                case .overCap: counts.overCap += 1
+                }
+                continue
+            }
             let written: (String, [BroadcastFactField])?
             switch fact.payload {
             case .weather(let w): written = Self.longWeather(w, credit: fact.attribution)
@@ -205,17 +237,24 @@ public final class FactExtraLineSource: DJBreakExtraLineSource, @unchecked Senda
     private let lock = NSLock()
     private var facts: [BroadcastFact] = []
     private var variant = 0
+    /// #200 (-Echo): one step per briefing offered, so successive briefings rotate the phrasing
+    /// (the composer's `variant`). Separate from `variant`, which pairs with the ordinary-break order.
+    private var briefingVariant = 0
     private var counts = FactCueCounts()
     private let composer: FactInterludeComposer
     private let now: @Sendable () -> Date
     /// How far ahead a planned line may air. A fact that ends sooner is not offered.
     private let airLead: TimeInterval
+    /// #200 (-Echo): offer a weather line to briefing breaks. `WeatherInterludes.isEnabled` (off).
+    private let briefingWeather: Bool
 
     public init(composer: FactInterludeComposer = FactInterludeComposer(), airLead: TimeInterval = 5 * 60,
-                now: @escaping @Sendable () -> Date = DJBreakPreparer.systemNow) {
+                now: @escaping @Sendable () -> Date = DJBreakPreparer.systemNow,
+                briefingWeather: Bool = WeatherInterludes.isEnabled) {
         self.composer = composer
         self.airLead = airLead
         self.now = now
+        self.briefingWeather = briefingWeather
     }
 
     public func update(_ facts: [BroadcastFact]) { lock.withLock { self.facts = facts } }
@@ -230,6 +269,28 @@ public final class FactExtraLineSource: DJBreakExtraLineSource, @unchecked Senda
             facts.removeAll { !$0.isLive(at: now()) }
             defer { variant += 1 }
             return composer.extraLine(from: facts, airBy: airBy, variant: variant, counts: &counts)?.extraLine
+        }
+    }
+
+    /// #200 (-Echo): the weather line for a briefing break, from `composer.briefingLines` (weather
+    /// facts only), fitted to `budgetSeconds`. Flag off: nothing, and nothing counted. A fact that
+    /// is not true at air time is counted `expired` and stays out: never kept for a later show.
+    public func briefingLines(budgetSeconds: Int) -> DJBriefingExtraLines {
+        guard briefingWeather, budgetSeconds > 0 else { return DJBriefingExtraLines() }
+        return lock.withLock {
+            let airBy = now().addingTimeInterval(airLead)
+            var fitted = composer
+            fitted.maxBriefingSeconds = budgetSeconds
+            var skipped = FactCueCounts()
+            defer { briefingVariant += 1 }
+            let lines = fitted.briefingLines(from: facts.filter { $0.kind == .weather }, airBy: airBy,
+                                             variant: briefingVariant, counts: &skipped)
+            counts.expired += skipped.expired
+            counts.overCap += skipped.overCap
+            counts.unavailable += skipped.unavailable
+            // Not `kept`: an offer is not a line in a break. `DJScriptWriter.plan` counts kept
+            // when it takes the line (`DJSessionPlan.briefingFactSkips`).
+            return DJBriefingExtraLines(lines: lines.map(\.extraLine), skipped: skipped)
         }
     }
 }

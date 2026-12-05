@@ -2144,6 +2144,112 @@ final class CreatedStationSupersession217Tests: XCTestCase {
         XCTAssertFalse(intro.begins.contains(firstID.uuidString), "the superseded tap must never narrate")
     }
 
+    // #217: user Pause cancels a pending created-station start the same way
+    // StationQueuePlayer wires music.onUserPaused to cancelCreatedStationStart()
+    // (CreatedStationStarter.cancelPending()). The queue is not replaced. Once
+    // the late build finishes, nothing starts and no intro begins.
+    func testUserPauseCancelsPendingCreatedStationStartWithNoLateStartOrIntro() async throws {
+        let catalog = QueueFakeCatalog()
+        await catalog.holdAllCalls()
+        let model = await makeStation(active: .default)
+        let feed = makeFeed(catalog)
+        feed.follow(model)
+        let player = FakePlayer()
+        let intro = FakeIntro()
+        var aired = 0
+        let starter = makeStarter(feed, intro: intro, aired: { aired += 1 })
+        let createdID = UUID()
+
+        let waitingTap = Task {
+            await starter.open(
+                .userTap, recipeID: createdID, introFacts: self.introFacts(id: createdID, name: "Created"),
+                authorize: {},
+                apply: {
+                    await model.applyRecipe(StationRecipe(name: "Created", configuration: self.createdConfig))
+                    return true
+                },
+                active: { model.active },
+                nothingQueued: { player.nothingQueued },
+                playingStation: { player.playingStation },
+                queueEpoch: { player.epoch },
+                transport: { player.transport },
+                start: { player.play($0, station: StationQueueKey(model.active)) })
+        }
+
+        for _ in 0..<500 {
+            if await catalog.isHolding { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let isHolding = await catalog.isHolding
+        XCTAssertTrue(isHolding, "the created tap is waiting on the catalog build")
+
+        // Pause: only cancelPending, as onUserPaused does. queueEpoch stays the same.
+        player.transport = .paused
+        starter.cancelPending()
+        XCTAssertNil(starter.currentRecipeID, "Pause clears the pending created station")
+
+        await catalog.release()
+        let outcome = await waitingTap.value
+        XCTAssertEqual(outcome, .notStarted(.superseded))
+        XCTAssertEqual(player.starts, [], "a paused pending start must not start late")
+        try await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertFalse(intro.begins.contains(createdID.uuidString), "no intro for the created station")
+        XCTAssertEqual(intro.begins, [])
+        XCTAssertEqual(aired, 0)
+    }
+
+    // #217: an external queue replace (a song tap) cancels a pending created-station start
+    // the same way StationQueuePlayer.onQueueReplaced does for a non-own start: the
+    // queue epoch bumps, then cancelPending(). The created tap is held inside
+    // authorize(), where an epoch bump alone is not enough (open re-reads the epoch
+    // after apply returns). The late apply must not start or intro the created station.
+    func testExternalQueueReplaceCancelsPendingCreatedStationStartWithNoLateStartOrIntro() async throws {
+        let model = await makeStation(active: .default)
+        let feed = makeFeed(QueueFakeCatalog())
+        feed.follow(model)
+        let player = FakePlayer()
+        let intro = FakeIntro()
+        var aired = 0
+        let starter = makeStarter(feed, intro: intro, aired: { aired += 1 })
+        let createdID = UUID()
+        let gate = ApplyGate()
+
+        let waitingTap = Task {
+            await starter.open(
+                .userTap, recipeID: createdID, introFacts: self.introFacts(id: createdID, name: "Created"),
+                authorize: { await gate.wait() },
+                apply: {
+                    await model.applyRecipe(StationRecipe(name: "Created", configuration: self.createdConfig))
+                    return true
+                },
+                active: { model.active },
+                nothingQueued: { player.nothingQueued },
+                playingStation: { player.playingStation },
+                queueEpoch: { player.epoch },
+                transport: { player.transport },
+                start: { player.play($0, station: StationQueueKey(model.active)) })
+        }
+
+        for _ in 0..<500 where !gate.entered { await Task.yield() }
+        XCTAssertTrue(gate.entered, "the created tap is inside authorize()")
+
+        // External replace, as onQueueReplaced reports a song tap: bump the epoch,
+        // cancelPending, the new queue is not a station queue.
+        player.play(["song-tap"], station: nil)
+        starter.cancelPending()
+        feed.queueStarted(for: model.committedDisplayed, songCount: 1)
+        XCTAssertNil(starter.currentRecipeID, "an external replace clears the pending created station")
+
+        gate.release()
+        let outcome = await waitingTap.value
+        XCTAssertEqual(outcome, .notStarted(.superseded))
+        XCTAssertEqual(player.starts, [["song-tap"]], "the created station must not start late")
+        try await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertFalse(intro.begins.contains(createdID.uuidString), "no intro for the created station")
+        XCTAssertEqual(intro.begins, [])
+        XCTAssertEqual(aired, 0)
+    }
+
     // #217: app-layer wiring check ensuring user Pause and external queue replacements cancel
     // any in-flight station start.
     func testAppWiringCancelsPendingStationStartOnPauseAndExternalQueueReplace() throws {
@@ -2256,5 +2362,216 @@ final class SongTapDuringStationApply298Tests: XCTestCase {
         // Later, Play with nothing queued starts the tapped station.
         let idle = try XCTUnwrap(feed.takeForIdleStart(active: model.active))
         XCTAssertTrue(idle.allSatisfy { $0.hasPrefix("a-") }, "idle Play starts the tapped station")
+    }
+}
+
+// #304 R1, refill-boundary residual (-Fry). In the background the player gets the next station song
+// behind the playing one (`BackgroundQueueTail`, #617), so MusicKit advances on its own while iOS
+// suspends the app. That never happened at the boundary before the queue's last song: the station
+// refill runs there (`queueForNextSong`), and it needs the app awake. A suspended app stopped there.
+// Now, at that boundary in the background, the station's staged songs are appended behind the queue
+// first (like the #367 Skip fill), so the next song is no longer the last and the tail is queued.
+@MainActor
+final class StationTailFillTests: XCTestCase {
+    private let queue = ["a", "b", "c"]
+
+    private func fill(_ feed: StationQueueFeed<String>, playing index: Int, in queue: [String],
+                      active: StationConfiguration = refillStation, mayStart: Bool = true) -> [String]? {
+        feed.takeForTailFill(playing: index, in: queue, active: active, playbackMayStart: mayStart, sameSong: ==)
+    }
+
+    private func backgrounded() -> BackgroundQueueTail {
+        var tail = BackgroundQueueTail()
+        tail.sceneEnteredBackground()
+        return tail
+    }
+
+    private func widen(_ tail: BackgroundQueueTail, index: Int, count: Int) -> BackgroundQueueTail.WidenDecision {
+        tail.widen(queueIndex: index, queueCount: count, loadedIndex: index, headPlaying: true, headPosition: 30,
+                   boundaryWorkArmed: false)
+    }
+
+    /// The residual itself: playing "b", the next song "c" is the queue's last, so no tail was queued.
+    /// With the station's songs appended first, "c" has a song after it and the tail is queued.
+    func testAtTheRefillBoundaryTheStationsSongsAreAppendedSoTheTailIsQueued() async throws {
+        let recorder = QueueEventRecorder()
+        let feed = await refillFeed(recorder: recorder)
+        let tail = backgrounded()
+        XCTAssertEqual(widen(tail, index: 1, count: queue.count), .keepOneSong(.refillBoundary), "the residual")
+        let songs = try XCTUnwrap(fill(feed, playing: 1, in: queue), "the refill boundary in the background")
+        XCTAssertFalse(songs.isEmpty)
+        XCTAssertTrue(Set(songs).isDisjoint(with: queue), "only songs not already queued")
+        XCTAssertNil(feed.stagedCount, "used up")
+        XCTAssertTrue(recorder.events.contains(.handedOff(.tailFill, songs: songs.count)))
+        XCTAssertEqual(widen(tail, index: 1, count: queue.count + songs.count), .queueNext(afterIndex: 1, nextIndex: 2),
+                       "the next song is queued behind the playing one, so a suspended app still advances")
+    }
+
+    /// Away from the refill boundary nothing is taken: the tail is queued as before, and the natural
+    /// refill keeps the staged songs.
+    func testAwayFromTheRefillBoundaryNothingIsTaken() async {
+        let recorder = QueueEventRecorder()
+        let feed = await refillFeed(recorder: recorder)
+        let staged = feed.stagedCount
+        let long = ["a", "b", "c", "d", "e", "f"]
+        XCTAssertNil(fill(feed, playing: 1, in: long), "two songs still follow the next one")
+        XCTAssertNil(fill(feed, playing: 0, in: queue), "the next song is not the last")
+        XCTAssertNil(fill(feed, playing: 2, in: queue), "the last song itself: not this boundary")
+        XCTAssertEqual(feed.stagedCount, staged)
+        XCTAssertFalse(recorder.events.contains { if case .handedOff(.tailFill, _) = $0 { true } else { false } })
+        XCTAssertNotNil(next(feed, after: 1, in: queue), "the natural refill before the last song is unchanged")
+    }
+
+    func testNotBuiltYetKeepsOneSongAndStartsTheBuild() async {
+        let recorder = QueueEventRecorder()
+        let feed = makeFeed(QueueFakeCatalog(), recorder: recorder)
+        feed.queueStarted(for: refillStation)
+        XCTAssertNil(fill(feed, playing: 1, in: queue))
+        XCTAssertEqual(recorder.events.last, .keptCurrentQueue(.tailFill, .notReady))
+        await until({ feed.stagedKey == StationQueueKey(refillStation) }, "a later background poll can fill")
+        XCTAssertNotNil(fill(feed, playing: 1, in: queue))
+    }
+
+    /// A station change pending at the boundary keeps today's path (the switch needs the app awake).
+    func testAQueueOfAnotherStationTakesNothing() async {
+        let recorder = QueueEventRecorder()
+        let feed = await refillFeed(recorder: recorder)
+        let staged = feed.stagedCount
+        XCTAssertNil(fill(feed, playing: 1, in: queue, active: station([seed(.artist, "other")])))
+        XCTAssertEqual(recorder.events.last, .keptCurrentQueue(.tailFill, .noStation))
+        XCTAssertEqual(feed.stagedCount, staged)
+    }
+
+    /// Held playback (user pause during a break, interruption): same rule as the boundary refill.
+    func testHeldPlaybackTakesNothing() async {
+        let recorder = QueueEventRecorder()
+        let feed = await refillFeed(recorder: recorder)
+        let staged = feed.stagedCount
+        XCTAssertNil(fill(feed, playing: 1, in: queue, mayStart: false))
+        XCTAssertEqual(recorder.events.last, .keptCurrentQueue(.tailFill, .playbackHeld))
+        XCTAssertEqual(feed.stagedCount, staged)
+    }
+
+    func testSongsAlreadyQueuedAreLeftOut() async throws {
+        let feed = await refillFeed()
+        let twin = await refillFeed()
+        let built = try XCTUnwrap(fill(twin, playing: 1, in: queue), "the same build, from a twin feed")
+        let playing = ["a", built[0], built[1]]
+        let songs = try XCTUnwrap(fill(feed, playing: 1, in: playing))
+        XCTAssertFalse(songs.contains(built[0]))
+        XCTAssertFalse(songs.contains(built[1]))
+        XCTAssertEqual(songs, Array(built.dropFirst(2)))
+    }
+
+    func testANeverRatedSongIsNotAppended() async throws {
+        let key = try XCTUnwrap(StationQueueKey(refillStation))
+        let bias = SkipFillBias()
+        let feed = StationQueueFeed<String>(
+            resolver: CatalogStationSeedResolver(catalog: QueueFakeCatalog()),
+            materialize: { picks in picks.map(\.id) },
+            options: .init(limit: 10, seedSource: .perDay),
+            day: { 42 },
+            ratings: { bias.value })
+        feed.queueStarted(for: refillStation)
+        _ = await feed.prepare(refillStation)
+        let twin = await refillFeed()
+        let never = try XCTUnwrap(fill(twin, playing: 1, in: queue)?.first, "the first song this build appends")
+        bias.value = StationRatingBias(revision: StationRatingRevision(changes: 1, day: 42, scope: nil),
+                                       seedsFingerprint: key.seedsFingerprint, excludedSongIDs: [never])
+        let songs = try XCTUnwrap(fill(feed, playing: 1, in: queue))
+        XCTAssertFalse(songs.isEmpty)
+        XCTAssertFalse(songs.contains(never), "screened like every hand-off")
+    }
+
+    /// The claim end to end: a locked phone keeps advancing song after song, through the boundary
+    /// before the old queue's last song, up to the grown queue's own refill boundary. The fill also
+    /// starts the build for the next one at once, so that boundary can fill in turn.
+    func testALockedPhoneAdvancesThroughTheRefillBoundary() async throws {
+        let feed = await refillFeed()
+        var tail = backgrounded()
+        var playing = queue
+        var index = 0
+        var fills = 0
+        var uptime: TimeInterval = 100
+        while true {
+            var decision = widen(tail, index: index, count: playing.count)
+            if decision == .keepOneSong(.refillBoundary), fills == 0 {
+                let songs = try XCTUnwrap(fill(feed, playing: index, in: playing), "the old queue's refill boundary")
+                playing += songs
+                fills += 1
+                decision = widen(tail, index: index, count: playing.count)
+            }
+            guard case let .queueNext(after, nextIndex) = decision else { break }
+            tail.noteQueued(afterIndex: after, generation: 1, headEntryID: "e\(index)", nextSongID: playing[nextIndex])
+            uptime += 200
+            let step = tail.observe(entryID: "e\(nextIndex)", entrySongID: playing[nextIndex], queueIndex: index,
+                                    generation: 1, appNextSongID: playing[nextIndex], boundaryWorkArmed: false,
+                                    uptime: uptime)
+            XCTAssertEqual(step, .adopt(finishedIndex: index, nextIndex: nextIndex, woke: true))
+            index = nextIndex
+        }
+        XCTAssertEqual(fills, 1)
+        XCTAssertGreaterThan(playing.count, queue.count + 1)
+        XCTAssertEqual(index, playing.count - 2, "advanced past the old last song, up to the grown queue's refill boundary")
+        XCTAssertEqual(widen(tail, index: index, count: playing.count), .keepOneSong(.refillBoundary))
+        await until({ feed.stagedKey == StationQueueKey(refillStation) },
+                    "the fill already started the next build, so this boundary can fill too")
+    }
+
+    /// The background poll runs at 1 Hz. A fill that is not ready (still building, or the build
+    /// failed) is asked for again only after `fillAskSeconds`, so a failed build is not refetched
+    /// every second and the keep is not logged every second. A new boundary or queue asks at once.
+    func testTheFillIsAskedForAtMostOncePerWindowPerBoundary() {
+        var tail = backgrounded()
+        XCTAssertTrue(tail.mayAskForFill(afterIndex: 4, generation: 2, uptime: 100))
+        XCTAssertFalse(tail.mayAskForFill(afterIndex: 4, generation: 2, uptime: 101), "the next poll does not ask again")
+        XCTAssertFalse(tail.mayAskForFill(afterIndex: 4, generation: 2, uptime: 100 + BackgroundQueueTail.fillAskSeconds - 0.5))
+        XCTAssertTrue(tail.mayAskForFill(afterIndex: 4, generation: 2, uptime: 100 + BackgroundQueueTail.fillAskSeconds),
+                      "a later poll asks again, so a build that finished meanwhile still fills")
+        XCTAssertTrue(tail.mayAskForFill(afterIndex: 5, generation: 2, uptime: 116), "another boundary asks at once")
+        XCTAssertTrue(tail.mayAskForFill(afterIndex: 5, generation: 3, uptime: 117), "a new queue asks at once")
+        XCTAssertGreaterThanOrEqual(BackgroundQueueTail.fillAskSeconds, 5)
+        XCTAssertLessThanOrEqual(BackgroundQueueTail.fillAskSeconds, 60, "well inside a song")
+    }
+
+    // MARK: - App wiring (source checks; the app target does not build on Linux)
+
+    private static let ios = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+    private func source(_ path: String) throws -> String {
+        try String(contentsOf: Self.ios.appendingPathComponent(path), encoding: .utf8)
+    }
+
+    /// `queueNextSongIfAllowed` asks for the fill only at the refill boundary, then asks the tail
+    /// policy again with the grown queue, before the insert.
+    func testTheTailStepFillsAtTheRefillBoundaryBeforeTheInsert() throws {
+        let service = try source("AeroDJ/MusicKitService.swift")
+        let fn = try XCTUnwrap(service.range(of: "private func queueNextSongIfAllowed("))
+        let body = service[fn.lowerBound...].prefix(2400)
+        let check = try XCTUnwrap(body.range(of: "if decision == .keepOneSong(.refillBoundary),"))
+        let hook = try XCTUnwrap(body.range(of: "stationSongsBeforeTail?(index)"))
+        let ask = try XCTUnwrap(body.range(of: "queueTail.mayAskForFill(afterIndex: index"))
+        let again = try XCTUnwrap(body.range(of: "if queue.count > count { decision = widen() }"))
+        let insert = try XCTUnwrap(body.range(of: "queueTail.noteQueued("))
+        XCTAssertLessThan(check.lowerBound, ask.lowerBound)
+        XCTAssertLessThan(ask.lowerBound, hook.lowerBound, "the fill is asked for at most once per window, not on every poll")
+        XCTAssertLessThan(hook.lowerBound, again.lowerBound)
+        XCTAssertLessThan(again.lowerBound, insert.lowerBound)
+        XCTAssertTrue(service.contains("var stationSongsBeforeTail: (@MainActor (_ playingIndex: Int) -> Void)?"))
+    }
+
+    /// Only a queue the station started grows (same rule as the #367 Skip fill), and the songs go
+    /// through the same append as the Skip fill, so the DJ session plans their breaks.
+    func testTheStationPlayerAppendsTheTailFillLikeTheSkipFill() throws {
+        let player = try source("AeroDJ/StationQueuePlayer.swift")
+        let hook = try XCTUnwrap(player.range(of: "music.stationSongsBeforeTail = { [weak self] playingIndex in"))
+        let body = player[hook.lowerBound...].prefix(700)
+        let owns = try XCTUnwrap(body.range(of: "self.stationOwnsQueue"))
+        let take = try XCTUnwrap(body.range(of: "self.feed.takeForTailFill(playing: playingIndex"))
+        let append = try XCTUnwrap(body.range(of: "self.appendStationSongs(tracks, after: first)"))
+        XCTAssertLessThan(owns.lowerBound, take.lowerBound, "a tapped queue takes nothing")
+        XCTAssertLessThan(take.lowerBound, append.lowerBound)
+        XCTAssertTrue(body.contains("playbackMayStart: self.music.mayAutoResume"))
     }
 }

@@ -132,9 +132,18 @@ final class PaidVoiceAgeGateTests: XCTestCase {
             cloudScope: {
                 PaidVoiceAgeGate.allowsCloudVoice(age) && consent == .accepted ? .transitionsOnly : .noLines
             })
+        // The planned time check renders in the prepare task after the main cues (`renderTimeCheck`).
+        // With the production wait (`ContinuousClock`) and `Date()`, the planned line lands in
+        // `results[k]` on the real clock, after `readyOutcome` has already returned the main break:
+        // `first` (read before) and `kept` (read after) then differ by one cue ("Coming up on 2:50").
+        // The gate tests do not assert on time checks, so the time-check wait parks until cancelled
+        // (preparer freed or cancelled) and the clock is the same fixed instant `AdjustableClock`
+        // starts at: nothing in the rig reads the wall clock or races it.
         let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { false },
                                        cloudVoiceConsent: { consent == .accepted && age.isAdultConfirmed },
-                                       age: age)
+                                       age: age,
+                                       now: { Date(timeIntervalSince1970: 1_000_000) },
+                                       sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
         return (preparer, cloud)
     }
 

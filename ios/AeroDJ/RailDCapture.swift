@@ -30,6 +30,13 @@ struct RailDCaptureContainer: View {
     static let deviceWindowKey = "AeroDJRailDDeviceWindow"
     static let deviceWindowSize = CGSize(width: 951, height: 669)
 
+    /// #460 (-Nova): the collapsed frames draw the open Duo's trailing status column as a
+    /// trailing safe-area inset (≈ 73 pt in the owner's build 54 @3x shots,
+    /// `DuoStationsLayout.statusColumnClearance`'s note), which no iPad simulator window has.
+    /// The collapsed player reads it like the device's (`FoldAwareness.flatRailColumn`). Every
+    /// other frame keeps no inset, so its shot is unchanged.
+    static let openStatusColumn: CGFloat = 73
+
     /// #507 rest (-Nova): the fold the system reports in book pose, margins included, for
     /// `railDLandscapeSpreadReportedFold`. A scenario, not launch arguments, as on Stations
     /// (`StationsLayoutCaptureScenario.reportedFoldBand`): the argument override never reached
@@ -49,6 +56,22 @@ struct RailDCaptureContainer: View {
     /// of the art. Everywhere else the card stays hidden from accessibility (run 45546301685: no
     /// `folded.artCard.*` in the tree). Accessibility only; no pixel changes.
     static var exposesArtCard: Bool { UserDefaults.standard.bool(forKey: closedStatusColumnKey) }
+
+    /// Owner (Nov 27, -Nova): the same launch exposes the station, song and artist Texts' own
+    /// frames (`CaptureNameFrames` in FoldedPlayer.swift) so the AX tests can check the names
+    /// wrap instead of truncating. Accessibility only; a 0.001-alpha fill in that capture only.
+    static var exposesNameFrames: Bool { UserDefaults.standard.bool(forKey: closedStatusColumnKey) }
+
+    /// #668 AX5 follow-up (-Nova): `-AeroDJCaptureHidesTestStationTag YES` draws the closed-Duo
+    /// status-column frame without the TEST STATION tag, so the owner's AX3 / AX5 name shots show the
+    /// names alone. Only `RailDLayoutTests`' AX status-column tests pass it, and it applies only
+    /// with the status column on the closed Duo (`hidesTestStationTag(for:)`). Every other capture,
+    /// including the default-size status-column shot, keeps the tag and its pixels. DEBUG-only file.
+    static let hidesTestStationTagKey = "AeroDJCaptureHidesTestStationTag"
+
+    static func hidesTestStationTag(for scenario: StudioCaptureScenario) -> Bool {
+        closedStatusColumn(for: scenario) > 0.5 && UserDefaults.standard.bool(forKey: hidesTestStationTagKey)
+    }
 
     /// The injected column width for this scenario: 0 unless the launch asks for it on the closed Duo.
     static func closedStatusColumn(for scenario: StudioCaptureScenario) -> Double {
@@ -152,6 +175,31 @@ struct RailDCaptureContainer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 
+    /// #460: the trailing status column, or the content unchanged at width 0 (every other frame).
+    /// `openDuoWindow` carries the inset to the player: a GeometryReader inside the padded
+    /// safe area sees trailing 0, the same gotcha as on the device (read insets at the root).
+    ///
+    /// Applied to the player inside the `NavigationStack` (`player`), never around it: a
+    /// `safeAreaPadding` outside the stack does not reach the stack's content, so the player's
+    /// reader spanned the whole 820 / 640 pt container and the rail, placed in the status column
+    /// past the reader's trailing edge, was drawn outside the clipped container (iOS run
+    /// 45972443266: More at x = container + 4.5 pt, not hittable). Inside the stack the reader
+    /// ends at the column, as on the device, and the rail is drawn in the column. -Nova
+    private struct CaptureStatusColumn: ViewModifier {
+        let width: CGFloat
+        @ViewBuilder func body(content: Content) -> some View {
+            if width > 0 {
+                content
+                    .safeAreaPadding(.trailing, width)
+                    .environment(\.openDuoWindow, OpenDuoWindowMetrics(
+                        trailingInset: width,
+                        railTop: CGFloat(RailDLayout.closedVerticalInset)))
+            } else {
+                content
+            }
+        }
+    }
+
     private var player: some View {
         PlayingScreen(station: PlaybackFixtures.station, access: scenario.access,
                       snapshot: scenario.snapshot, actions: .preview,
@@ -163,6 +211,23 @@ struct RailDCaptureContainer: View {
                           DuoStationSwitch.Stop(id: "late-night", name: "Late Night"),
                       ],
                       onOpenStation: { _ in })
+        .modifier(CaptureStatusColumn(width: scenario.isRailDCollapsed ? Self.openStatusColumn : 0))
+            .modifier(CaptureHidesTestStationTag(hides: Self.hidesTestStationTag(for: scenario)))
+    }
+}
+
+/// `RailDCaptureContainer.hidesTestStationTagKey` on the player. `hides == false` returns the
+/// content as is, so every other capture keeps its pixels.
+private struct CaptureHidesTestStationTag: ViewModifier {
+    let hides: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if hides {
+            content.environment(\.captureHidesTestStationTag, true)
+        } else {
+            content
+        }
     }
 }
 
