@@ -34,16 +34,20 @@ class JobNames(NoNetwork):
                          ["changes", "AeroDJCore tests", "Release archive (Xcode 27.2, unsigned)"])
         self.assertEqual(m.job_check_names(f["workflows"][1]["text"]), ["checks"])
 
-    def test_repo_workflows_give_10_ios_jobs_and_2_ci_jobs(self):
+    def test_repo_workflows_give_12_ios_jobs_and_2_ci_jobs(self):
         with open(os.path.join(ROOT, ".github/workflows/ios.yml")) as f:
             ios = m.job_check_names(f.read())
         with open(os.path.join(ROOT, ".github/workflows/ci.yml")) as f:
             ci = m.job_check_names(f.read())
-        # 10 since #653 added the dispatch-only system bars capture. job_check_names lists every
-        # job (it is not hidden). The capture job is N/A on PR runs; see DispatchOnlyNA.
-        self.assertEqual(len(ios), 10, ios)
+        # 10 since #653 added the dispatch-only system bars capture, 12 since #717 added the two
+        # Mini route jobs (the job list really changed; it was not edited to pass). job_check_names
+        # lists every job (it is not hidden). The capture job is N/A on PR runs; see DispatchOnlyNA.
+        # The named jobs below are the ones #556 rule 1 and Orion's Dec 5 ask call out. -Atlas
+        self.assertEqual(len(ios), 12, ios)
         self.assertIn("Duo UI tests (Xcode 27.2, iOS 27.2)", ios)
         self.assertIn("Release archive (Xcode 27.2, unsigned)", ios)
+        self.assertIn("Mini route", ios)
+        self.assertIn("Mini route script tests", ios)
         self.assertIn("changes", ios)
         self.assertIn("System vertical bars capture (Xcode 27.2, iPad iOS 27.2)", ios)
         self.assertEqual(ci, ["checks", "tts-proxy"])
