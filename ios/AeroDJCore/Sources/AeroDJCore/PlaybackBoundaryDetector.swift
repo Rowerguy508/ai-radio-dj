@@ -293,6 +293,24 @@ public struct PlaybackBoundaryDetector: Sendable {
         cappedLoadStoppedAtStart = nil
     }
 
+    /// #444 (-Fry): MusicKit moved to the tail song the app queued behind the playing one (#304 R1),
+    /// and the app adopted it. Call right after `userRequestedChange()`, before the sample is judged.
+    ///
+    /// Locked, a lock-screen Next with the tail queued is exactly this move, and the adopted song is
+    /// then the player's last entry: a second Next cuts it the way it cuts a skip's load (cleared,
+    /// or kept and rewound to 0:00). Without this, a clear in its first 2 s was `noProgressEnd`
+    /// (a failed start: pause) and a rewind was nothing at all (the player sat paused on the song
+    /// the user had just skipped). So the adopted song gets the skip load's window: a cut in its
+    /// first 2 s is `takeSkipLoadCut()`, and no `play()` of ours is awaiting, so the app takes it as
+    /// the user's Next. The same window closes on its own once the song plays past 2 s, and a user
+    /// pause, route loss or interruption still wins. A song not seen playing yet gets #585's rewind
+    /// watch (past the start-confirm deadline, once).
+    public mutating func noteQueueTailAdopted() {
+        skipLoadOpen = true
+        ownPlayReturnedNotSeenPlaying = !rewindCutSpent
+        stoppedAtStartAfterOwnPlay = nil
+    }
+
     /// #586 (-Fry): true once when this sample shows the capped load's song still stopped at 0:00
     /// `rewoundBeforePlayingStallSeconds` (#109's deadline) after the first such sample, under the
     /// same conditions as `confirmsRewoundBeforePlaying`. Any playing sample, hold, interruption,
