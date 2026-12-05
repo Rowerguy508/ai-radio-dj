@@ -196,8 +196,12 @@ struct DuoStationsScreen: View {
             let inset = CGFloat(DuoStationsLayout.railVerticalInset)
             let pageHeight = max(0, proxy.size.height - inset * 2)
             // Below the trailing status column when there is one; `inset` everywhere else.
+            let stationsSlots = RailDLayout.slots(hasCollapse: true, showsTransport: true,
+                                                  showsScrubber: railScrubber != nil)
             let railTop = CGFloat(DuoStationsLayout.railTopInset(
-                trailingUnsafeWidth: Double(proxy.safeAreaInsets.trailing)))
+                trailingUnsafeWidth: Double(proxy.safeAreaInsets.trailing),
+                containerHeight: height,
+                railMinHeight: RailDLayout.minimumHeight(stationsSlots)))
             let railHeight = max(0, proxy.size.height - railTop - inset)
             ZStack(alignment: .topLeading) {
                 FoldedStyle.background

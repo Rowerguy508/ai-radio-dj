@@ -273,6 +273,41 @@ final class StationsLayoutTests: XCTestCase {
              container: app.descendants(matching: .any)["capture.stationsLayoutContainer"])
     }
 
+    // MARK: Continuity v2: the closed Duo sideways
+
+    /// Continuity v2 (owner b61 shot 5, confirmed Dec 2 2026, -Nova): Stations on the closed Duo
+    /// turned sideways (678 × 466 pt, compact, the 84 pt trailing status column). The phone
+    /// carousel, not the Duo Stations screen; every card ends inside the window (capped to the
+    /// height under the title, `StationCarouselArc.cardWidth(containerWidth:containerHeight:
+    /// trailingSystemInset:)`) and starts leading of the status column. The iPhone's carousel is
+    /// the uncapped formula (no trailing system inset), so its shots do not change.
+    @MainActor
+    func testCarouselOnTheClosedDuoSideways() throws {
+        let size = CGSize(width: 678, height: 466)
+        let statusColumn: CGFloat = 84
+        let (app, box) = try launch("stationsLayoutClosedLandscape", size: size, needsPad: true,
+                                    orientation: .landscapeLeft, phoneIdiom: false)
+        let any = app.descendants(matching: .any)
+        let carousel = any["stations.carousel"]
+        XCTAssertTrue(carousel.waitForExistence(timeout: 10), "the phone carousel\n\(app.debugDescription)")
+        XCTAssertFalse(any["stations.duo.title"].exists, "not the open-Duo Stations screen")
+        let cards = any.matching(NSPredicate(format: "identifier BEGINSWITH 'stations.card.'"))
+            .allElementsBoundByIndex.filter { $0.exists && !$0.frame.isEmpty && box.intersects($0.frame) }
+        XCTAssertFalse(cards.isEmpty, "no carousel cards\n\(app.debugDescription)")
+        for card in cards {
+            let frame = card.frame
+            XCTAssertFalse(card.label.isEmpty, "card \(card.identifier) has no VoiceOver label")
+            assertAtLeastPoints(frame.height, 44, "card \(frame)")
+            XCTAssertLessThanOrEqual(frame.maxY, box.maxY + 0.5, "card \(frame) runs off the bottom of \(box)")
+            XCTAssertGreaterThanOrEqual(frame.minY, box.minY, "card \(frame) runs off the top of \(box)")
+            if frame.minX >= box.minX && frame.maxX <= box.maxX {
+                XCTAssertLessThanOrEqual(frame.minX, box.maxX - statusColumn, "card \(frame) starts in the status column")
+            }
+        }
+        save(app, "stations-duo-closed-landscape",
+             container: app.descendants(matching: .any)["capture.stationsLayoutContainer"])
+    }
+
     // MARK: Helpers
 
     @MainActor

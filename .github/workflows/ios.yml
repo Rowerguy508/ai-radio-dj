@@ -1074,6 +1074,14 @@ jobs:
                       rail-d-duo-open-landscape-sidebar; do
             ls "$SHOTS" | grep -q "^${shot}_" || { echo "missing $shot screenshot"; exit 1; }
           done
+          # Continuity v2 (owner b61, Dec 2 2026): one shot per posture: closed (status column),
+          # closed sideways, open book, open Duo sideways, and Stations on the closed Duo
+          # sideways (RailDLayoutTests, StationsLayoutTests). -Nova
+          for shot in rail-d-duo-closed-status-column rail-d-duo-closed-landscape-status-column \
+                      rail-d-duo-open-book rail-d-duo-open-landscape-spread \
+                      stations-duo-closed-landscape; do
+            ls "$SHOTS" | grep -q "^${shot}_" || { echo "missing $shot screenshot"; exit 1; }
+          done
           # #460: the open Duo with the rail collapsed keeps Rail D on the right, upright,
           # sideways and with the Stations sidebar (RailDLayoutTests). -Nova
           for shot in rail-d-duo-open-portrait-collapsed rail-d-duo-open-landscape-collapsed \

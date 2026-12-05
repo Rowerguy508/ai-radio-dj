@@ -72,6 +72,32 @@ final class RailDLayoutTests: XCTestCase {
         XCTAssertFalse(RailDLayout.fits(railHeight: .infinity, slots: slots))
     }
 
+    func testClosedLandscapeRailFitsOnceSpacingCompacts() {
+        let slots = RailDLayout.slots(hasCollapse: false, showsTransport: true, showsScrubber: true)
+        // Default stack (10 pt gaps, 6 pt caps) needs 416 pt with a 44 pt track.
+        XCTAssertEqual(RailDLayout.minimumHeight(slots), RailDLayout.fixedHeight(slots) + 44, accuracy: 0.001)
+        // 124 pt top on a 466 pt window leaves 334 pt: the default stack does not fit.
+        let short = 466 - DuoStationsLayout.minStatusClusterClearance - RailDLayout.closedVerticalInset
+        XCTAssertEqual(short, 388)
+        XCTAssertFalse(RailDLayout.fits(railHeight: short, slots: slots))
+        let metrics = RailDLayout.stackMetrics(railHeight: short, slots: slots)
+        XCTAssertEqual(metrics.spacing, RailDLayout.compactSpacing)
+        XCTAssertEqual(metrics.capPadding, RailDLayout.compactCapPadding)
+        let compactMin = RailDLayout.fixedHeight(slots, spacing: metrics.spacing, capPadding: metrics.capPadding)
+            + RailDLayout.minTrackLength
+        XCTAssertLessThanOrEqual(compactMin, short)
+        // A tall iPhone rail keeps the default spacing.
+        let phone = RailDLayout.closedRailHeight(containerHeight: 763)
+        let phoneMetrics = RailDLayout.stackMetrics(railHeight: phone, slots: slots)
+        XCTAssertEqual(phoneMetrics.spacing, RailDLayout.spacing)
+        XCTAssertEqual(phoneMetrics.capPadding, RailDLayout.capPadding)
+        XCTAssertEqual(phoneMetrics, RailDLayout.StackMetrics.standard)
+        // Public init: the memberwise one is internal and broke the iOS
+        // compile of ClosedVerticalRail on run 47144491184.
+        XCTAssertEqual(RailDLayout.StackMetrics(spacing: 10, capPadding: 6),
+                       RailDLayout.StackMetrics.standard)
+    }
+
     // MARK: Vertical bar
 
     func testDraggingDownSeeksForward() {
