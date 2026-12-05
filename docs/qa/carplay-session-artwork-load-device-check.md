@@ -47,3 +47,20 @@ car with no data at connect time) would leave the artwork empty for the rest of 
 Do not claim a result without those captures. CarPlay/device NOT TESTED.
 
 -Atlas
+
+## Update (#714 fix, -Nova): reconnect re-asks for failed artwork
+
+`SessionArtworkReconciler` (Core, Linux-tested) now tracks whether the CURRENT song's session
+artwork load failed. On a CarPlay connect, only if it failed, the `Artwork` id moves from `<url>` to
+`<url>#retryN` so the session content differs and the system is given a reason to call the loader
+again. No failure, no change (a reconnect is a no-op). It is not a timer or retry loop: one re-ask per
+connect per failure. Device check additions to steps 4 to 7 above:
+
+- After step 5 (network back, same song, no reconnect): the artwork may still be missing. That is the
+  open question about the system; this change does not address it.
+- After step 7 (disconnect and reconnect with the network back): expected now, the artwork appears.
+  The `nowplaying` log shows `artwork re-requested after CarPlay connect` (no titles or URLs).
+- Reconnect with the artwork already showing: expected no log line and no flicker.
+
+If the artwork does not appear after step 7, the system ignores a changed `Artwork.id`; record it and
+the next option is an in-closure bounded retry. CarPlay/device NOT TESTED.
