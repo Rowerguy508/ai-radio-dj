@@ -21,13 +21,21 @@ trap 'rm -rf "$tmp"' EXIT
 # bounds were hardcoded and the fake hangs used multi-second sleeps. The
 # overrides keep every case; they only shrink the waits.
 export DUO_LAUNCH_HANG_SECONDS=1
-export DUO_LAUNCH_KILL_GRACE_SECONDS=1
+# GRACE 3, not 1: now() is date +%s, so GRACE=1 can expire in the same
+# wall-clock second as the kill and fail-fast (exit 124) before the fake
+# recovery finishes. 3 s is still tiny next to the production 30 s.
+export DUO_LAUNCH_KILL_GRACE_SECONDS=3
 export DUO_LAUNCH_MAX_RECOVERIES=1
 export DUO_LAUNCH_POLL_SECONDS=0.1
 export DUO_LAUNCH_DIAG_SECONDS=1
 export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=1
 export DUO_LAUNCH_KILL_WAIT_SECONDS=0
 export DUO_LAUNCH_SIMCTL="$tmp/fake-simctl"
+# Fake hang/stuck loops must outlast one recover or fail-fast cycle
+# (HANG + diagnostic + simctl bound + GRACE + kill-wait) plus a margin
+# for date +%s rounding and a slow runner, not a fixed 5–10 s cap.
+FAKE_WAIT=$((DUO_LAUNCH_HANG_SECONDS + DUO_LAUNCH_DIAG_SECONDS + DUO_LAUNCH_SIMCTL_BOUND_SECONDS + DUO_LAUNCH_KILL_GRACE_SECONDS + DUO_LAUNCH_KILL_WAIT_SECONDS + 5))
+export FAKE_WAIT
 
 cat > "$tmp/fake-simctl" << 'EOF2'
 #!/usr/bin/env bash
@@ -76,7 +84,9 @@ case $mode in
     echo "Test Case '-[$T]' passed (4.700 seconds)."
     exit 0 ;;
   hang|hangx)
-    for _ in $(seq 1 50); do [[ -e $KILLED ]] && break; sleep 0.1; done
+    # Poll tightly for the terminate marker; give up after FAKE_WAIT s.
+    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
+    while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     [[ -e $KILLED ]] || exit 99
     if [[ $mode == hangx ]]; then
       # An error text none of the retry script's launch patterns know: only the watchdog marker makes it retryable.
@@ -92,10 +102,10 @@ case $mode in
     echo "** TEST EXECUTE FAILED **"
     exit 65 ;;
   stuck)
-    # Must outlast HANG + GRACE + the kill wait in this test (about 2 s). A long
-    # cap used to be 300 s; if fail-fast did not reap the child, the test's
-    # command substitution could wait out the whole sleep.
-    for _ in $(seq 1 50); do sleep 0.2; done
+    # Stay in Launch until fail-fast kills us, but cap at FAKE_WAIT so a
+    # leaked child cannot hold the test's command substitution for minutes.
+    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
+    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     exit 0 ;;
 esac
 EOF2
@@ -105,7 +115,11 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
   local modes=$1; shift
   : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
   set +e
-  out=$(env MODES="$modes" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" \
+  # Pass FAKE_WAIT and MAX_RECOVERIES explicitly: env only forwards exported
+  # values, and a VAR=value prefix on this function is not reliable on the
+  # hosted runner's bash 3.2.
+  out=$(env MODES="$modes" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+    DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -177,8 +191,14 @@ run_wd stuck --state-file "$tmp/state-used"
 [[ $out == *'::error::Duo UI launch watchdog: launch stuck '*' allowed recovery was already used'* ]] || fail "second-hang error was: $out"
 
 # 5b. DUO_LAUNCH_MAX_RECOVERIES=2 allows a second kill.
+# Export (do not use a VAR=value prefix on the function): bash 3.2 on the
+# hosted macOS runner may leave the exported value at 1, so the watchdog
+# fail-fasts with 124 ("recovery already used") instead of a second kill.
+# Run 47557956289 / job 145792464376: FAIL at 20:11:12Z after 2m39s.
 echo 1 > "$tmp/state-two"
-DUO_LAUNCH_MAX_RECOVERIES=2 run_wd hang --state-file "$tmp/state-two"
+export DUO_LAUNCH_MAX_RECOVERIES=2
+run_wd hang --state-file "$tmp/state-two"
+export DUO_LAUNCH_MAX_RECOVERIES=1
 [[ $code -eq 65 ]] || fail "second allowed recovery exited $code"
 [[ $(cat "$tmp/state-two") -eq 2 ]] || fail "second recovery not counted"
 
@@ -214,7 +234,7 @@ set -e
 #    once (-only-testing), and the job ends green. State file shared by both runs.
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state"
 set +e
-e2e=$(env MODES="hang,healthy" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" \
+e2e=$(env MODES="hang,healthy" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e_code=$?
 set -e
@@ -227,7 +247,7 @@ grep -qx -- "-only-testing:$TEST_ID" "$tmp/calls" || fail "rerun was not narrowe
 # 7b. End to end, the hang repeats in the rerun: second hang fails fast, exit 124, not retried again.
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state2"
 set +e
-e2e2=$(env MODES="hang,stuck" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" \
+e2e2=$(env MODES="hang,stuck" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state2" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e2_code=$?
 set -e
