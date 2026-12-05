@@ -45,6 +45,7 @@ jobs:
     outputs:
       ios: ${{ steps.filter.outputs.ios }}
       core: ${{ steps.filter.outputs.core }}
+      app: ${{ steps.filter.outputs.app }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -54,6 +55,36 @@ jobs:
             ios:
               - 'ios/**'
               - '.github/workflows/ios.yml'
+            # app = ios minus ios/AeroDJCore/**, except the consent and user-copy
+            # sources listed below (Sentinel, #736): an AeroDJCore-only PR (Sources, Tests,
+            # Package.swift under ios/AeroDJCore/) leaves it false and skips ONLY the Studio
+            # UI tests and screenshots and the unsigned device build. The Release archive
+            # stays on the ios filter (Orion: 4.9 min, and #551 showed Release-only breaks
+            # do happen). It still runs the simulator build, Duo UI, runtime-mode, the
+            # Release archive and both core-test jobs, because Core changes reach runtime
+            # behaviour. Anything else under ios/ (app targets, Studio, project.yml,
+            # scripts, Config, the top-level ios/ files) or an edit to this workflow makes
+            # it true, so a mixed PR runs everything as before.
+            # Integration's pull_request run (PR #58, head integration/device-duo, base main)
+            # diffs against main, so it always has app=true and still runs Studio and the
+            # device build. -Atlas
+            app:
+              - 'ios/*'
+              - 'ios/!(AeroDJCore)/**'
+              # picomatch's !(AeroDJCore) is a prefix lookahead: it misses a sibling dir that
+              # merely starts with AeroDJCore (say ios/AeroDJCoreUI/). This catches it.
+              - 'ios/AeroDJCore?*/**'
+              - '.github/workflows/ios.yml'
+              # Consent and user-facing copy in AeroDJCore. A Core-only edit of these
+              # must set app=true so Studio screenshots still run. -Sentinel
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Voice/CloudVoiceConsent.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Interludes/LocalArea.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Interludes/LocalFactsWiring.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/DJ/LatinHost.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/PlaybackFailureCopy.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/SearchFailureCopy.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/StudioScreenPresentation.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/GenreProviding.swift'
             # AeroDJCore tests also read these docs (repoFile in CloudVoiceAllLinesTests and
             # friends), so a copy edit must run both core-test jobs. #509 skipped them and
             # broke integration (X1). Only the two core jobs use this output. -Sentinel
@@ -204,6 +235,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: TestFlight voice gate refuses a default device-speech upload
         run: bash ios/scripts/check-testflight-voice-dispatch-test.sh
+      - name: App path-filter self-check (Core copy vs Core tests)
+        run: bash ios/scripts/ios-app-path-filter-test.sh
       - name: Build tests
         run: swift build --build-tests
         working-directory: ios/AeroDJCore
@@ -372,7 +405,7 @@ jobs:
   device-build:
     name: iOS device build (unsigned)
     needs: [changes, mini-route]
-    if: needs.changes.outputs.ios == 'true'
+    if: needs.changes.outputs.app == 'true'
     runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
     env:
       XCODEGEN_VERSION: 2.46.0
@@ -765,7 +798,7 @@ jobs:
   studio-screenshots:
     name: Studio UI tests and screenshots (closed + open)
     needs: [changes, mini-route]
-    if: needs.changes.outputs.ios == 'true'
+    if: needs.changes.outputs.app == 'true'
     # Mini when AERODJ_SELF_HOSTED=1 (all-mini) or AERODJ_MINI_STUDIO=1 (this job only),
     # and only on a same-repo pull_request. Otherwise macos-latest.
     runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
@@ -1334,6 +1367,13 @@ jobs:
           xcrun simctl erase "$DUO_UDID"
           xcrun simctl boot "$DUO_UDID"
           xcrun simctl bootstatus "$DUO_UDID" -b
+      - name: Launch watchdog and retry script tests (no simulator)
+        # Fake xcodebuild and simctl; a few seconds. Fails the job before the simulator is used
+        # if the watchdog or the retry classifier it relies on regress.
+        timeout-minutes: 5
+        run: |
+          ios/scripts/ui-launch-watchdog-test.sh
+          ios/scripts/ui-launch-timeout-retry-test.sh
       - name: Warm up the Duo's UI automation (result not counted)
         # One passing UI test on the freshly booted Duo, so XCTest's automation session and the
         # accessibility server are up before the counted run. Its result bundle is discarded and
@@ -1397,7 +1437,30 @@ jobs:
         #   took 146 s (testStandardGlassTransport as the warm-up, which has its own step); every
         #   other passing test took under 116 s.
         #   XCTest rounds the allowance up to whole minutes. ios/scripts/ui-launch-timeout-retry.sh
-        #   retries a test that hits it only when its last recorded step is the launch, and only once.
+        #   retries a test that hits it only when its last recorded step is the launch or the test had
+        #   reached Tear Down (a teardown hang), and only once, including when xcodebuild restarted
+        #   the runner and listed the test under "Failing tests:" without a "failed" line (#551, #718, #611).
+        #
+        # Launch watchdog (ios/scripts/ui-launch-watchdog.sh). XCUIApplication.launch() cannot be
+        # interrupted from Swift, so a launch that never gets a process ID sat out the whole 180 s
+        # allowance and then xcodebuild restarted the runner: #551 run 47362972559, job 145145237779,
+        # ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement, "does not have a
+        # process ID" at Terminate.swift:110, right after an 81 s warm-up. The retry script could not
+        # classify that shape (the restart cuts the test off before it prints "failed"; its decide()
+        # now reads the "Failing tests:" list for it), and #733's terminateAtTeardown() is never
+        # reached because the hang is inside the first launch().
+        # The bound is 120 s: in 52 stored job logs (6,497 launches) only 5 launches took over 60 s;
+        # 70.6 s and 106.1 s were healthy, 162.4 s, 176.5 s and 188.5 s were hangs.
+        # When the last recorded step is still "Launch com.aerodj.app" DUO_LAUNCH_HANG_SECONDS later,
+        # the watchdog kills the app on the Duo (simctl terminate, bounded like the warm-up one) so
+        # launch() fails as an ordinary test failure and the retry script reruns just that test once.
+        # If the launch is still stuck DUO_LAUNCH_KILL_GRACE_SECONDS after the kill, or hangs again
+        # once the DUO_LAUNCH_MAX_RECOVERIES kills are used up, it prints ::error::, shuts the
+        # simulator down, stops xcodebuild and exits 124 (not retried). Healthy runs are untouched.
+        env:
+          DUO_LAUNCH_HANG_SECONDS: 120
+          DUO_LAUNCH_KILL_GRACE_SECONDS: 30
+          DUO_LAUNCH_MAX_RECOVERIES: 1
         timeout-minutes: 100
         run: |
           set -euo pipefail
@@ -1411,7 +1474,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           xcrun simctl boot "$DUO_UDID" 2>/dev/null || true
           xcrun simctl bootstatus "$DUO_UDID" -b
+          # The watchdog's recovery count lives in this file, so the retry script's rerun shares it.
+          rm -f "$RUNNER_TEMP/duo-launch-watchdog.state"
           ios/scripts/ui-launch-timeout-retry.sh --udid "$DUO_UDID" -- \
+            ios/scripts/ui-launch-watchdog.sh --udid "$DUO_UDID" \
+            --state-file "$RUNNER_TEMP/duo-launch-watchdog.state" -- \
             env TEST_RUNNER_STUDIO_SCREENSHOT_DIR="$SHOTS" xcodebuild test-without-building \
             -project ios/AeroDJ.xcodeproj \
             -scheme AeroDJStudioUI \
