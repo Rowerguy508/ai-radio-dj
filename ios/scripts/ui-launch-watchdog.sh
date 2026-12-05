@@ -37,6 +37,9 @@
 #   DUO_LAUNCH_KILL_GRACE_SECONDS   30   wait this long after the kill before failing fast
 #   DUO_LAUNCH_MAX_RECOVERIES       1    app kills allowed per job (the "retry once")
 #   DUO_LAUNCH_POLL_SECONDS         2    how often the output is checked
+#   DUO_LAUNCH_DIAG_SECONDS         20   bound on the launchctl list diagnostic
+#   DUO_LAUNCH_SIMCTL_BOUND_SECONDS 60   bound on simctl terminate / shutdown
+#   DUO_LAUNCH_KILL_WAIT_SECONDS    3    wait after SIGTERM before SIGKILL on fail-fast
 #   DUO_LAUNCH_BUNDLE_ID            com.aerodj.app
 #   DUO_LAUNCH_SIMCTL               "xcrun simctl" (tests substitute a fake)
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
@@ -46,6 +49,9 @@ HANG=${DUO_LAUNCH_HANG_SECONDS:-120}
 GRACE=${DUO_LAUNCH_KILL_GRACE_SECONDS:-30}
 MAX_RECOVERIES=${DUO_LAUNCH_MAX_RECOVERIES:-1}
 POLL=${DUO_LAUNCH_POLL_SECONDS:-2}
+DIAG=${DUO_LAUNCH_DIAG_SECONDS:-20}
+SIMCTL_BOUND=${DUO_LAUNCH_SIMCTL_BOUND_SECONDS:-60}
+KILL_WAIT=${DUO_LAUNCH_KILL_WAIT_SECONDS:-3}
 BUNDLE_ID=${DUO_LAUNCH_BUNDLE_ID:-com.aerodj.app}
 read -r -a SIMCTL <<< "${DUO_LAUNCH_SIMCTL:-xcrun simctl}"
 FAILFAST_STATUS=124
@@ -66,7 +72,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n $udid && $# -gt 0 ]] || usage
-for v in HANG GRACE MAX_RECOVERIES; do
+for v in HANG GRACE MAX_RECOVERIES DIAG SIMCTL_BOUND KILL_WAIT; do
   case ${!v} in ''|*[!0-9]*) echo "::error::ui-launch-watchdog: $v must be a whole number, got '${!v}'" >&2; exit 2 ;; esac
 done
 
@@ -114,11 +120,11 @@ fail_fast() {
   echo "::error::Duo UI launch watchdog: ${why}. Failing fast instead of waiting for the test allowance (test: ${test:-unknown}). The simulator is shut down and xcodebuild stopped; see the log above for the last recorded step."
   echo "AERODJ-LAUNCH-WATCHDOG-FAILFAST: ${why}"
   : > "$work/failfast"
-  bounded 60 "${SIMCTL[@]}" shutdown "$udid" >/dev/null 2>&1 || true
+  bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" shutdown "$udid" >/dev/null 2>&1 || true
   if [[ -n $cmd_pid ]]; then
     pkill -TERM -P "$cmd_pid" 2>/dev/null
     kill -TERM "$cmd_pid" 2>/dev/null
-    sleep 3
+    sleep "$KILL_WAIT"
     pkill -KILL -P "$cmd_pid" 2>/dev/null
     kill -KILL "$cmd_pid" 2>/dev/null
   fi
@@ -161,8 +167,8 @@ monitor() {
     if [[ -n $state_file ]]; then echo $((used + 1)) > "$state_file"; fi
     echo "::warning::Duo UI launch watchdog: launch of $BUNDLE_ID stuck $elapsed s (limit $HANG s) in ${test:-unknown}; killing the app on the Duo (recovery $((used + 1)) of $MAX_RECOVERIES). The failed test is rerun once by ui-launch-timeout-retry.sh."
     echo "AERODJ-LAUNCH-WATCHDOG: killed the app after $elapsed s stuck in Launch (${test:-unknown})"
-    bounded 20 "${SIMCTL[@]}" spawn "$udid" launchctl list 2>&1 | grep -i "${BUNDLE_ID##*.}" | sed -e 's/^/AERODJ-LAUNCH-WATCHDOG diag launchctl: /' || true
-    bounded 60 "${SIMCTL[@]}" terminate "$udid" "$BUNDLE_ID" >/dev/null 2>&1 || true
+    bounded "$DIAG" "${SIMCTL[@]}" spawn "$udid" launchctl list 2>&1 | grep -i "${BUNDLE_ID##*.}" | sed -e 's/^/AERODJ-LAUNCH-WATCHDOG diag launchctl: /' || true
+    bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" terminate "$udid" "$BUNDLE_ID" >/dev/null 2>&1 || true
     killed_at=$(now)
   done
 }
