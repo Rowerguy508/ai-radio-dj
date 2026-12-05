@@ -15,11 +15,18 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# Fast variables: the production values are 120 / 30 / 1 / 2.
-export DUO_LAUNCH_HANG_SECONDS=2
-export DUO_LAUNCH_KILL_GRACE_SECONDS=2
+# Fast variables: production defaults stay 120 / 30 / 1 / 2 / 20 / 60 / 3.
+# The hosted macOS run of these tests took ~3 min (run 47407427869: 184 s) and
+# sometimes hit the 5 min step timeout, because the diag/simctl/kill-wait
+# bounds were hardcoded and the fake hangs used multi-second sleeps. The
+# overrides keep every case; they only shrink the waits.
+export DUO_LAUNCH_HANG_SECONDS=1
+export DUO_LAUNCH_KILL_GRACE_SECONDS=1
 export DUO_LAUNCH_MAX_RECOVERIES=1
-export DUO_LAUNCH_POLL_SECONDS=0.2
+export DUO_LAUNCH_POLL_SECONDS=0.1
+export DUO_LAUNCH_DIAG_SECONDS=1
+export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=1
+export DUO_LAUNCH_KILL_WAIT_SECONDS=0
 export DUO_LAUNCH_SIMCTL="$tmp/fake-simctl"
 
 cat > "$tmp/fake-simctl" << 'EOF2'
@@ -53,22 +60,23 @@ echo "    t =     0.19s     Launch com.aerodj.app"
 echo "2026-12-04 17:30:57.889 xcodebuild[11880:39997] [MT] IDELaunchParametersSnapshot: no debugger version"
 case $mode in
   healthy)
-    sleep 1
+    sleep 0.2
     echo "    t =     1.40s         Setting up automation session"
     echo "    t =     1.60s Tear Down"
     echo "Test Case '-[$T]' passed (1.700 seconds)."
     exit 0 ;;
   quiet)
-    # Launch took 1 s, then the automation session sat 3 s with nothing printed (the real
-    # "Wait for com.aerodj.app to idle" is quiet for about 60 s). Longer than the bound: no action.
-    sleep 1
+    # Launch is brief, then the automation session sits quietly longer than the
+    # bound (the real "Wait for com.aerodj.app to idle" is quiet for about 60 s).
+    # Longer than HANG: no watchdog action.
+    sleep 0.2
     echo "    t =     1.40s         Setting up automation session"
-    sleep 3
+    sleep 1.2
     echo "    t =     4.50s         Wait for com.aerodj.app to idle"
     echo "Test Case '-[$T]' passed (4.700 seconds)."
     exit 0 ;;
   hang|hangx)
-    for _ in $(seq 1 150); do [[ -e $KILLED ]] && break; sleep 0.2; done
+    for _ in $(seq 1 50); do [[ -e $KILLED ]] && break; sleep 0.1; done
     [[ -e $KILLED ]] || exit 99
     if [[ $mode == hangx ]]; then
       # An error text none of the retry script's launch patterns know: only the watchdog marker makes it retryable.
@@ -84,7 +92,10 @@ case $mode in
     echo "** TEST EXECUTE FAILED **"
     exit 65 ;;
   stuck)
-    sleep 300
+    # Must outlast HANG + GRACE + the kill wait in this test (about 2 s). A long
+    # cap used to be 300 s; if fail-fast did not reap the child, the test's
+    # command substitution could wait out the whole sleep.
+    for _ in $(seq 1 50); do sleep 0.2; done
     exit 0 ;;
 esac
 EOF2
@@ -172,13 +183,19 @@ DUO_LAUNCH_MAX_RECOVERIES=2 run_wd hang --state-file "$tmp/state-two"
 [[ $(cat "$tmp/state-two") -eq 2 ]] || fail "second recovery not counted"
 
 # 5c. The shipped bound is 120 s in the script default and in the Duo job (healthy launches seen: up
-#     to 106.1 s; hangs: 162.4 s and up), and the other two variables match the PR.
+#     to 106.1 s; hangs: 162.4 s and up), and the other variables match the PR / production defaults.
 # shellcheck disable=SC2016 # the script text is matched literally
 grep -qF 'HANG=${DUO_LAUNCH_HANG_SECONDS:-120}' "$WATCHDOG" || fail "script default for DUO_LAUNCH_HANG_SECONDS is not 120"
 # shellcheck disable=SC2016
 grep -qF 'GRACE=${DUO_LAUNCH_KILL_GRACE_SECONDS:-30}' "$WATCHDOG" || fail "script default grace is not 30"
 # shellcheck disable=SC2016
 grep -qF 'MAX_RECOVERIES=${DUO_LAUNCH_MAX_RECOVERIES:-1}' "$WATCHDOG" || fail "script default recoveries is not 1"
+# shellcheck disable=SC2016
+grep -qF 'DIAG=${DUO_LAUNCH_DIAG_SECONDS:-20}' "$WATCHDOG" || fail "script default for DUO_LAUNCH_DIAG_SECONDS is not 20"
+# shellcheck disable=SC2016
+grep -qF 'SIMCTL_BOUND=${DUO_LAUNCH_SIMCTL_BOUND_SECONDS:-60}' "$WATCHDOG" || fail "script default for DUO_LAUNCH_SIMCTL_BOUND_SECONDS is not 60"
+# shellcheck disable=SC2016
+grep -qF 'KILL_WAIT=${DUO_LAUNCH_KILL_WAIT_SECONDS:-3}' "$WATCHDOG" || fail "script default for DUO_LAUNCH_KILL_WAIT_SECONDS is not 3"
 WORKFLOW="$SCRIPT_DIR/../../.github/workflows/ios.yml"
 if [[ -f $WORKFLOW ]]; then
   grep -qE '^ +DUO_LAUNCH_HANG_SECONDS: 120$' "$WORKFLOW" || fail "ios.yml does not set DUO_LAUNCH_HANG_SECONDS: 120"
