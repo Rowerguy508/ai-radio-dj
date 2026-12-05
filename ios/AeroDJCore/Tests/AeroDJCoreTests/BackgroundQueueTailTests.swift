@@ -345,6 +345,20 @@ final class BackgroundQueueTailTests: XCTestCase {
         XCTAssertFalse(body.contains("onSongSkipped?("), "an adopted song is not a skip")
     }
 
+    /// #444 (-Fry): adoption also tells the detector the tail song is one MusicKit started itself,
+    /// after the change and before the song start, so a second lock-screen Next that cuts it in its
+    /// first 2 s is taken as a Next (`LockScreenDoubleSkipTests`), not a failed start.
+    func testAdoptionOpensTheCutWindowForTheTailSong() throws {
+        let service = try source("AeroDJ/MusicKitService.swift")
+        let adopt = try XCTUnwrap(service.range(of: "private func adoptQueueTail("))
+        let body = service[adopt.lowerBound...].prefix(1600)
+        let told = try XCTUnwrap(body.range(of: "boundaries.userRequestedChange()"))
+        let opened = try XCTUnwrap(body.range(of: "boundaries.noteQueueTailAdopted()"))
+        let started = try XCTUnwrap(body.range(of: "noteSongStarted(index: next"))
+        XCTAssertLessThan(told.lowerBound, opened.lowerBound)
+        XCTAssertLessThan(opened.lowerBound, started.lowerBound)
+    }
+
     /// Fry's #617 condition 1: widen and trim work in place on the live queue. Only `startTrack`'s
     /// load assigns the queue.
     func testTailHelpersNeverReassignTheQueue() throws {

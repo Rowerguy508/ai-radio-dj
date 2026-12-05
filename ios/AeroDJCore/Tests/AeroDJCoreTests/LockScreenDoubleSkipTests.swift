@@ -2505,3 +2505,122 @@ extension LockScreenDoubleSkipTests {
         XCTAssertFalse(show.pausedByNoProgress)
     }
 }
+
+// MARK: - #444: a second Next on a song MusicKit advanced to from the background tail (#617)
+
+extension LockScreenDoubleSkipTests {
+    /// #444 (-Fry): locked, the app is in the background, so #617 queues the next station song
+    /// behind the playing one. Lock-screen Next #1 is then a real MusicKit advance onto that tail,
+    /// which the poll adopts (index + 1, no skip, no skip load). B is now the player's last entry,
+    /// so Next #2 has the one-song shape again: B cleared before it played 2 s. That is the
+    /// user's Next, not a failed start: it ends on C, playing, with no pause and no surfaced error.
+    func testSecondNextClearingAnAdoptedTailSongAdvancesInsteadOfPausing() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        show.adoptQueueTail()
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.assertPlaying(index: 1)
+        show.markHistory()
+        show.feed(show.cleared())
+        await show.untilIdle()
+        show.assertOwnerOutcome(index: 2)
+        XCTAssertEqual(show.noProgressEnds, 0, "not read as a failed start")
+        XCTAssertEqual(show.loadCuts, 1)
+        XCTAssertEqual(show.lastCutShape, .clear)
+        XCTAssertEqual(show.lastCutAwaitingPlay, false, "MusicKit started B itself: no play() of ours to recover")
+        XCTAssertEqual(show.advances, 1, "exactly one advance for the one Next the app saw")
+    }
+
+    /// The same with MusicKit's other shape: B kept and rewound to 0:00 after a poll saw it play.
+    /// Before the fix nothing was reported: the player sat paused on B while the app said playing.
+    func testSecondNextRewindingAnAdoptedTailSongAdvances() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        show.adoptQueueTail()
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.markHistory()
+        show.feed(show.rewound())
+        await show.untilIdle()
+        show.assertOwnerOutcome(index: 2)
+        XCTAssertEqual(show.loadCuts, 1)
+        XCTAssertEqual(show.lastCutShape, .rewind)
+        XCTAssertEqual(show.advances, 1)
+    }
+
+    /// Both presses before any poll: the poll first finds the player on the tail song already
+    /// rewound to 0:00. The same rule as a skip's song never seen playing (#585): past the start
+    /// confirm deadline it is taken as the Next, once. Inside the deadline it is a slow start.
+    func testAdoptedTailSongLeftAtTheStartPastTheDeadlineAdvances() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        show.adoptQueueTail()
+        show.feed(show.rewound())
+        show.markHistory()
+        show.feed(show.rewound())
+        XCTAssertFalse(show.coordinator.isInFlight, "inside the slow-start allowance nothing happens")
+        show.feedRewoundStallPastTheStartDeadline()
+        await show.untilIdle()
+        show.assertOwnerOutcome(index: 2)
+        XCTAssertEqual(show.loadCuts, 1)
+        XCTAssertEqual(show.lastCutShape, .rewind)
+        XCTAssertEqual(show.advances, 1)
+    }
+
+    /// Control: an adopted tail song that plays on is an ordinary song. Past 2 s the window is
+    /// closed, and a later mid-song lock-screen Next is the existing remote skip, not a cut.
+    func testAdoptedTailSongThatPlaysOnIsNotACut() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        show.adoptQueueTail()
+        for position in stride(from: 0.0, through: 30.0, by: 1.0) {
+            show.feed(show.sample(playing: true, position: position))
+        }
+        XCTAssertFalse(show.coordinator.isInFlight)
+        show.assertPlaying(index: 1)
+        show.feed(show.cleared())
+        // The remote skip starts from an unstructured Task, as in `MusicKitService`.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while show.advances == 0, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await show.untilIdle()
+        show.assertPlaying(index: 2)
+        XCTAssertEqual(show.loadCuts, 0, "a song that played is a remote skip, not a cut")
+        XCTAssertEqual(show.noProgressEnds, 0)
+    }
+
+    /// Control: the user pauses the adopted song inside its first 2 s. That hold wins: the stop
+    /// is never taken as a Next and nothing starts over it.
+    func testUserPauseOnAnAdoptedTailSongIsNotANext() async {
+        let show = Show()
+        show.finishLoad()
+        show.primePlaying()
+        show.adoptQueueTail()
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.pause()
+        show.feed(show.sample(playing: false, position: 0.8))
+        show.feed(show.rewound())
+        await show.untilIdle()
+        XCTAssertEqual(show.index, 1)
+        XCTAssertEqual(show.loadCuts, 0)
+        XCTAssertEqual(show.advances, 0)
+        XCTAssertFalse(show.audible)
+    }
+}
+
+extension Show {
+    /// Same bookkeeping as `MusicKitService.adoptQueueTail`, run by the poll before the detector
+    /// judges the sample that shows the player on the tail song.
+    func adoptQueueTail() {
+        boundaries.userRequestedChange()
+        boundaries.noteQueueTailAdopted()
+        index += 1
+        loadedTarget = LoadedPlayerTarget(index: index, generation: attempts.queueGeneration)
+        apply(.naturalBoundary(nextIndex: index))
+        audible = true
+    }
+}
