@@ -1,0 +1,94 @@
+name: Merge readiness
+
+# #556: a `merge-readiness` check for pull requests into integration/device-duo. It runs
+# scripts/merge_readiness_report.py --check at the PR's exact head sha and fails closed unless:
+#   1. every job of ios.yml and ci.yml is green (a job the path filter skipped counts as success only
+#      when ios.yml's `changes` job passed at that sha; this includes "Duo UI tests (Xcode 27.2,
+#      iOS 27.2)" and the two Mini route jobs),
+#   2. the PR body has a `Device: NOT TESTED` or `Device: TESTED <head sha>` line,
+#   3. two different non-author signers posted `SIGN <sha8> -Name` at the head (the signer is the
+#      -Name, not the shared GitHub login; every name that authored or co-authored a commit on the
+#      PR is excluded),
+#   4. no reviewer is pending (requested reviewers and teams empty, no unanswered change request).
+#
+# Linux only, GITHUB_TOKEN only, read-only permissions, no secrets or variables, no schedule.
+# It does not touch AERODJ_SELF_HOSTED, runners, ios.yml, or branch protection. Branch protection
+# cannot live in the repo: the owner decides whether to require the `merge-readiness` check.
+#
+# Triggers: pull_request (head push, body edit for the Device line, review requests) and
+# pull_request_review (a review that carries a SIGN, a dismissal). A SIGN posted as an ordinary
+# comment starts no run on this branch (issue_comment workflows only run from the default branch),
+# and neither does a CI job finishing (no workflow_run here). The script reads live PR state, so
+# "Re-run all jobs" on this run re-evaluates it. A re-run of a run for an older head fails as stale.
+on:
+  pull_request:
+    branches: [integration/device-duo]
+    types: [opened, synchronize, reopened, ready_for_review, edited, review_requested, review_request_removed]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  contents: read
+
+# A newer event for the same PR replaces a run in flight; the script reads live state anyway.
+concurrency:
+  group: merge-readiness-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge-readiness:
+    name: merge-readiness
+    if: ${{ github.event.pull_request.base.ref == 'integration/device-duo' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      EXPECT_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check merge readiness at the PR head
+        # Values come in through env, never through ${{ }} in this script. The report is untrusted
+        # text (names, comments), so it is printed with a leading "| " so no line can start a
+        # workflow command, and it goes to the job summary inside a code fence.
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/merge-readiness.txt"
+          err="$RUNNER_TEMP/merge-readiness.err"
+          python3 scripts/merge_readiness_report.py "$PR_NUMBER" --repo "$REPO" --check \
+            --expect-head "$EXPECT_HEAD" >"$out" 2>"$err"
+          rc=$?
+          {
+            echo "### merge-readiness"
+            echo '```text'
+            cat "$out" "$err"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/| /' "$out" "$err"
+          case "$rc" in
+            0) ;;
+            2) echo "::error title=merge-readiness::NOT READY. The reasons are on the last line of the report in the job summary." ;;
+            *) echo "::error title=merge-readiness::Could not read the pull request (exit $rc). Failing closed." ;;
+          esac
+          exit "$rc"
+
+  # The script's tests need no network: fixtures only. Nothing ran them before (#556 item 4).
+  merge-readiness-tests:
+    name: Merge readiness script tests
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run scripts/tests
+        run: python3 -m unittest discover -s scripts/tests -v
