@@ -362,11 +362,11 @@ jobs:
             -derivedDataPath "$DERIVED_DATA" \
             -resultBundlePath "$RUNNER_TEMP/sim-tests.xcresult" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/sim-tests.log"
-      - name: StoreKit tests actually ran (at least 11 executed, skips excluded)
+      - name: StoreKit tests actually ran (at least 17 executed, skips excluded)
         # Sentinel's N2 (#391): a scheme change or a target that silently drops out would otherwise
-        # pass with 0 StoreKit tests. 11 is the current count in AeroDJStoreKitTests. -Fry
+        # pass with 0 StoreKit tests. 17 is the current count in AeroDJStoreKitTests. -Fry
         run: |
-          ios/scripts/check-xcresult-test-count.sh --bundle AeroDJStoreKitTests --min 11 \
+          ios/scripts/check-xcresult-test-count.sh --bundle AeroDJStoreKitTests --min 17 \
             --xcresult "$RUNNER_TEMP/sim-tests.xcresult" --log "$RUNNER_TEMP/sim-tests.log"
 
   device-build:
