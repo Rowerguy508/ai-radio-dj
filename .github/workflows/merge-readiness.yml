@@ -63,9 +63,11 @@ jobs:
           set -uo pipefail
           out="$RUNNER_TEMP/merge-readiness.txt"
           err="$RUNNER_TEMP/merge-readiness.err"
+          # `|| rc=$?` so a NOT READY exit 2 is captured under the runner's `bash -e`
+          # and the report still prints (run 47513390208 aborted before the summary).
+          rc=0
           python3 scripts/merge_readiness_report.py "$PR_NUMBER" --repo "$REPO" --check \
-            --expect-head "$EXPECT_HEAD" >"$out" 2>"$err"
-          rc=$?
+            --expect-head "$EXPECT_HEAD" >"$out" 2>"$err" || rc=$?
           {
             echo "### merge-readiness"
             echo '```text'

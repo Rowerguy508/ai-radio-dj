@@ -543,6 +543,12 @@ class WorkflowFile(unittest.TestCase):
         self.assertIn("--check", self.code)
         self.assertIn('--expect-head "$EXPECT_HEAD"', self.code)
 
+    def test_not_ready_exit_is_captured_under_bash_e(self):
+        # The runner uses `bash -e`. A bare `python3 ...; rc=$?` never assigns rc when
+        # the script exits 2, so the report never prints (run 47513390208).
+        blocks = "\n".join(run_blocks(self.text))
+        self.assertIn("|| rc=$?", blocks)
+
     def test_no_expression_is_expanded_inside_a_run_block(self):
         blocks = run_blocks(self.text)
         self.assertEqual(len(blocks), 2)
