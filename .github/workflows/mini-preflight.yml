@@ -52,7 +52,10 @@ jobs:
         run: echo "mini healthy"
       - name: Verdict - mini unhealthy
         if: ${{ !(steps.preflight.outcome == 'success' && steps.preflight.outputs.ok == 'true') }}
-        run: echo "mini unhealthy - ${{ steps.preflight.outputs.reason }}"
+        # The reason comes from a script on the mini; pass it through env so it is never parsed as shell.
+        env:
+          PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
+        run: printf 'mini unhealthy - %s\n' "$PREFLIGHT_REASON"
 
   # Hosted. Cancels this whole run if the preflight job has not finished in WAIT_SECONDS
   # (mini offline, busy or hung), so no run is left queued for 24 h. Cancelling the run also

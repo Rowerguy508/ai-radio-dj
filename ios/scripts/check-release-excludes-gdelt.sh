@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # #200 (-Echo): GDELT local news is TESTERS ONLY. The Release build without AERODJ_TESTER_VOICE (and
 # the owner A/B build) must not contain the GDELT host; the tester-voice build must (positive control).
+# The plain, owner-ab and tester-voice Release builds below use the same flags and scratch paths as
+# check-release-disables-paid-voice.sh (which runs first in the macOS AeroDJCore job), so they are
+# already up to date there. Keep the paths and -Xswiftc flags identical or each one recompiles. -Atlas
 set -euo pipefail
 cd "$(dirname "$0")/../AeroDJCore"
 host="api.gdeltproject.org"
