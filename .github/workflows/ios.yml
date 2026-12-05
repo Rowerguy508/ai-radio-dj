@@ -55,7 +55,8 @@ jobs:
             ios:
               - 'ios/**'
               - '.github/workflows/ios.yml'
-            # app = ios minus ios/AeroDJCore/**: an AeroDJCore-only PR (Sources, Tests,
+            # app = ios minus ios/AeroDJCore/**, except the consent and user-copy
+            # sources listed below (Sentinel, #736): an AeroDJCore-only PR (Sources, Tests,
             # Package.swift under ios/AeroDJCore/) leaves it false and skips ONLY the Studio
             # UI tests and screenshots and the unsigned device build. The Release archive
             # stays on the ios filter (Orion: 4.9 min, and #551 showed Release-only breaks
@@ -74,6 +75,16 @@ jobs:
               # merely starts with AeroDJCore (say ios/AeroDJCoreUI/). This catches it.
               - 'ios/AeroDJCore?*/**'
               - '.github/workflows/ios.yml'
+              # Consent and user-facing copy in AeroDJCore. A Core-only edit of these
+              # must set app=true so Studio screenshots still run. -Sentinel
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Voice/CloudVoiceConsent.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Interludes/LocalArea.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Interludes/LocalFactsWiring.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/DJ/LatinHost.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/PlaybackFailureCopy.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/SearchFailureCopy.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/StudioScreenPresentation.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/GenreProviding.swift'
             # AeroDJCore tests also read these docs (repoFile in CloudVoiceAllLinesTests and
             # friends), so a copy edit must run both core-test jobs. #509 skipped them and
             # broke integration (X1). Only the two core jobs use this output. -Sentinel
@@ -224,6 +235,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: TestFlight voice gate refuses a default device-speech upload
         run: bash ios/scripts/check-testflight-voice-dispatch-test.sh
+      - name: App path-filter self-check (Core copy vs Core tests)
+        run: bash ios/scripts/ios-app-path-filter-test.sh
       - name: Build tests
         run: swift build --build-tests
         working-directory: ios/AeroDJCore
