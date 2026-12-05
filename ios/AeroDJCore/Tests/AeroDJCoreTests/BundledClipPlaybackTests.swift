@@ -49,7 +49,7 @@ final class BundledClipPlaybackTests: XCTestCase {
         BundledClipManifest(voiceID: voice ?? voiceA, renderSettingsVersion: settings, entries: entries)
     }
 
-    private func resolver(_ m: BundledClipManifest, allowedTexts: Set<String>? = BundledClipResolver.allowedTexts,
+    private func resolver(_ m: BundledClipManifest, allowedTexts: [DJPersonality: Set<String>]? = BundledClipResolver.allowedTexts,
                           readable: Bool = true, access: ProVoiceAccess = .proWithConsentForTests) -> BundledClipResolver {
         let bytes = clipBytes
         return BundledClipResolver(manifest: m, directory: directory, access: access, allowedTexts: allowedTexts,
@@ -58,7 +58,8 @@ final class BundledClipPlaybackTests: XCTestCase {
 
     private func cue(_ text: String, maxSeconds: Int = 20) -> NarrationCue {
         NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: text,
-                     estimatedSeconds: 3, maxSeconds: maxSeconds, sourceItemID: nil, source: nil, provenance: nil)
+                     estimatedSeconds: 3, maxSeconds: maxSeconds, sourceItemID: nil, source: nil, provenance: nil,
+                     presenterTone: .warm)
     }
 
     private func oneCueBreak(_ c: NarrationCue, _ attribution: SpokenAttribution? = .presenter) -> DJBreak {
@@ -292,8 +293,8 @@ final class BundledClipPlaybackTests: XCTestCase {
         XCTAssertEqual(BundledClipManifest.empty.problems(), [])
     }
 
-    func testAllowedTextsAreFixedV1PresenterLinesOnly() {
-        let allowed = BundledClipResolver.allowedTexts
+    func testAllowedTextsAreFixedPresenterLinesOnly() {
+        let allowed = BundledClipResolver.allowedTexts[.warm] ?? []
         let warm = EditorialTone.warm
         XCTAssertFalse(allowed.isEmpty)
         XCTAssertFalse(allowed.contains { $0.contains("{") || $0.contains("}") })
@@ -301,7 +302,7 @@ final class BundledClipPlaybackTests: XCTestCase {
             XCTAssertFalse(allowed.contains(line), line)
         }
         XCTAssertTrue(allowed.isSubset(of: Set(warm.continuation + warm.atmosphere.values.flatMap { $0 }
-                                                + warm.greetings.values.flatMap { $0 })))
+                                                + warm.greetings.values.flatMap { $0 } + warm.opener.setup.values.flatMap { $0 })))
     }
 
     // MARK: loader
