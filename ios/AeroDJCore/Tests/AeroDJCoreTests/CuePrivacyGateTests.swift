@@ -432,7 +432,8 @@ final class CuePrivacyGateTests: XCTestCase {
                                                            file: "\(hash).m4a", seconds: 2.5)])
         let resolver = BundledClipResolver(manifest: manifest, directory: URL(fileURLWithPath: "/bundle"),
                                            access: .proWithConsentForTests, readData: { _ in Data("m4a".utf8) })
-        let cue = transition(line)
+        var cue = transition(line)
+        cue.presenterTone = .warm
         func renderer(_ scope: CloudVoiceScope) -> VoiceRenderer {
             VoiceRenderer(routes: [VoiceRoute(providerID: PremiumVoiceRoutes.providerID, provider: RecordingCloud(),
                                               voice: VoiceProfile(id: "voice-A", name: "Paid"), leavesDevice: true),
