@@ -844,6 +844,9 @@ public struct DJScriptWriter: Sendable {
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener) },
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener, firstWordRule: false) },
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener, firstWordRule: false, hereWindow: 2) },
+                // #680: a capped catchphrase outranks the long exact-repeat window. A small bank
+                // can't fill both, so keep the cap and only avoid the last two breaks' lines.
+                { recent.capRejects($0, sameBreak: sameBreak) || recent.repeats($0, text: text($0), sameBreak: sameBreak, window: 2) },
                 { recent.repeats($0, text: text($0), sameBreak: sameBreak) },
             ]
             if !optional {
@@ -854,9 +857,9 @@ public struct DJScriptWriter: Sendable {
             }
             if optional {
                 // No fallback for optional lines: a pick must clear tier 3.
-                guard pool.templates.contains(where: { text($0) != nil && !tiers[3]($0) }) else { return false }
+                guard pool.templates.contains(where: { text($0) != nil && !tiers[4]($0) }) else { return false }
             }
-            guard let picked = pool.next(filling: values, avoiding: tiers, using: &phrasing) else { return false }
+            guard let picked = pool.next(filling: values, avoiding: tiers, strictTiers: 4, lru: recent.leastRecentFallback(), using: &phrasing) else { return false }
             lines.append(Line(template: picked.template, text: picked.text, attribution: attribution, optional: optional, pool: poolKey))
             return true
         }
@@ -1096,17 +1099,20 @@ public struct DJScriptWriter: Sendable {
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener) },
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener, firstWordRule: false) },
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener, firstWordRule: false, hereWindow: 2) },
+                // #680: a capped catchphrase outranks the long exact-repeat window. A small bank
+                // can't fill both, so keep the cap and only avoid the last two breaks' lines.
+                { recent.capRejects($0, sameBreak: sameBreak) || recent.repeats($0, text: text($0), sameBreak: sameBreak, window: 2) },
                 { recent.repeats($0, text: text($0), sameBreak: sameBreak) },
             ]
             if optional {
-                guard pool.templates.contains(where: { text($0) != nil && !tiers[3]($0) }) else { return nil }
+                guard pool.templates.contains(where: { text($0) != nil && !tiers[4]($0) }) else { return nil }
             } else {
                 tiers += [
                     { recent.repeats($0, text: text($0), sameBreak: sameBreak, window: 2) },
                     { recent.repeats($0, text: text($0), sameBreak: sameBreak, window: 0) },
                 ]
             }
-            return pool.next(filling: values, avoiding: tiers, using: &phrasing)
+            return pool.next(filling: values, avoiding: tiers, strictTiers: 4, lru: recent.leastRecentFallback(), using: &phrasing)
         }
 
         // 1. Welcome: the day-part greeting, then the real station name, as one cue. The typed
