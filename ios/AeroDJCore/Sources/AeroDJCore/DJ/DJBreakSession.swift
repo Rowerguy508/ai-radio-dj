@@ -132,6 +132,9 @@ public final class DJBreakSession {
     private var openerTimeOmissions: [Int: DJOpenerTimeCheckOmission] = [:]
     /// Planning-time ordinary-break cap report for the current queue, shifted to queue indices (#329).
     private var plannedCapReport = OrdinaryBreakCapReport()
+    /// #200 (-Echo): planning-time briefing fact-line skip counts for the current queue, shifted
+    /// to queue indices the same way as `plannedCapReport`.
+    private var plannedBriefingFactSkips: [Int: FactCueCounts] = [:]
     /// Render-time outcomes taken at `naturalBoundary`, merged via `DJSessionPlan.capReport(afterBreaks:)` (#329).
     /// Only what that report reads (Sentinel's B1 on #603): never the prepared break, its cue text or its audio.
     private var breakOutcomes: [Int: DJBreakCapOutcome] = [:]
@@ -533,6 +536,7 @@ public final class DJBreakSession {
         breaks = [:]
         preparedDayParts = [:]
         plannedCapReport = OrdinaryBreakCapReport()
+        plannedBriefingFactSkips = [:]
         breakOutcomes = [:]
         // Same key the feed gives a new queue (`queueStarted(for: committedDisplayed)`). A save
         // since the reservation makes it uncertain, which fails closed (intros dropped).
@@ -926,6 +930,10 @@ public final class DJBreakSession {
         return plan.capReport(afterBreaks: breakOutcomes)
     }
 
+    /// #200 (-Echo): planning-time briefing fact-line skip counts for the current queue.
+    /// Copied from each `DJSessionPlan.briefingFactSkips`, shifted by the plan's queue offset.
+    public var briefingFactSkips: [Int: FactCueCounts] { plannedBriefingFactSkips }
+
     /// DJ talk-over (-Fry): whether boundary `k`'s break is rendered, without taking it. The
     /// talk-over takes the break early (through `naturalBoundary`, so every consent re-check
     /// still runs) only when this is true; otherwise the boundary hands it out as today.
@@ -1033,6 +1041,7 @@ public final class DJBreakSession {
         breakDayParts = [:]
         preparedDayParts = [:]
         plannedCapReport = OrdinaryBreakCapReport()
+        plannedBriefingFactSkips = [:]
         breakOutcomes = [:]
         playing = nil
         onAir = nil
@@ -1286,6 +1295,7 @@ public final class DJBreakSession {
         plannedCapReport.skippedOverCap.removeAll { $0 > kept }
         plannedCapReport.droppedTimeChecks = plannedCapReport.droppedTimeChecks.filter { $0.key <= kept }
         plannedCapReport.omittedOpenerTimeChecks = plannedCapReport.omittedOpenerTimeChecks.filter { $0.key <= kept }
+        plannedBriefingFactSkips = plannedBriefingFactSkips.filter { $0.key <= kept }
         breakOutcomes = breakOutcomes.filter { $0.key <= kept }
         guard first < tracks.count - 1 else { return }
         let lastBreak = breaks.keys.max()
@@ -1326,6 +1336,9 @@ public final class DJBreakSession {
             if let reason = plan.ordinaryCapReport.omittedOpenerTimeChecks[b.afterTrack] {
                 openerTimeOmissions[k] = reason
                 plannedCapReport.omittedOpenerTimeChecks[k] = reason
+            }
+            if let skips = plan.briefingFactSkips[b.afterTrack] {
+                plannedBriefingFactSkips[k] = skips
             }
         }
         for skipped in plan.ordinaryCapReport.skippedOverCap {

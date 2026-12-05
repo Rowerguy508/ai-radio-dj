@@ -78,15 +78,20 @@ public struct WeatherFact: Codable, Equatable, Sendable {
     public var low: Int?
     /// 0...100. Spoken only at or above `FactInterludeComposer.rainChanceToMention`.
     public var precipitationChancePercent: Int?
+    /// #200 (-Echo): WeatherKit's `WeatherCondition.rawValue` ("heavyRain", "mostlyClear"), the
+    /// stable, non-localized code. The house style picks its line group from this, never from the
+    /// spoken `condition` text. Nil (an older fact, another provider): the general group.
+    public var conditionCode: String?
 
     public init(condition: String, temperature: Int, unit: TemperatureUnit, high: Int? = nil, low: Int? = nil,
-                precipitationChancePercent: Int? = nil) {
+                precipitationChancePercent: Int? = nil, conditionCode: String? = nil) {
         self.condition = condition
         self.temperature = temperature
         self.unit = unit
         self.high = high
         self.low = low
         self.precipitationChancePercent = precipitationChancePercent
+        self.conditionCode = conditionCode
     }
 }
 
