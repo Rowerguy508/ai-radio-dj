@@ -54,6 +54,13 @@ public final class DJBreakSession {
     private var deliveredBriefing: Set<UUID> = []
     /// Index of the song playing now; breaks after it may be replanned, its own may not.
     private var playing: Int?
+    /// Time left in the playing song, as last reported by `songStarted` or `songSeeked`,
+    /// and when that snapshot was taken. `paidVoiceAccessChanged` subtracts
+    /// `now() - snapshotAt` so a grant mid-song does not use a stale remaining (#267, Fry).
+    /// A pause under-counts elapsed, which is the safe direction (less likely to start a
+    /// cloud render that cannot finish before the boundary).
+    private var playingRemaining: Duration?
+    private var playingRemainingSnapshotAt: Date?
     private var changeTask: Task<Void, Never>?
     private var observing = false
     /// The break handed to the player at the last natural boundary, until its audio ends.
@@ -86,6 +93,18 @@ public final class DJBreakSession {
     /// queue setup was pending. `queueStarted` clears `durationUnknownSongs` (old-queue marks
     /// must drop), so this one is re-inserted after it, the way `pendingSongStart` is replayed.
     private var pendingDurationUnknownSong: Int?
+    /// #145 edge (Echo, #726; -Fry): the track ids of the queue MusicKit has loaded now (the app's
+    /// `MusicKitService.queue`). Read only when a failed tap releases its reservation. Nil (not
+    /// wired): a failed tap keeps the session's plan, as before.
+    public var loadedQueueTrackIDs: (@MainActor () -> [String])?
+    /// A scheduled tap setup whose `queueStarted` has not finished (its queue is loaded in
+    /// MusicKit: the play succeeded or was held, `LoadedButDeferredStart`).
+    private var unfinishedSetup: QueueSetupRequest?
+    /// An unfinished setup that a newer reservation cancelled. If that newer tap fails while
+    /// MusicKit still has this queue loaded, the session plans this queue again.
+    private var supersededSetup: QueueSetupRequest?
+    /// Integrations withdrawn since the kept-aside setup's tap; applied if it is replayed.
+    private var supersededWithdrawn: Set<StationIntegration> = []
     /// True while `beginQueueInBackground`'s task has not finished `queueStarted`.
     private var queueSetupPending = false
     /// Bumped on every begin/cancel so a cancelled setup cannot clear a newer one.
@@ -251,6 +270,14 @@ public final class DJBreakSession {
     /// consulting the old queue's breaks. Cancels a prior tap's setup. Synchronous: no await
     /// separates the tap from this, so nothing can slip in between. Music never waits on it.
     public func reserveQueueSetup() -> QueueSetupReservation {
+        // An unfinished setup this tap cancels is kept aside: its queue may still be what
+        // MusicKit has if this tap fails (`releaseQueueSetup`). An older one already kept aside
+        // stays until a newer setup is scheduled.
+        if let unfinished = unfinishedSetup {
+            supersededSetup = unfinished
+            supersededWithdrawn.formUnion(pendingWithdrawnIntegrations)
+        }
+        unfinishedSetup = nil
         queueSetupTask?.cancel()
         queueSetupTask = nil
         pendingSongStart = nil
@@ -280,12 +307,19 @@ public final class DJBreakSession {
                                        stationID: String? = nil) -> Task<Void, Never> {
         let generation = reservation.generation
         guard generation == queueSetupGeneration, queueSetupPending else { return Task {} }
+        // This queue is now the one MusicKit has (or holds); an older one kept aside is not.
+        supersededSetup = nil
+        supersededWithdrawn = []
+        unfinishedSetup = QueueSetupRequest(tracks: tracks, briefing: briefing, sources: sources,
+                                            stationName: stationName, stationID: stationID,
+                                            reservedStation: reservedStation)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             guard !Task.isCancelled, generation == self.queueSetupGeneration else { return }
             await self.queueStarted(tracks, briefing: briefing, sources: sources, stationName: stationName,
                                     stationID: stationID)
             guard !Task.isCancelled, generation == self.queueSetupGeneration else { return }
+            self.unfinishedSetup = nil
             self.queueSetupPending = false
             if let index = self.pendingDurationUnknownSong {
                 self.pendingDurationUnknownSong = nil
@@ -306,6 +340,28 @@ public final class DJBreakSession {
     /// A replaced reservation does nothing.
     public func releaseQueueSetup(_ reservation: QueueSetupReservation) {
         guard reservation.generation == queueSetupGeneration, queueSetupTask == nil else { return }
+        // #145 edge: this tap cancelled an earlier tap's unfinished setup. If MusicKit still has
+        // that earlier queue loaded (this play failed before replacing it), plan it again, so the
+        // session follows the loaded queue instead of the old plan. A song start held during this
+        // tap is for that queue, so it is kept for the replay.
+        if let earlier = supersededSetup {
+            supersededSetup = nil
+            let withdrawnSince = supersededWithdrawn.union(pendingWithdrawnIntegrations)
+            supersededWithdrawn = []
+            if let loaded = loadedQueueTrackIDs?(), !earlier.tracks.isEmpty,
+               loaded.starts(with: earlier.tracks.map(\.id)) {
+                let held = pendingSongStart
+                let heldUnknown = pendingDurationUnknownSong
+                let next = reserveQueueSetup()
+                reservedStation = earlier.reservedStation
+                pendingSongStart = held
+                pendingDurationUnknownSong = heldUnknown
+                pendingWithdrawnIntegrations = withdrawnSince
+                beginQueueInBackground(next, earlier.tracks, briefing: earlier.briefing, sources: earlier.sources,
+                                       stationName: earlier.stationName, stationID: earlier.stationID)
+                return
+            }
+        }
         queueSetupGeneration += 1
         queueSetupPending = false
         reservedStation = nil
@@ -319,6 +375,9 @@ public final class DJBreakSession {
     public func cancelBackgroundQueueSetup() {
         queueSetupTask?.cancel()
         queueSetupTask = nil
+        unfinishedSetup = nil
+        supersededSetup = nil
+        supersededWithdrawn = []
         pendingSongStart = nil
         pendingDurationUnknownSong = nil
         queueSetupGeneration += 1
@@ -654,6 +713,7 @@ public final class DJBreakSession {
     public func songStarted(index: Int, remaining: Duration) async {
         playing = index
         durationUnknownSongs.remove(index)
+        notePlayingRemaining(remaining)
         // Queue identity not applied yet (tap played first; break prep still in flight).
         if queueSetupPending {
             if pendingDurationUnknownSong == index { pendingDurationUnknownSong = nil }
@@ -692,6 +752,7 @@ public final class DJBreakSession {
             if pendingSongStart?.index == index { pendingSongStart = (index, remaining, now()) }
             return
         }
+        notePlayingRemaining(remaining)
         guard playing == index, breaks[index] != nil,
               let deadline = DJBreakPreparer.deadline(remainingInSong: remaining),
               await preparer.mayRearm(afterTrack: index) else { return }
@@ -975,6 +1036,10 @@ public final class DJBreakSession {
     public func purge(sourceItemIDs ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         for id in ids { sources[id] = nil }
+        // #145 edge: a tap setup that may be replayed (`releaseQueueSetup`) must not bring
+        // these items back with its tap-time sources or briefing.
+        unfinishedSetup = unfinishedSetup?.purging(ids)
+        supersededSetup = supersededSetup?.purging(ids)
         // A break already playing that speaks about these items stops now, in this call.
         // The handed-out (pending) or playing break counts: `onAir` is set when it is handed out.
         // The stop is untagged (nil afterTrack), which fails closed for whatever is pending or
@@ -1009,6 +1074,8 @@ public final class DJBreakSession {
             ids.formUnion(live.sources)
         }
         ids.formUnion(handedOutPersonal?.cues.compactMap(\.sourceItemID) ?? [])
+        // #145 edge: personal items of a tap setup that may still be replayed.
+        for setup in [unfinishedSetup, supersededSetup].compactMap({ $0 }) { ids.formUnion(setup.personalItemIDs) }
         purge(sourceItemIDs: ids)
         return ids
     }
@@ -1023,6 +1090,53 @@ public final class DJBreakSession {
         cancelBackgroundQueueSetup()
         changeTask?.cancel()
         changeTask = nil
+    }
+
+    // MARK: Paid voice / 18+ age access
+
+    /// Age, Pro, or paid-voice consent changed. Call it after `PaidVoiceAgeStore.record(isAdult:)`
+    /// or `clear()`, and after a consent change. If access is now denied, prepared cloud breaks
+    /// are dropped as `.paidVoiceRevoked`. A grant: the playing song's break, if it was prepared
+    /// on-device only because the gate denied, is prepared again when at least
+    /// `paidVoiceUpgradeLead` remains, so the next boundary can use the cloud voice without a
+    /// relaunch (#267). With less time left, the on-device break is kept.
+    public func paidVoiceAccessChanged() async {
+        let dropped = await preparer.dropCloudVoiceBreaks()
+        guard dropped.isEmpty else {
+            guard !queueSetupPending else { return }
+            let current = playing ?? -1
+            replan(from: current + 1, keepingThrough: current)
+            return
+        }
+        await preparePlayingBreakAgainAfterGrant()
+    }
+
+    /// The cloud route's timeout plus the boundary margin, so a re-prepare has a fair chance
+    /// to finish (`PremiumVoiceRoutes.timeout` is 16 s; plus 4 s is the 20 s lead in #267).
+    static let paidVoiceUpgradeLead: Duration = PremiumVoiceRoutes.timeout + .seconds(4)
+
+    /// Snapshot remaining minus elapsed time on `now`. Nil if nothing is playing.
+    /// Under-counts while paused (the clock still advances), which is the safe direction.
+    private func playingRemainingNow() -> Duration? {
+        guard let remaining = playingRemaining, let at = playingRemainingSnapshotAt else { return nil }
+        let elapsed = max(0, now().timeIntervalSince(at))
+        return remaining - .seconds(elapsed)
+    }
+
+    private func notePlayingRemaining(_ remaining: Duration) {
+        playingRemaining = remaining
+        playingRemainingSnapshotAt = now()
+    }
+
+    private func preparePlayingBreakAgainAfterGrant() async {
+        guard !queueSetupPending, let k = playing, let remaining = playingRemainingNow(),
+              let djBreak = breaks[k],
+              let deadline = DJBreakPreparer.deadline(remainingInSong: remaining),
+              deadline >= Self.paidVoiceUpgradeLead,
+              await preparer.releaseBreakPreparedWhileDenied(afterTrack: k) else { return }
+        if await prepareBreak(djBreak, deadline: deadline, onDeviceOnly: false) {
+            preparedDayParts[k] = breakDayParts[k]
+        }
     }
 
     // MARK: Station changes
@@ -1044,6 +1158,7 @@ public final class DJBreakSession {
             // (Sentinel P1). The early return below only skips replan on the previous queue.
             if !change.withdrawnIntegrations.isEmpty {
                 pendingWithdrawnIntegrations.formUnion(change.withdrawnIntegrations)
+                if supersededSetup != nil { supersededWithdrawn.formUnion(change.withdrawnIntegrations) }
                 briefing = nil
                 // Same immediate purge ConnectionsModel does via NarrationPurger: drop known
                 // sources for the withdrawn integrations (stops an on-air break that mentions them).
@@ -1262,4 +1377,29 @@ public final class DJBreakSession {
 /// #116: a queue setup reserved before `play`. Only the newest one can schedule setup.
 public struct QueueSetupReservation: Equatable, Sendable {
     public let generation: Int
+}
+
+/// A tap's scheduled queue setup, kept so it can be planned again (#145 edge, -Fry).
+struct QueueSetupRequest {
+    let tracks: [DJTrack]
+    let briefing: NarrationHandoff?
+    let sources: [ConnectionItem]
+    let stationName: String?
+    let stationID: String?
+    let reservedStation: StationQueueKey??
+
+    /// Every personal item this setup would bring back: its sources and its briefing's cues.
+    var personalItemIDs: Set<UUID> {
+        Set(sources.map(\.id)).union((briefing?.cues ?? []).compactMap(\.sourceItemID))
+    }
+
+    /// The same setup without `ids` in its sources or briefing.
+    func purging(_ ids: Set<UUID>) -> QueueSetupRequest {
+        let keptBriefing = briefing.map { b in
+            NarrationHandoff(cues: b.cues.filter { !($0.sourceItemID.map(ids.contains) ?? false) },
+                             maxSpokenSeconds: b.maxSpokenSeconds, experienceSeconds: b.experienceSeconds)
+        }
+        return QueueSetupRequest(tracks: tracks, briefing: keptBriefing, sources: sources.filter { !ids.contains($0.id) },
+                                 stationName: stationName, stationID: stationID, reservedStation: reservedStation)
+    }
 }

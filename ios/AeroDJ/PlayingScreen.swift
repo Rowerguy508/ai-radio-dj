@@ -38,11 +38,21 @@ struct PlayingScreen: View {
     #if DEBUG
     @SceneStorage("aerodj.continuity.station") private var continuityStation = ""
     @SceneStorage("aerodj.continuity.playback") private var continuityPlayback = ""
+    /// The scroll guard's phase, for the continuity test's adoption wait.
+    @SceneStorage("aerodj.continuity.anchorPhase") private var continuityAnchorPhase = ""
     #endif
     @State private var showWorkspace = false
     /// Collapse on the unfolded rail shows the centred column. The container size stays,
     /// and nothing starts or stops. A real fold clears it.
+    #if DEBUG
+    /// Collapsed-rail captures set this before the screen is created (`StudioCaptureCollapse`).
+    @State private var duoCollapsed = StudioCaptureCollapse.initial
+    #else
     @State private var duoCollapsed = false
+    #endif
+    /// Lives above the placement switch. Each scroller names itself, so a fold
+    /// arms the machine on the first `scrollPosition` write, with no clock.
+    @State private var scrollAnchorMachine = DisplayContinuity.ScrollAnchorMachine()
     /// One search session above the compact/Studio switch so a fold cannot wipe results.
     @StateObject private var studioSearch = StudioSearchModel()
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -78,22 +88,15 @@ struct PlayingScreen: View {
         return CGSize(width: splitMeasure.containerWidth, height: splitMeasure.containerHeight)
     }
 
-    private var scrollAnchor: Binding<String?> {
+    private var scrollAnchorStored: Binding<String?> {
         Binding(
             get: { storedScrollAnchor.isEmpty ? nil : storedScrollAnchor },
-            set: { next in
-                let stored = next ?? ""
-                #if DEBUG
-                // The continuity probe scrolls to a row, then the placement switch
-                // builds a new scroll view. That view's first layout pass reports
-                // the art id. Keep the row so the new view scrolls back to it.
-                if storedScrollAnchor.hasPrefix("continuity.row."), !stored.hasPrefix("continuity.row.") {
-                    return
-                }
-                #endif
-                if stored != storedScrollAnchor { storedScrollAnchor = stored }
-            }
+            set: { storedScrollAnchor = $0 ?? "" }
         )
+    }
+
+    private var scrollHandle: PlayerScrollAnchorHandle {
+        PlayerScrollAnchorHandle(stored: scrollAnchorStored, machine: $scrollAnchorMachine)
     }
 
     #if DEBUG
@@ -145,6 +148,12 @@ struct PlayingScreen: View {
                 if DisplayContinuityLaunch.shouldReset("player-scroll") {
                     storedScrollAnchor = ""
                 }
+                // #460: a collapsed-rail capture frame opens with Collapse tapped.
+                // Stay true until Show rail, so a rebuild of this screen (the stack
+                // settling, the status-column inset taking effect) does not lose Collapse.
+                if StudioCaptureCollapse.initial {
+                    duoCollapsed = true
+                }
                 if let initial = StudioCaptureSegment.initial {
                     segment = initial
                     StudioCaptureSegment.initial = nil
@@ -168,6 +177,9 @@ struct PlayingScreen: View {
             }
             .onChange(of: playbackToken, initial: true) { _, token in
                 continuityPlayback = token
+            }
+            .onChange(of: scrollAnchorMachine.phaseName, initial: true) { _, name in
+                continuityAnchorPhase = name
             }
             #endif
         }
@@ -287,7 +299,12 @@ struct PlayingScreen: View {
                          onReview: { segment = .connections; showWorkspace = true },
                          showsUnfoldedRail: showsRail,
                          onCollapseRail: { duoCollapsed = true },
-                         onExpandRail: hasRail ? { duoCollapsed = false } : nil,
+                         onExpandRail: hasRail ? {
+                            #if DEBUG
+                            StudioCaptureCollapse.initial = false
+                            #endif
+                            duoCollapsed = false
+                         } : nil,
                          railColumn: railColumn,
                          placementSize: splitCanvas == nil ? CGSize(width: width, height: routeHeight) : nil,
                          stationStops: stationStops,
@@ -295,7 +312,7 @@ struct PlayingScreen: View {
                          splitBarEdge: barEdge,
                          layoutSize: splitCanvas,
                          splitHost: splitCanvas == nil ? nil : splitMeasure,
-                         scrollAnchor: scrollAnchor)
+                         scrollHandle: scrollHandle)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("layout.compact")
                 .foldedToolbar(heading.header, reviewCount: dj.reviewCount,
@@ -314,7 +331,15 @@ struct PlayingScreen: View {
                                keepSystemVerticalBar: placement == .duoHorizontal,
                                barEdge: barEdge)
                 .onChange(of: placement) { _, new in
-                    if new != .duoHorizontal { duoCollapsed = false }
+                    // Collapse applies to the unfolded-Duo rail: `.duoHorizontal` or the
+                    // regular-width rail column. A sidebar or a slightly shorter landscape
+                    // window still has that rail (#460); only leaving both clears Collapse.
+                    let keepsRail = new == .duoHorizontal
+                        || FoldedColumnLayout.usesRailColumn(
+                            hasRegularWidth: horizontalSizeClass == .regular,
+                            containerWidth: width,
+                            containerHeight: Double(routeHeight))
+                    if !keepsRail { duoCollapsed = false }
                 }
         case .studio:
             if let widths = StudioZoneWidths.allocatePanes(containerWidth: width) {

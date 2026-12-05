@@ -69,11 +69,68 @@ jobs:
               - 'docs/site/DRAFT-privacy-tester-voice.md'
               - 'docs/PRIVACY_MATRIX.md'
 
+  # Mini fallback (-Atlas, needs Fry's OK). The gated macOS jobs use claudio-mini only when it
+  # passes a preflight; otherwise they run on macos-latest instead of going red. The existing
+  # AERODJ_SELF_HOSTED / AERODJ_MINI_STUDIO conditions are unchanged: each runs-on and
+  # timeout-minutes only gained `&& needs.mini-route.outputs.mini != 'down'`, so the self-hosted
+  # timeouts and the hosted ones are exactly as before.
+  # No job in THIS workflow ever waits on the mini for a verdict. The preflight lives in its
+  # own workflow (mini-preflight.yml) that cancels itself when the mini does not answer, so an
+  # offline mini cannot leave this run queued for GitHub's 24 h limit. See ios/scripts/ci-mini-route.sh.
+  mini-route:
+    name: Mini route
+    needs: changes
+    if: ${{ needs.changes.outputs.ios == 'true' || needs.changes.outputs.core == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Reads the mini-preflight run of this commit, and re-runs it on a re-run of this
+      # workflow (actions: write). The runners API needs an admin token GITHUB_TOKEN lacks.
+      actions: write
+    outputs:
+      mini: ${{ steps.route.outputs.mini }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      MINI_ELIGIBLE: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'true' || 'false' }}
+      WAIT_SECONDS: 300
+    steps:
+      # Every step here is written so the job succeeds with mini=down on any script problem:
+      # a failed route job would SKIP the gated jobs (skipped reports success).
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      - name: Decide mini or macos-latest
+        id: route
+        run: |
+          if [ -x ios/scripts/ci-mini-route.sh ] && ios/scripts/ci-mini-route.sh; then
+            exit 0
+          fi
+          echo "::warning::Mini route script failed or is missing; using macos-latest"
+          echo "mini=down" >> "$GITHUB_OUTPUT"
+
+  # Not on the routing path: a red result here cannot skip or reroute anything.
+  mini-route-selftest:
+    name: Mini route script tests
+    needs: changes
+    if: ${{ needs.changes.outputs.ios == 'true' || needs.changes.outputs.core == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Route and preflight scripts (fake gh, fake Xcode tools)
+        run: bash ios/scripts/ci-mini-route-test.sh
+
   core-tests:
     name: AeroDJCore tests
-    needs: changes
+    needs: [changes, mini-route]
     if: needs.changes.outputs.core == 'true'
-    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -314,9 +371,9 @@ jobs:
 
   device-build:
     name: iOS device build (unsigned)
-    needs: changes
+    needs: [changes, mini-route]
     if: needs.changes.outputs.ios == 'true'
-    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-device
@@ -583,10 +640,10 @@ jobs:
 
   runtime-mode:
     name: Runtime mode on simulator (Debug vs Release)
-    needs: changes
+    needs: [changes, mini-route]
     if: needs.changes.outputs.ios == 'true'
-    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    timeout-minutes: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 40 || 360 }}
+    runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    timeout-minutes: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 360 }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-runtime
@@ -707,12 +764,12 @@ jobs:
 
   studio-screenshots:
     name: Studio UI tests and screenshots (closed + open)
-    needs: changes
+    needs: [changes, mini-route]
     if: needs.changes.outputs.ios == 'true'
     # Mini when AERODJ_SELF_HOSTED=1 (all-mini) or AERODJ_MINI_STUDIO=1 (this job only),
     # and only on a same-repo pull_request. Otherwise macos-latest.
-    runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 40 || 150 }}
+    runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 150 }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-ui
@@ -919,7 +976,8 @@ jobs:
           exit ${STATUS:-0}
       - name: UI tests on iPad (open, two-zone Studio)
         # Hosted cap: see the iPhone UI step. -Atlas
-        timeout-minutes: ${{ runner.environment == 'self-hosted' && 25 || 70 }}
+        # Hosted 100: run 46713780904 attempt 4 lost ~48 min to SpringBoard animations-complete stalls. -Atlas
+        timeout-minutes: ${{ runner.environment == 'self-hosted' && 25 || 100 }}
         run: |
           # One simulator at a time: the iPhone stays booted after its steps, and a cold iPad
           # booted by xcodebuild mid-run made launches, terminations and accessibility
@@ -976,9 +1034,17 @@ jobs:
           ls "$SHOTS" | grep -q '^duo-tent_' || { echo "missing duo-tent screenshot"; exit 1; }
           # Mockup D: the full trailing rail with the vertical song-position bar, one shot per
           # frame of the mock (RailDLayoutTests), required as in #551's pattern. -Nova
-          for shot in rail-d-iphone rail-d-duo-closed rail-d-duo-open-portrait rail-d-duo-open-portrait-sidebar \
+          for shot in rail-d-iphone rail-d-duo-closed rail-d-duo-closed-status-column \
+                      rail-d-duo-closed-status-column-ax5 rail-d-duo-closed-status-column-ax3 \
+                      rail-d-duo-open-portrait rail-d-duo-open-portrait-sidebar \
                       rail-d-duo-open-landscape-spread rail-d-duo-open-landscape-centred \
                       rail-d-duo-open-landscape-sidebar; do
+            ls "$SHOTS" | grep -q "^${shot}_" || { echo "missing $shot screenshot"; exit 1; }
+          done
+          # #460: the open Duo with the rail collapsed keeps Rail D on the right, upright,
+          # sideways and with the Stations sidebar (RailDLayoutTests). -Nova
+          for shot in rail-d-duo-open-portrait-collapsed rail-d-duo-open-landscape-collapsed \
+                      rail-d-duo-open-landscape-sidebar-collapsed; do
             ls "$SHOTS" | grep -q "^${shot}_" || { echo "missing $shot screenshot"; exit 1; }
           done
           # #589 AX title: the ⋯ panel never covers the song title at accessibility text (RailDLayoutTests). -Nova
@@ -1262,18 +1328,31 @@ jobs:
           xcrun simctl erase "$DUO_UDID"
           xcrun simctl boot "$DUO_UDID"
           xcrun simctl bootstatus "$DUO_UDID" -b
+      - name: Launch watchdog and retry script tests (no simulator)
+        # Fake xcodebuild and simctl; a few seconds. Fails the job before the simulator is used
+        # if the watchdog or the retry classifier it relies on regress.
+        timeout-minutes: 5
+        run: |
+          ios/scripts/ui-launch-watchdog-test.sh
+          ios/scripts/ui-launch-timeout-retry-test.sh
       - name: Warm up the Duo's UI automation (result not counted)
         # One passing UI test on the freshly booted Duo, so XCTest's automation session and the
         # accessibility server are up before the counted run. Its result bundle is discarded and
         # a failure here only warns: every test, this one included, runs again in the next step,
         # which is the one that decides the job. -Atlas
+        #
+        # perl's alarm caps xcodebuild at 12 min, inside the 15 min step timeout, so a hung
+        # teardown (run 46309458561: the app took 84 s to terminate, then Tear Down hung about
+        # 5 min) ends in the warning below instead of failing the job. The test itself gets
+        # 240 s; it passes in well under that. -Fry
         timeout-minutes: 15
         run: |
           set -uo pipefail
-          if ! xcodebuild test-without-building \
+          if ! perl -e 'alarm shift; exec @ARGV' 720 \
+            xcodebuild test-without-building \
             -project ios/AeroDJ.xcodeproj \
             -scheme AeroDJStudioUI \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 600 \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
             -destination "id=$DUO_UDID" \
             -derivedDataPath "$DERIVED_DATA" \
             -resultBundlePath "$RUNNER_TEMP/duo-ui-warmup.xcresult" \
@@ -1281,6 +1360,10 @@ jobs:
             CODE_SIGNING_ALLOWED=NO; then
             echo "::warning::Duo UI warm-up test failed; the counted run below still runs every test."
           fi
+          # If the alarm killed xcodebuild, the app may still be running on the Duo. Stop it
+          # (bounded, best effort) so the counted step starts from a clean launch. -Fry
+          perl -e 'alarm shift; exec @ARGV' 60 \
+            xcrun simctl terminate "$DUO_UDID" com.aerodj.app >/dev/null 2>&1 || true
           rm -rf "$RUNNER_TEMP/duo-ui-warmup.xcresult"
       - name: Run AeroDJStudioUI on iPhone Duo
         # One pass of the existing UI suite. Per-test allowance matches the Studio UI job
@@ -1301,6 +1384,44 @@ jobs:
         #   layout.compact (860 x 610 frame) instead of layout.studio, because the probe
         #   (StudioCapture.swift) is sized for an iPhone window's safe area. Fixing that is a
         #   capture-harness change, not a workflow change.
+        # - All of AppWideLayoutTests (#654). Its containers are 640 x 820, 820 x 640 and 340 x 760
+        #   and each test XCTSkips when the window is smaller; the iPhone Duo window is 466 x 678,
+        #   so they skip here (every one that got as far as its window check skipped in run
+        #   46807292334). They were the first launches after the simulator boot and the main victims
+        #   of the launch flake (kAXErrorServerNotFound, no process ID), each costing 130-260 s to
+        #   fail a test that would have skipped. The iPad step of the Studio UI job still runs
+        #   the class.
+        # - Per-test cap of 180 s (was 600), this step only (#654). XCUIApplication.launch() can block
+        #   inside XCTest for 130-260 s and then report "does not have a process ID" (runs 143208502048,
+        #   142282274705); no script or Swift helper wait is involved, so the allowance is the only
+        #   cap. Across the 38 failed-job logs the slowest passing test outside AppWideLayoutTests
+        #   took 146 s (testStandardGlassTransport as the warm-up, which has its own step); every
+        #   other passing test took under 116 s.
+        #   XCTest rounds the allowance up to whole minutes. ios/scripts/ui-launch-timeout-retry.sh
+        #   retries a test that hits it only when its last recorded step is the launch or the test had
+        #   reached Tear Down (a teardown hang), and only once, including when xcodebuild restarted
+        #   the runner and listed the test under "Failing tests:" without a "failed" line (#551, #718, #611).
+        #
+        # Launch watchdog (ios/scripts/ui-launch-watchdog.sh). XCUIApplication.launch() cannot be
+        # interrupted from Swift, so a launch that never gets a process ID sat out the whole 180 s
+        # allowance and then xcodebuild restarted the runner: #551 run 47362972559, job 145145237779,
+        # ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement, "does not have a
+        # process ID" at Terminate.swift:110, right after an 81 s warm-up. The retry script could not
+        # classify that shape (the restart cuts the test off before it prints "failed"; its decide()
+        # now reads the "Failing tests:" list for it), and #733's terminateAtTeardown() is never
+        # reached because the hang is inside the first launch().
+        # The bound is 120 s: in 52 stored job logs (6,497 launches) only 5 launches took over 60 s;
+        # 70.6 s and 106.1 s were healthy, 162.4 s, 176.5 s and 188.5 s were hangs.
+        # When the last recorded step is still "Launch com.aerodj.app" DUO_LAUNCH_HANG_SECONDS later,
+        # the watchdog kills the app on the Duo (simctl terminate, bounded like the warm-up one) so
+        # launch() fails as an ordinary test failure and the retry script reruns just that test once.
+        # If the launch is still stuck DUO_LAUNCH_KILL_GRACE_SECONDS after the kill, or hangs again
+        # once the DUO_LAUNCH_MAX_RECOVERIES kills are used up, it prints ::error::, shuts the
+        # simulator down, stops xcodebuild and exits 124 (not retried). Healthy runs are untouched.
+        env:
+          DUO_LAUNCH_HANG_SECONDS: 120
+          DUO_LAUNCH_KILL_GRACE_SECONDS: 30
+          DUO_LAUNCH_MAX_RECOVERIES: 1
         timeout-minutes: 100
         run: |
           set -euo pipefail
@@ -1310,17 +1431,24 @@ jobs:
             echo "- AeroDJUITests/RailDLayoutTests/testIPhoneRail"
             echo "- AeroDJUITests/StudioScreenTests/testCompactToRegularDoesNotSearchOrPlay"
             echo "- AeroDJUITests/StudioScreenTests/testPendingTuneSurvivesFold"
+            echo "- AeroDJUITests/AppWideLayoutTests (whole class; its containers need a window larger than 466 x 678)"
           } >> "$GITHUB_STEP_SUMMARY"
           xcrun simctl boot "$DUO_UDID" 2>/dev/null || true
           xcrun simctl bootstatus "$DUO_UDID" -b
+          # The watchdog's recovery count lives in this file, so the retry script's rerun shares it.
+          rm -f "$RUNNER_TEMP/duo-launch-watchdog.state"
           ios/scripts/ui-launch-timeout-retry.sh --udid "$DUO_UDID" -- \
+            ios/scripts/ui-launch-watchdog.sh --udid "$DUO_UDID" \
+            --state-file "$RUNNER_TEMP/duo-launch-watchdog.state" -- \
             env TEST_RUNNER_STUDIO_SCREENSHOT_DIR="$SHOTS" xcodebuild test-without-building \
             -project ios/AeroDJ.xcodeproj \
             -scheme AeroDJStudioUI \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 600 \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 180 -maximum-test-execution-time-allowance 180 \
             -skip-testing:AeroDJUITests/RailDLayoutTests/testIPhoneRail \
             -skip-testing:AeroDJUITests/StudioScreenTests/testCompactToRegularDoesNotSearchOrPlay \
             -skip-testing:AeroDJUITests/StudioScreenTests/testPendingTuneSurvivesFold \
+            -skip-testing:AeroDJUITests/AppWideLayoutTests \
             -destination "id=$DUO_UDID" \
             -derivedDataPath "$DERIVED_DATA" \
             -resultBundlePath "$RUNNER_TEMP/duo-ui.xcresult" \
@@ -1331,8 +1459,13 @@ jobs:
         # The floor is 1 because phone-idiom skips depend on the Duo window, which this
         # job does not know ahead of the run. -Echo
         run: |
+          # --also-xcresult: when ui-launch-timeout-retry.sh reran failed tests it kept the first
+          # attempt as duo-ui-attempt1.xcresult; the rerun's bundle only holds the retried tests,
+          # which can all skip on the iPhone Duo window (run 46541822640). Refs #654.
           ios/scripts/check-xcresult-test-count.sh --bundle AeroDJUITests --min 1 \
-            --xcresult "$RUNNER_TEMP/duo-ui.xcresult" --log "$RUNNER_TEMP/duo-ui.log"
+            --xcresult "$RUNNER_TEMP/duo-ui.xcresult" \
+            --also-xcresult "$RUNNER_TEMP/duo-ui-attempt1.xcresult" \
+            --log "$RUNNER_TEMP/duo-ui.log"
       - name: Upload Duo UI screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1347,6 +1480,14 @@ jobs:
         with:
           name: duo-ui-xcresult
           path: ${{ runner.temp }}/duo-ui.xcresult
+          retention-days: 5
+          if-no-files-found: ignore
+      - name: Upload Duo UI first-attempt result (only when a rerun kept one)
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: duo-ui-xcresult-attempt1
+          path: ${{ runner.temp }}/duo-ui-attempt1.xcresult
           retention-days: 5
           if-no-files-found: ignore
 
