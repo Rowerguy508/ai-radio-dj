@@ -78,6 +78,20 @@ final class SessionArtworkReconcilerTests: XCTestCase {
         XCTAssertEqual(r.artworkID(for: urlB), urlB.absoluteString)
     }
 
+    /// Atlas #747 review: a late A failure must not overwrite B's already-recorded failure, or
+    /// `carPlayDidConnect` would see `failed != current` and skip the re-ask this type exists for.
+    func testALateFailureForAPreviousSongDoesNotDropTheCurrentSongsFailure() {
+        var r = reconciler(showing: urlA)
+        r.cardArtworkChanged(to: urlB)
+        r.loadFailed(urlB)
+        r.loadFailed(urlA) // late result for the song that already ended
+        XCTAssertTrue(r.carPlayDidConnect())
+        XCTAssertEqual(r.artworkID(for: urlB), urlB.absoluteString + "#retry1")
+        XCTAssertEqual(r.artworkID(for: urlA), urlA.absoluteString, "A was not retried")
+        XCTAssertEqual(r.epoch, 1)
+        XCTAssertFalse(r.carPlayDidConnect(), "the re-ask is spent once")
+    }
+
     func testANewSongsArtworkClearsThePreviousFailure() {
         var r = reconciler(showing: urlA)
         r.loadFailed(urlA)

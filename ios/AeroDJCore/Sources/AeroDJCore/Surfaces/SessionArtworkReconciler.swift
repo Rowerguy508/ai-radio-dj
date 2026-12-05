@@ -39,9 +39,11 @@ public struct SessionArtworkReconciler: Equatable, Sendable {
         failed = nil
     }
 
-    /// The loader threw for `url`. A connect acts on it only while `url` is still the card's artwork
-    /// (`carPlayDidConnect` compares), and any change of artwork URL clears it.
+    /// The loader threw for `url`. Ignored unless `url` is still the card's artwork, so a late
+    /// failure for a previous song cannot overwrite the current song's failure (or invent one).
+    /// A later change of artwork URL also clears it.
     public mutating func loadFailed(_ url: URL) {
+        guard url == current else { return }
         failed = url
     }
 
