@@ -36,6 +36,14 @@ public enum SharedReviewError: Error, Equatable, Sendable {
     case unknownItem
     case emptyRedaction
     case notApproved
+    /// #426 (-Sentinel): the `Review/` folder could not be verified as excluded from backup, so
+    /// nothing was written. The change is not applied; the user sees a plain-language alert.
+    case backupExclusionUnverified
+    /// #426 Echo's blocker (-Sentinel): an exclude, delete or edit went ahead (those only reduce
+    /// what can be spoken, so a backup flag never blocks them), but the review file could not be
+    /// verified as excluded from backup. The file was removed instead and every item is back to
+    /// not included, in memory and on the next load.
+    case reviewChoicesResetUnverified
 }
 
 /// Review, redact and delete user-shared items, and expose them as
@@ -61,13 +69,21 @@ public actor SharedInboxReview: ContextSource {
 
     /// Reloads from disk, restoring persisted review state for items that
     /// still exist and pruning state for items that are gone.
+    ///
+    /// #313 (-Nova): with a store, the store is the one source of truth for every entry, not
+    /// only new ones. The app has two reviews over the same App Group files (the Connections
+    /// provider's and the "Shared with" sheet's). Before #313 an entry this instance had already
+    /// loaded kept its in-memory decision, so an approval made in the sheet never reached the
+    /// live briefing, and an exclusion or redaction there never reached it either (the old
+    /// decision and text stayed speakable) until relaunch. A missing record loads as pending
+    /// (fails closed). Without a store, in-memory state is all there is and is kept.
     @discardableResult
     public func refresh() throws -> SharedInboxLoadResult {
         let result = try reader.load(now: now())
         let saved = store?.load() ?? [:]
         let previous = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
         entries = result.items.map { item in
-            if let entry = previous[item.id] { return entry }
+            if store == nil, let entry = previous[item.id] { return entry }
             var entry = SharedReviewEntry(item: item)
             if let record = saved[item.id] {
                 entry.decision = record.decision
@@ -77,7 +93,11 @@ public actor SharedInboxReview: ContextSource {
             }
             return entry
         }
-        if store != nil, Set(saved.keys) != Set(entries.map(\.id)) || saved.count != entries.count { try persist() }
+        if store != nil, Set(saved.keys) != Set(entries.map(\.id)) || saved.count != entries.count {
+            // #426 (-Sentinel): pruning only removes records, so a load must not fail because the
+            // folder could not be verified as excluded. The prune waits for the next verified save.
+            do { try persist() } catch SharedReviewError.backupExclusionUnverified {}
+        }
         return result
     }
 
@@ -86,10 +106,15 @@ public actor SharedInboxReview: ContextSource {
     }
 
     public func setDecision(_ decision: SharedReviewDecision, for id: UUID) throws {
-        try update(id) {
+        let change: (inout SharedReviewEntry) -> Void = {
             if $0.decision != decision { $0.isReconfirmed = false }
             $0.decision = decision
         }
+        guard decision != .approved else { return try update(id, change) }
+        // #426 (-Sentinel): an exclude is never blocked by the backup flag.
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { throw SharedReviewError.unknownItem }
+        change(&entries[index])
+        try persistReducingExposure()
     }
 
     /// Records that the user re-confirmed an approved item the injection
@@ -117,7 +142,7 @@ public actor SharedInboxReview: ContextSource {
         entry.label = entries[index].label
         entry.redactedText = replaced.content
         entries[index] = entry
-        try persist()
+        try persistReducingExposure()
     }
 
     /// Deletes the item from disk and from review immediately.
@@ -125,7 +150,7 @@ public actor SharedInboxReview: ContextSource {
         guard entries.contains(where: { $0.id == id }) else { throw SharedReviewError.unknownItem }
         try reader.delete(id: id)
         entries.removeAll { $0.id == id }
-        try persist()
+        try persistReducingExposure()
     }
 
     public func fetchItems() async throws -> [ContextItem] {
@@ -166,13 +191,41 @@ public actor SharedInboxReview: ContextSource {
         )
     }
 
+    /// Saves first, then commits (#313): `refresh()` reads the store as the truth, so an edit
+    /// that could not be saved must not linger in memory as if it had been. A failed save
+    /// throws and leaves this review unchanged.
     private func update(_ id: UUID, _ change: (inout SharedReviewEntry) -> Void) throws {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { throw SharedReviewError.unknownItem }
-        change(&entries[index])
-        try persist()
+        var next = entries
+        change(&next[index])
+        try persist(next)
+        entries = next
     }
 
-    private func persist() throws {
+    private func persist() throws { try persist(entries) }
+
+    /// #426 Echo's blocker (-Sentinel): saves after a change that has already been applied and only
+    /// reduces exposure (exclude, delete, edit). If the save fails for any reason (#671: the backup
+    /// exclusion can't be verified, the folder can't be created, an unreadable file can't be set
+    /// aside, or the write itself fails), the review file is removed and every entry drops to
+    /// pending, not reconfirmed, so a relaunch can't bring back an approval or a "Read it anyway"
+    /// the change revoked. #593: if the removal fails, the store empties the file in place, and if
+    /// that fails too it ignores the file (`SharedReviewStore.removeSavedChoices`). Memory is reset
+    /// and `reviewChoicesResetUnverified` is thrown in every case.
+    private func persistReducingExposure() throws {
+        do {
+            try persist()
+        } catch {
+            for i in entries.indices {
+                entries[i].decision = .pending
+                entries[i].isReconfirmed = false
+            }
+            store?.removeSavedChoices()
+            throw SharedReviewError.reviewChoicesResetUnverified
+        }
+    }
+
+    private func persist(_ entries: [SharedReviewEntry]) throws {
         guard let store else { return }
         try store.save(Dictionary(uniqueKeysWithValues: entries.map {
             ($0.id, SharedReviewRecord(decision: $0.decision, label: $0.label, isRedacted: $0.redactedText != nil,
