@@ -10,7 +10,24 @@ WATCHDOG="$SCRIPT_DIR/ui-launch-watchdog.sh"
 RETRY="$SCRIPT_DIR/ui-launch-timeout-retry.sh"
 TEST_ID='AeroDJUITests/ArrangementPaneTests/testAccessibilitySizeAtTheDuoIsNotTheArrangement'
 
-fail() { echo "FAIL: $*" >&2; exit 1; }
+fail() {
+  echo "FAIL: $*" >&2
+  dump_captured() {
+    local name=$1 data=$2
+    [[ -n $data ]] || return 0
+    echo "---- $name (last 80 lines) ----" >&2
+    printf '%s\n' "$data" | tail -n 80 >&2
+    echo "---- end $name ----" >&2
+  }
+  dump_captured out "${out:-}"
+  dump_captured e2e "${e2e:-}"
+  dump_captured e2e2 "${e2e2:-}"
+  dump_captured k0 "${k0:-}"
+  dump_captured lost "${lost:-}"
+  dump_captured cop0 "${cop0:-}"
+  dump_captured inf "${inf:-}"
+  exit 1
+}
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -36,25 +53,37 @@ export DUO_LAUNCH_POLL_SECONDS=0.1
 export DUO_LAUNCH_DIAG_SECONDS=1
 export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=1
 export DUO_LAUNCH_KILL_WAIT_SECONDS=0
-export DUO_LAUNCH_SIMCTL="$tmp/fake-simctl"
-# If the watchdog falls back to default "xcrun simctl" (an env override missed
-# under bash 3.2), still use the fake. A real xcrun after booting the Duo can
-# sit for a minute (hosted job 145891123031: recovered hang 124 after ~79 s
-# of the test, consistent with the 60 s simctl bound) and never write KILLED,
-# so fail-fast returns 124 instead of 65.
-mkdir -p "$tmp/bin"
-cat > "$tmp/bin/xcrun" << 'EOF2'
-#!/usr/bin/env bash
-if [[ $1 == simctl ]]; then
-  shift
-  exec "$DUO_LAUNCH_SIMCTL" "$@"
+# Default: the override points at the same fake the PATH wrappers exec.
+# DUO_LAUNCH_TEST_PATH_FAKE_ONLY=1 leaves the override unset so the watchdog
+# uses its default "xcrun simctl" and only the PATH wrappers apply.
+if [[ ${DUO_LAUNCH_TEST_PATH_FAKE_ONLY:-} == 1 ]]; then
+  unset DUO_LAUNCH_SIMCTL
+else
+  export DUO_LAUNCH_SIMCTL="$tmp/fake-simctl"
 fi
-echo "ui-launch-watchdog-test: unexpected xcrun $*" >&2
+# If the watchdog falls back to default "xcrun simctl" (an env override missed
+# under bash 3.2), still use the fake. The wrappers exec the fake by absolute
+# path so they work even when DUO_LAUNCH_SIMCTL is unset. A real xcrun after
+# booting the Duo can sit for a minute (hosted job 145891123031: recovered
+# hang 124 after ~79 s of the test, consistent with the 60 s simctl bound)
+# and never write KILLED, so fail-fast returns 124 instead of 65.
+mkdir -p "$tmp/bin"
+# Watchdog simctl subcommands: spawn <udid> launchctl list, terminate, shutdown.
+# The PATH xcrun/simctl wrappers must handle all of them the same way as the
+# DUO_LAUNCH_SIMCTL override (hosted job 145898104199: no launchctl diag line
+# when the wrapper did not emit the spawn list).
+cat > "$tmp/bin/xcrun" << EOF2
+#!/usr/bin/env bash
+if [[ \$1 == simctl ]]; then
+  shift
+  exec "$tmp/fake-simctl" "\$@"
+fi
+echo "ui-launch-watchdog-test: unexpected xcrun \$*" >&2
 exit 1
 EOF2
-cat > "$tmp/bin/simctl" << 'EOF2'
+cat > "$tmp/bin/simctl" << EOF2
 #!/usr/bin/env bash
-exec "$DUO_LAUNCH_SIMCTL" "$@"
+exec "$tmp/fake-simctl" "\$@"
 EOF2
 chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
 export PATH="$tmp/bin:$PATH"
@@ -66,10 +95,18 @@ export FAKE_WAIT
 
 cat > "$tmp/fake-simctl" << 'EOF2'
 #!/usr/bin/env bash
+# Handles every simctl subcommand the watchdog invokes:
+#   spawn <udid> launchctl list  — launchctl diag line
+#   terminate <udid> <bundle>    — recovery (writes KILLED)
+#   shutdown <udid>              — fail-fast (no-op here)
 echo "$*" >> "$SIM_CALLS"
 case $1 in
   terminate) if [[ ${FAKE_UNBLOCK:-1} == 1 ]]; then : > "$KILLED"; fi ;;
-  spawn) echo "UIKitApplication:com.aerodj.app[0x1c2d][rb-legacy]	4321	-" ;;
+  spawn)
+    # Same line whether called as fake-simctl or `xcrun simctl spawn … launchctl`.
+    echo "UIKitApplication:com.aerodj.app[0x1c2d][rb-legacy]	4321	-"
+    ;;
+  shutdown) ;;
 esac
 exit 0
 EOF2
@@ -110,11 +147,16 @@ case $mode in
     echo "    t =     4.50s         Wait for com.aerodj.app to idle"
     echo "Test Case '-[$T]' passed (4.700 seconds)."
     exit 0 ;;
-  hang|hangx)
+  hang|hangx|hangz)
     # Poll tightly for the terminate marker; give up after FAKE_WAIT s.
     i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
     while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     [[ -e $KILLED ]] || exit 99
+    # hangz: exit 65 while last_step is still Launch so the grace skip path
+    # can run (a Tear Down line would clear killed_at first).
+    if [[ $mode == hangz ]]; then
+      exit 65
+    fi
     if [[ $mode == hangx ]]; then
       # An error text none of the retry script's launch patterns know: only the watchdog marker makes it retryable.
       echo "/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[$T] : Application 'com.aerodj.app' is not running (state 1)"
@@ -154,7 +196,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
     DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
-    DUO_LAUNCH_SIMCTL="$DUO_LAUNCH_SIMCTL" \
+    DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -277,7 +319,7 @@ e2e=$(env MODES="hang,healthy" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls
   DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
-  DUO_LAUNCH_SIMCTL="$DUO_LAUNCH_SIMCTL" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e_code=$?
 set -e
@@ -298,7 +340,7 @@ e2e2=$(env MODES="hang,stuck" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls"
   DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
-  DUO_LAUNCH_SIMCTL="$DUO_LAUNCH_SIMCTL" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state2" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e2_code=$?
 set -e
@@ -309,12 +351,13 @@ set -e
 
 
 
-# Command already exited when the grace timer would fire: delay the parent's
-# wait so the monitor can observe a dead (or zombie) pid, and keep 65, not 124.
-# Production DUO_LAUNCH_DELAY_WAIT_SECONDS is unset (no delay).
-: > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
+# Command already exited when the grace timer would fire: the parent waits on
+# the skip-file handshake (not a sleep race) so the monitor actually reaches
+# the fail-fast / cmd_alive skip and records it. Keep 65, not 124.
+# Production DUO_LAUNCH_GRACE_SKIP_FILE is unset (no wait).
+: > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/grace_skip"
 set +e
-k0=$(env DUO_LAUNCH_DELAY_WAIT_SECONDS=4 PATH="$PATH" MODES=hang COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+k0=$(env DUO_LAUNCH_GRACE_SKIP_FILE="$tmp/grace_skip" PATH="$PATH" MODES=hangz COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -322,13 +365,55 @@ k0=$(env DUO_LAUNCH_DELAY_WAIT_SECONDS=4 PATH="$PATH" MODES=hang COUNT="$tmp/cou
   DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
-  DUO_LAUNCH_SIMCTL="$DUO_LAUNCH_SIMCTL" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
   "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-k0" -- "$tmp/fake-xcodebuild" -scheme X)
 k0_code=$?
 set -e
 [[ $k0_code -eq 65 ]] || fail "kill -0 path (command already exited) exited $k0_code, want 65"
-[[ $k0 != *'::error::'* ]] || fail "kill -0 path printed ::error:: after a natural 65: $k0"
-[[ $k0 == *'AERODJ-LAUNCH-WATCHDOG: killed the app after'* ]] || fail "kill -0 path did not recover: $k0"
+[[ $k0 != *'::error::'* ]] || fail "kill -0 path printed ::error:: after a natural 65"
+[[ $k0 == *'AERODJ-LAUNCH-WATCHDOG: killed the app after'* ]] || fail "kill -0 path did not recover"
+[[ $k0 == *'AERODJ-LAUNCH-WATCHDOG: skip fail-fast, command already exited'* ]] || fail "kill -0 path did not take the grace skip"
+[[ -f $tmp/grace_skip ]] || fail "kill -0 path did not write the grace skip file"
+
+
+# Killed log copier + a command that still exits 0: fail closed (logs lost).
+# Production DUO_LAUNCH_KILL_COPIER_SECONDS is unset.
+set +e
+cop0=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'echo hello; sleep 3; exit 0')
+cop0_code=$?
+set -e
+[[ $cop0_code -ne 0 ]] || fail "killed copier + exit 0 exited $cop0_code, want non-zero"
+[[ $cop0 == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "killed copier + exit 0 printed no ::error::"
+
+
+# Infinite writer + dead copier must not hang (default SIGPIPE ends the writer).
+# Bound the invocation so a hang cannot stall the suite.
+set +e
+inf_start=$(date +%s)
+inf=$(perl -e 'alarm 10; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'while :; do echo line; done')
+inf_code=$?
+inf_elapsed=$(( $(date +%s) - inf_start ))
+set -e
+[[ $inf_elapsed -lt 8 ]] || fail "infinite writer hung ${inf_elapsed}s after the copier died"
+[[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 
 
 # A lost command status must fail closed, not become a green run (Sentinel

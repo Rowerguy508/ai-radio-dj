@@ -6,7 +6,20 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 RETRY="$SCRIPT_DIR/ui-launch-timeout-retry.sh"
 
-fail() { echo "FAIL: $*" >&2; exit 1; }
+fail() {
+  echo "FAIL: $*" >&2
+  dump_captured() {
+    local name=$1 data=$2
+    [[ -n $data ]] || return 0
+    echo "---- $name (last 80 lines) ----" >&2
+    printf '%s\n' "$data" | tail -n 80 >&2
+    echo "---- end $name ----" >&2
+  }
+  dump_captured out "${out:-}"
+  dump_captured lost "${lost:-}"
+  dump_captured timeout_ids "${timeout_ids:-}"
+  exit 1
+}
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
