@@ -25,10 +25,23 @@
 #      test once, after rebooting the simulator.
 #   2. Fail fast: when the launch is still stuck DUO_LAUNCH_KILL_GRACE_SECONDS after the kill, or
 #      when a launch hangs again after the recoveries are used up, print ::error::, shut the
-#      simulator down (so XCTest's connection dies), stop xcodebuild and exit 124. The marker
-#      AERODJ-LAUNCH-WATCHDOG-FAILFAST tells the retry script not to rerun.
+#      simulator down (so XCTest's connection dies), and stop a still-running xcodebuild. Exit
+#      124 only when fail-fast actually stopped a live command. If the command has already
+#      exited on its own (recovery unblocked launch() and xcodebuild returned 65, or shutdown
+#      caused it to exit), that status is preserved and fail-fast is not applied. A zombie
+#      (macOS kill -0 still succeeds) is treated as already exited. The
+#      AERODJ-LAUNCH-WATCHDOG-FAILFAST marker tells the retry script not to rerun.
 # It never changes the exit status of a command that was not stopped by the fail-fast, and it
 # never touches the app unless a launch has been stuck for the full bound.
+#
+# This script does not rely on SIGPIPE to stop a writer. POSIX shells cannot
+# un-ignore a signal that was ignored when they started, so `trap - PIPE`
+# is a no-op on a runner that inherited SIG_IGN (hosted job 145909444942:
+# the infinite-writer test hung for the full 10 s alarm). When the log
+# copier dies and no recover is in flight, the command is sent TERM, then
+# KILL after a short bound, and the run fails closed (an ::error:: line;
+# an already-nonzero status is kept; a green 0 becomes 1). A dummy reader
+# is opened on the log fifo so a writer cannot block forever in open().
 #
 #   ui-launch-watchdog.sh --udid UDID [--state-file FILE] -- command...
 #
@@ -37,8 +50,14 @@
 #   DUO_LAUNCH_KILL_GRACE_SECONDS   30   wait this long after the kill before failing fast
 #   DUO_LAUNCH_MAX_RECOVERIES       1    app kills allowed per job (the "retry once")
 #   DUO_LAUNCH_POLL_SECONDS         2    how often the output is checked
+#   DUO_LAUNCH_DIAG_SECONDS         20   bound on the launchctl list diagnostic
+#   DUO_LAUNCH_SIMCTL_BOUND_SECONDS 60   bound on simctl terminate / shutdown
+#   DUO_LAUNCH_KILL_WAIT_SECONDS    3    wait after SIGTERM before SIGKILL on fail-fast
 #   DUO_LAUNCH_BUNDLE_ID            com.aerodj.app
 #   DUO_LAUNCH_SIMCTL               "xcrun simctl" (tests substitute a fake)
+# Test hooks (unset in production; not in ios.yml):
+#   DUO_LAUNCH_GRACE_SKIP_FILE      written when fail-fast is skipped because the command already exited
+#   DUO_LAUNCH_KILL_COPIER_SECONDS  kill the log copier after this many seconds
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -46,6 +65,9 @@ HANG=${DUO_LAUNCH_HANG_SECONDS:-120}
 GRACE=${DUO_LAUNCH_KILL_GRACE_SECONDS:-30}
 MAX_RECOVERIES=${DUO_LAUNCH_MAX_RECOVERIES:-1}
 POLL=${DUO_LAUNCH_POLL_SECONDS:-2}
+DIAG=${DUO_LAUNCH_DIAG_SECONDS:-20}
+SIMCTL_BOUND=${DUO_LAUNCH_SIMCTL_BOUND_SECONDS:-60}
+KILL_WAIT=${DUO_LAUNCH_KILL_WAIT_SECONDS:-3}
 BUNDLE_ID=${DUO_LAUNCH_BUNDLE_ID:-com.aerodj.app}
 read -r -a SIMCTL <<< "${DUO_LAUNCH_SIMCTL:-xcrun simctl}"
 FAILFAST_STATUS=124
@@ -66,7 +88,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n $udid && $# -gt 0 ]] || usage
-for v in HANG GRACE MAX_RECOVERIES; do
+for v in HANG GRACE MAX_RECOVERIES DIAG SIMCTL_BOUND KILL_WAIT; do
   case ${!v} in ''|*[!0-9]*) echo "::error::ui-launch-watchdog: $v must be a whole number, got '${!v}'" >&2; exit 2 ;; esac
 done
 
@@ -75,15 +97,47 @@ wlog="$work/output.log"
 : > "$wlog"
 monitor_pid=
 cmd_pid=
+log_pid=
 # shellcheck disable=SC2329 # invoked by the EXIT trap
 cleanup() {
   if [[ -n $monitor_pid ]]; then kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null; fi
+  if [[ -n $log_pid ]]; then kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
 trap 'if [[ -n $cmd_pid ]]; then kill -TERM "$cmd_pid" 2>/dev/null; fi; exit 143' INT TERM
 
 now() { date +%s; }
+
+# True only if cmd_pid is a live, non-zombie process. On macOS, kill -0 succeeds
+# for a zombie until the parent reaps it; treating that as "still running" made
+# fail-fast turn a recovered 65 into 124.
+cmd_alive() {
+  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  case $(ps -o state= -p "$cmd_pid" 2>/dev/null) in
+    *Z*) return 1 ;;
+  esac
+  return 0
+}
+
+# The log copier is gone and no recover is in flight: stop the command
+# ourselves. SIGPIPE cannot be trusted (it may still be ignored).
+stop_lost_logger() {
+  : > "$work/log_lost"
+  # Unblock anyone stuck in open() on the fifo now that there is no reader.
+  if [[ -p $work/out ]]; then
+    perl -e 'alarm 2; sysopen(F, $ARGV[0], 0) or exit 0; sleep 2' "$work/out" &
+  fi
+  if cmd_alive; then
+    pkill -TERM -P "$cmd_pid" 2>/dev/null
+    kill -TERM "$cmd_pid" 2>/dev/null
+    sleep "$KILL_WAIT"
+    if cmd_alive; then
+      pkill -KILL -P "$cmd_pid" 2>/dev/null
+      kill -KILL "$cmd_pid" 2>/dev/null
+    fi
+  fi
+}
 
 # A bounded command, best effort: perl's alarm ends it, as around the warm-up simctl terminate.
 bounded() {
@@ -104,9 +158,11 @@ current_test() {
     | sed -e "s/^.*Test Case '-\[//" -e "s/\]' started.*$//"
 }
 
-# Last recorded step line with its byte offset, e.g. "48213:    t =     0.19s     Launch com.aerodj.app".
+# Last recorded step line, e.g. "    t =     0.19s     Launch com.aerodj.app".
+# perl, not GNU grep -b (byte offsets): the line text is enough to see whether
+# the launch has moved on, and perl is already required for bounded().
 last_step() {
-  grep -b -E '(^|[[:space:]])t = +[0-9]+\.[0-9]+s ' "$wlog" 2>/dev/null | tail -n 1 | tr -d '\r'
+  perl -ne 'if (/(?:^|\s)t = +\d+\.\d+s /) { $l = $_; $l =~ s/\r//g; } END { print $l if defined $l }' "$wlog" 2>/dev/null
 }
 
 fail_fast() {
@@ -114,11 +170,15 @@ fail_fast() {
   echo "::error::Duo UI launch watchdog: ${why}. Failing fast instead of waiting for the test allowance (test: ${test:-unknown}). The simulator is shut down and xcodebuild stopped; see the log above for the last recorded step."
   echo "AERODJ-LAUNCH-WATCHDOG-FAILFAST: ${why}"
   : > "$work/failfast"
-  bounded 60 "${SIMCTL[@]}" shutdown "$udid" >/dev/null 2>&1 || true
-  if [[ -n $cmd_pid ]]; then
+  bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" shutdown "$udid" >/dev/null 2>&1 || true
+  # Only record a stop if the command is still running. A recovered xcodebuild
+  # may already have exited 65 (launch() unblocked) while the grace timer also
+  # fired; killing a dead pid must not turn that 65 into 124.
+  if cmd_alive; then
+    : > "$work/failfast_stopped"
     pkill -TERM -P "$cmd_pid" 2>/dev/null
     kill -TERM "$cmd_pid" 2>/dev/null
-    sleep 3
+    sleep "$KILL_WAIT"
     pkill -KILL -P "$cmd_pid" 2>/dev/null
     kill -KILL "$cmd_pid" 2>/dev/null
   fi
@@ -127,7 +187,44 @@ fail_fast() {
 monitor() {
   local key='' since test used elapsed line killed_at=''
   since=$(now)
-  while kill -0 "$cmd_pid" 2>/dev/null; do
+  # Stay in the loop through the grace window even after the command has
+  # exited (or become a zombie), so the fail-fast / skip decision actually
+  # runs instead of ending the loop at !cmd_alive.
+  while :; do
+    if [[ -n $killed_at ]] && (( $(now) - killed_at >= GRACE )); then
+      # Command already gone: keep its own status; do not print ::error::.
+      if cmd_alive; then
+        fail_fast "launch still stuck $elapsed s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
+      else
+        echo "AERODJ-LAUNCH-WATCHDOG: skip fail-fast, command already exited"
+        if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
+          : > "$DUO_LAUNCH_GRACE_SKIP_FILE"
+        fi
+      fi
+      return
+    fi
+    # Logs can no longer be updated; do not keep waiting for a hung writer.
+    # If a recover is already in flight, stay until grace is decided (the
+    # copier often exits on EOF as soon as the recovered command does).
+    if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+      if [[ -n $killed_at ]]; then
+        : # recover in flight: stay until grace is decided
+      elif cmd_alive; then
+        # Copier died while the command is still running: stop it ourselves.
+        # A copier that just got EOF after a natural exit is not this path
+        # (cmd_alive is then false).
+        stop_lost_logger
+        return
+      else
+        return
+      fi
+    fi
+    if ! cmd_alive; then
+      # No recovery in flight: we are done. After a recover, wait out grace.
+      [[ -n $killed_at ]] || return
+      sleep "$POLL"
+      continue
+    fi
     sleep "$POLL"
     line=$(last_step)
     [[ -n $line ]] || continue
@@ -146,37 +243,115 @@ monitor() {
     elapsed=$(( $(now) - since ))
     test=$(current_test)
     if [[ -n $killed_at ]]; then
-      if (( $(now) - killed_at >= GRACE )); then
-        fail_fast "launch still stuck $elapsed s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
-        return
-      fi
       continue
     fi
     (( elapsed >= HANG )) || continue
     used=$(recoveries_used)
     if (( used >= MAX_RECOVERIES )); then
-      fail_fast "launch stuck $elapsed s (limit $HANG s) and the $used allowed recovery was already used" "$test"
+      if cmd_alive; then
+        fail_fast "launch stuck $elapsed s (limit $HANG s) and the $used allowed recovery was already used" "$test"
+      fi
       return
     fi
     if [[ -n $state_file ]]; then echo $((used + 1)) > "$state_file"; fi
     echo "::warning::Duo UI launch watchdog: launch of $BUNDLE_ID stuck $elapsed s (limit $HANG s) in ${test:-unknown}; killing the app on the Duo (recovery $((used + 1)) of $MAX_RECOVERIES). The failed test is rerun once by ui-launch-timeout-retry.sh."
     echo "AERODJ-LAUNCH-WATCHDOG: killed the app after $elapsed s stuck in Launch (${test:-unknown})"
-    bounded 20 "${SIMCTL[@]}" spawn "$udid" launchctl list 2>&1 | grep -i "${BUNDLE_ID##*.}" | sed -e 's/^/AERODJ-LAUNCH-WATCHDOG diag launchctl: /' || true
-    bounded 60 "${SIMCTL[@]}" terminate "$udid" "$BUNDLE_ID" >/dev/null 2>&1 || true
+    # Capture spawn output first, then echo prefixed lines. A grep|sed pipe
+    # can fully buffer when the watchdog's stdout is a pipe (the tests'
+    # command substitution) and be killed by the EXIT trap when the recovered
+    # command exits 65 first, dropping the diag line (hosted job 145898104199).
+    bounded "$DIAG" "${SIMCTL[@]}" spawn "$udid" launchctl list >"$work/launchctl.raw" 2>&1 || true
+    grep -i "${BUNDLE_ID##*.}" "$work/launchctl.raw" >"$work/launchctl.hit" 2>/dev/null || true
+    while IFS= read -r line || [[ -n $line ]]; do
+      echo "AERODJ-LAUNCH-WATCHDOG diag launchctl: $line"
+    done < "$work/launchctl.hit"
+    bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" terminate "$udid" "$BUNDLE_ID" >/dev/null 2>&1 || true
     killed_at=$(now)
   done
 }
 
-"$@" > >(tee "$wlog") 2>&1 &
+# Line-buffer the command's output into the monitor log and stdout. `tee`
+# may fully buffer when stdout is a pipe (the tests' command substitution,
+# or a piped CI log), so last_step would still show Launch after a recovered
+# command had already printed Tear Down and exited 65. A named pipe also
+# makes cmd_pid the command itself under bash 3.2, not a process-substitution
+# wrapper. Open the reader first so the command's open-for-write does not hang.
+mkfifo "$work/out"
+perl -e '
+  my $log = $ARGV[0];
+  open(my $f, ">", $log) or exit 1;
+  select $f; $| = 1;
+  select STDOUT; $| = 1;
+  while (<STDIN>) { print $f $_; print STDOUT $_; }
+' "$wlog" < "$work/out" &
+log_pid=$!
+# cmd_pid is the command itself (no wrapper subshell). Do not try to
+# restore SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
+"$@" > "$work/out" 2>&1 &
 cmd_pid=$!
 monitor &
 monitor_pid=$!
 
-wait "$cmd_pid"
+# Test hook only: kill the log copier after N seconds (unset in production).
+if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS} != 0 ]]; then
+  ( sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"; : > "$work/copier_killed"; kill -KILL "$log_pid" 2>/dev/null ) &
+fi
+
+# Test hook only (DUO_LAUNCH_GRACE_SKIP_FILE): do not reap until the monitor
+# has recorded the fail-fast skip (command already exited at grace). A
+# sleep race (parent reaps before grace) would miss that path.
+if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
+  waited=0
+  bound=$((GRACE + HANG + 10))
+  while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt $bound ]]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+fi
+# Reap the command, but if the copier has died and the command is still
+# running, kill it instead of waiting for SIGPIPE (parent-side backup
+# for the same path the monitor handles). Re-check cmd_alive after
+# noticing the copier is gone: a natural exit closes the fifo and the
+# copier then exits 0, which must not be treated as a lost log.
+while cmd_alive; do
+  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+    if cmd_alive; then
+      stop_lost_logger
+    fi
+    break
+  fi
+  sleep 0.1
+done
+wait "$cmd_pid" 2>/dev/null
 status=$?
-# Let the output tee finish before the monitor and the temp dir go away.
-sleep 0.2
-if [[ -e "$work/failfast" ]]; then
+# Reap the log copier so stdout and wlog are complete before we decide the
+# status and the EXIT trap removes the temp dir.
+log_status=0
+if [[ -n $log_pid ]]; then
+  wait "$log_pid" 2>/dev/null
+  log_status=$?
+  log_pid=
+fi
+# Fail-fast must not hide a command that already finished on its own.
+# Recovery unblocks launch() and xcodebuild exits 65; a grace-timer race
+# that only writes the failfast marker after that exit must not turn 65
+# into 124 (run 47568851818, job 145826810865). 124 only when we actually
+# stopped a still-running command.
+if [[ -e "$work/failfast_stopped" ]]; then
   exit "$FAILFAST_STATUS"
+fi
+# Only the log_lost marker means we stopped a still-running command
+# because the copier died. A nonzero wait on the copier alone can be
+# 127 (already reaped after a natural EOF) and must not turn a green
+# run red. Keep an already-nonzero status; a green 0 becomes 1.
+# log_lost: we killed a still-running command after the copier died.
+# copier_killed / wait status > 128: the copier was signalled (the test
+# hook, or an unexpected kill). 127 means already reaped after a clean
+# EOF and is not treated as lost.
+if [[ -e $work/log_lost || -e $work/copier_killed || $log_status -gt 128 ]]; then
+  echo "::error::ui-launch-watchdog: command log was lost"
+  if [[ $status -eq 0 ]]; then
+    status=1
+  fi
 fi
 exit "$status"
