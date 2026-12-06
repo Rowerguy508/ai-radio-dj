@@ -61,7 +61,7 @@ ElevenLabs' official API pricing page (https://elevenlabs.io/pricing/api, read D
 
 ## Before any render
 
-- `BundledClipManifest.currentRenderSettingsVersion` is `eleven_flash_v2_5;stability=0.40;similarity=0.75;speed=1.0`, but the proxy has rendered with stability 0.32 and speed 1.03 since #363 (Nov 2, 2026; `VOICE_SETTINGS` in `services/aerodj-tts/src/handler.ts`). The resolver plays a clip only when the manifest's render settings equal that constant, so clips rendered with the proxy's current settings would never play until the constant is reconciled with whatever the owner approves. Not changed here.
+- `BundledClipManifest.currentRenderSettingsVersion` is now `eleven_flash_v2_5;stability=0.32;similarity=0.75;speed=1.03`, which is what the proxy sends today for the default model (`DEFAULT_MODEL_ID` at line 36 and `VOICE_SETTINGS` at line 45 of `services/aerodj-tts/src/handler.ts`; #363). No voice change: the model is still `eleven_flash_v2_5`. The resolver plays a clip only when the manifest's render settings equal that constant. A test reads the proxy source and pins the constant to those values so the two cannot drift.
 - Regenerate this list at the head before rendering and re-post the counts for approval.
 - Rendering is a later owner cost call. Do not render from this document.
 
