@@ -665,4 +665,22 @@ set -e
 [[ $r551b -eq 65 ]] || fail "second #551-shape hang exited $r551b, want 65"
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "#551 shape was retried more than once"
 
+
+# A lost command status must fail closed, not become a green run (Sentinel
+# on #752 at dae298be). The hook only corrupts the status file after the
+# wrapped command; `true` would have been exit 0 if we defaulted to 0.
+assert_lost_status() {
+  local kind=$1
+  set +e
+  lost=$(env DUO_RETRY_LOST_STATUS="$kind" "$RETRY" -- true)
+  lost_code=$?
+  set -e
+  [[ $lost_code -ne 0 ]] || fail "lost status ($kind) exited $lost_code, want non-zero"
+  [[ $lost == *'::error::ui-launch-timeout-retry: command status was lost'* ]] \
+    || fail "lost status ($kind) printed no ::error::: $lost"
+}
+assert_lost_status empty
+assert_lost_status missing
+assert_lost_status non-numeric
+
 echo "OK: UI launch-timeout retry script tests"

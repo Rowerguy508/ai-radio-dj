@@ -201,7 +201,13 @@ perl -e '
   while (<STDIN>) { print $f $_; print STDOUT $_; }
 ' "$wlog" < "$work/out" &
 log_pid=$!
-"$@" > "$work/out" 2>&1 &
+# Ignore SIGPIPE so a killed log copier cannot turn a recovered command's
+# 65 into 141 (write to a fifo with no reader). Disposition is inherited
+# across exec. cmd_pid stays the command: exec replaces the subshell in place.
+(
+  trap '' PIPE
+  exec "$@"
+) > "$work/out" 2>&1 &
 cmd_pid=$!
 monitor &
 monitor_pid=$!
