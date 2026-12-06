@@ -28,7 +28,7 @@ final class ArrangementPaneTests: XCTestCase {
     /// is no longer routed by `PlayingScreen`.
     @MainActor
     func testRegularWidthDuoIsTheRailNotTwoPanes() throws {
-        try XCTSkipUnless(windowIsWide(), "The 640 × 820 pt container needs an iPad-size simulator window")
+        try requireWideWindow()
         let app = launch(scenario: "duoArrangement")
         let any = app.descendants(matching: .any)
         XCTAssertTrue(any["layout.compact"].waitForExistence(timeout: 15), app.debugDescription)
@@ -55,7 +55,7 @@ final class ArrangementPaneTests: XCTestCase {
     /// 716 pt), never the arrangement's single column.
     @MainActor
     func testAccessibilitySizeAtTheDuoIsNotTheArrangement() throws {
-        try XCTSkipUnless(windowIsWide(), "The 640 × 820 pt container needs an iPad-size simulator window")
+        try requireWideWindow()
         let app = launch(scenario: "duoArrangement", contentSize: Self.ax)
         let any = app.descendants(matching: .any)
         XCTAssertTrue(any["layout.compact"].waitForExistence(timeout: 15), app.debugDescription)
@@ -67,21 +67,19 @@ final class ArrangementPaneTests: XCTestCase {
 
     // MARK: - Launch
 
+    /// The 640 × 820 pt container needs an iPad-size window. The device idiom says so without
+    /// launching the app (every phone window, the iPhone Duo's 466 × 678 included, is narrower
+    /// than 640 pt; every iPad simulator's is wider), the same check `TentPoseTests` uses.
+    ///
+    /// This replaces a probe that launched the app, waited up to 15 s for a layout and 5 s for the
+    /// rail, and then skipped anyway on the Duo lane. There the probe was the first launch of the
+    /// counted run and paid the cold-start cost: in run 47454030525 (job 145462864098) its launch
+    /// took 69 s, and the skipped test then sat in teardown until the 180 s allowance ran out and
+    /// was reported as failing (#654).
     @MainActor
-    private static var probedWide: Bool?
-
-    @MainActor
-    private func windowIsWide() -> Bool {
-        if let probed = Self.probedWide { return probed }
-        let app = launch()
-        let any = app.descendants(matching: .any)
-        let either = any.matching(NSPredicate(format: "identifier IN %@", ["layout.studio", "layout.compact"])).firstMatch
-        XCTAssertTrue(either.waitForExistence(timeout: 15), app.debugDescription)
-        // #542: a wide iPad window is the rail layout (`folded.systemBar`), or the Studio.
-        let wide = any["layout.studio"].exists || any["folded.systemBar"].waitForExistence(timeout: 5)
-        app.terminateAtTeardown(in: self)
-        Self.probedWide = wide
-        return wide
+    private func requireWideWindow() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad,
+                          "The 640 × 820 pt container needs an iPad-size simulator window")
     }
 
     @MainActor
