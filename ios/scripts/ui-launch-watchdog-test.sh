@@ -37,6 +37,27 @@ export DUO_LAUNCH_DIAG_SECONDS=1
 export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=1
 export DUO_LAUNCH_KILL_WAIT_SECONDS=0
 export DUO_LAUNCH_SIMCTL="$tmp/fake-simctl"
+# If the watchdog falls back to default "xcrun simctl" (an env override missed
+# under bash 3.2), still use the fake. A real xcrun after booting the Duo can
+# sit for a minute (hosted job 145891123031: recovered hang 124 after ~79 s
+# of the test, consistent with the 60 s simctl bound) and never write KILLED,
+# so fail-fast returns 124 instead of 65.
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/xcrun" << 'EOF2'
+#!/usr/bin/env bash
+if [[ $1 == simctl ]]; then
+  shift
+  exec "$DUO_LAUNCH_SIMCTL" "$@"
+fi
+echo "ui-launch-watchdog-test: unexpected xcrun $*" >&2
+exit 1
+EOF2
+cat > "$tmp/bin/simctl" << 'EOF2'
+#!/usr/bin/env bash
+exec "$DUO_LAUNCH_SIMCTL" "$@"
+EOF2
+chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
+export PATH="$tmp/bin:$PATH"
 # Fake hang/stuck loops must outlast one recover or fail-fast cycle
 # (HANG + diagnostic + simctl bound + GRACE + kill-wait) plus a margin
 # for date +%s rounding and a slow runner, not a fixed 5–10 s cap.
@@ -125,7 +146,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
   # values, and a VAR=value prefix on this function is not reliable on the
   # hosted runner's bash 3.2. Omitting HANG/GRACE/SIMCTL here would fall back
   # to production 120/30 and real xcrun simctl (no KILLED file, fail-fast 124).
-  out=$(env MODES="$modes" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+  out=$(env PATH="$PATH" MODES="$modes" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
     DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
     DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
     DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -248,7 +269,7 @@ set -e
 #    once (-only-testing), and the job ends green. State file shared by both runs.
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state"
 set +e
-e2e=$(env MODES="hang,healthy" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+e2e=$(env MODES="hang,healthy" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -269,7 +290,7 @@ grep -qx -- "-only-testing:$TEST_ID" "$tmp/calls" || fail "rerun was not narrowe
 # 7b. End to end, the hang repeats in the rerun: second hang fails fast, exit 124, not retried again.
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state2"
 set +e
-e2e2=$(env MODES="hang,stuck" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+e2e2=$(env MODES="hang,stuck" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -285,6 +306,29 @@ set -e
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "repeated hang ran xcodebuild $(wc -l < "$tmp/count") times, want 2"
 [[ $e2e2 == *'::error::Duo UI launch watchdog'* ]] || fail "repeated hang printed no ::error::"
 ! kill -0 "$(cat "$tmp/pid")" 2>/dev/null || fail "fake xcodebuild survived the second hang"
+
+
+
+# Command already exited when the grace timer would fire: delay the parent's
+# wait so the monitor can observe a dead (or zombie) pid, and keep 65, not 124.
+# Production DUO_LAUNCH_DELAY_WAIT_SECONDS is unset (no delay).
+: > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
+set +e
+k0=$(env DUO_LAUNCH_DELAY_WAIT_SECONDS=4 PATH="$PATH" MODES=hang COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="$DUO_LAUNCH_SIMCTL" \
+  "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-k0" -- "$tmp/fake-xcodebuild" -scheme X)
+k0_code=$?
+set -e
+[[ $k0_code -eq 65 ]] || fail "kill -0 path (command already exited) exited $k0_code, want 65"
+[[ $k0 != *'::error::'* ]] || fail "kill -0 path printed ::error:: after a natural 65: $k0"
+[[ $k0 == *'AERODJ-LAUNCH-WATCHDOG: killed the app after'* ]] || fail "kill -0 path did not recover: $k0"
 
 
 # A lost command status must fail closed, not become a green run (Sentinel

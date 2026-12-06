@@ -25,8 +25,12 @@
 #      test once, after rebooting the simulator.
 #   2. Fail fast: when the launch is still stuck DUO_LAUNCH_KILL_GRACE_SECONDS after the kill, or
 #      when a launch hangs again after the recoveries are used up, print ::error::, shut the
-#      simulator down (so XCTest's connection dies), stop xcodebuild and exit 124. The marker
-#      AERODJ-LAUNCH-WATCHDOG-FAILFAST tells the retry script not to rerun.
+#      simulator down (so XCTest's connection dies), and stop a still-running xcodebuild. Exit
+#      124 only when fail-fast actually stopped a live command. If the command has already
+#      exited on its own (recovery unblocked launch() and xcodebuild returned 65, or shutdown
+#      caused it to exit), that status is preserved and fail-fast is not applied. A zombie
+#      (macOS kill -0 still succeeds) is treated as already exited. The
+#      AERODJ-LAUNCH-WATCHDOG-FAILFAST marker tells the retry script not to rerun.
 # It never changes the exit status of a command that was not stopped by the fail-fast, and it
 # never touches the app unless a launch has been stuck for the full bound.
 #
@@ -93,6 +97,17 @@ trap 'if [[ -n $cmd_pid ]]; then kill -TERM "$cmd_pid" 2>/dev/null; fi; exit 143
 
 now() { date +%s; }
 
+# True only if cmd_pid is a live, non-zombie process. On macOS, kill -0 succeeds
+# for a zombie until the parent reaps it; treating that as "still running" made
+# fail-fast turn a recovered 65 into 124.
+cmd_alive() {
+  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  case $(ps -o state= -p "$cmd_pid" 2>/dev/null) in
+    *Z*) return 1 ;;
+  esac
+  return 0
+}
+
 # A bounded command, best effort: perl's alarm ends it, as around the warm-up simctl terminate.
 bounded() {
   local seconds=$1
@@ -128,7 +143,7 @@ fail_fast() {
   # Only record a stop if the command is still running. A recovered xcodebuild
   # may already have exited 65 (launch() unblocked) while the grace timer also
   # fired; killing a dead pid must not turn that 65 into 124.
-  if [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null; then
+  if cmd_alive; then
     : > "$work/failfast_stopped"
     pkill -TERM -P "$cmd_pid" 2>/dev/null
     kill -TERM "$cmd_pid" 2>/dev/null
@@ -141,7 +156,7 @@ fail_fast() {
 monitor() {
   local key='' since test used elapsed line killed_at=''
   since=$(now)
-  while kill -0 "$cmd_pid" 2>/dev/null; do
+  while cmd_alive; do
     sleep "$POLL"
     line=$(last_step)
     [[ -n $line ]] || continue
@@ -162,7 +177,7 @@ monitor() {
     if [[ -n $killed_at ]]; then
       if (( $(now) - killed_at >= GRACE )); then
         # Command already gone: keep its own status; do not print ::error::.
-        if kill -0 "$cmd_pid" 2>/dev/null; then
+        if cmd_alive; then
           fail_fast "launch still stuck $elapsed s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
         fi
         return
@@ -172,7 +187,7 @@ monitor() {
     (( elapsed >= HANG )) || continue
     used=$(recoveries_used)
     if (( used >= MAX_RECOVERIES )); then
-      if kill -0 "$cmd_pid" 2>/dev/null; then
+      if cmd_alive; then
         fail_fast "launch stuck $elapsed s (limit $HANG s) and the $used allowed recovery was already used" "$test"
       fi
       return
@@ -212,6 +227,11 @@ cmd_pid=$!
 monitor &
 monitor_pid=$!
 
+# Test hook only (DUO_LAUNCH_DELAY_WAIT_SECONDS): delay the reap so the
+# monitor can observe a command that has already exited (kill -0 path).
+if [[ -n ${DUO_LAUNCH_DELAY_WAIT_SECONDS:-} && ${DUO_LAUNCH_DELAY_WAIT_SECONDS} != 0 ]]; then
+  sleep "$DUO_LAUNCH_DELAY_WAIT_SECONDS"
+fi
 wait "$cmd_pid"
 status=$?
 # Reap the log copier so stdout and wlog are complete before we decide the
