@@ -26,11 +26,12 @@ fail() {
   dump_captured lost "${lost:-}"
   dump_captured cop0 "${cop0:-}"
   dump_captured inf "${inf:-}"
+  dump_captured nest "${nest:-}"
   exit 1
 }
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true; fi; rm -rf "$tmp"' EXIT
 
 # Fast variables: production defaults stay 120 / 30 / 1 / 2 / 20 / 60 / 3.
 # The hosted macOS run of these tests took ~3 min (run 47407427869: 184 s) and
@@ -152,6 +153,11 @@ case $mode in
     i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
     while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     [[ -e $KILLED ]] || exit 99
+    # Stall repro: stay in Launch after the kill long enough that a wall-clock
+    # jump larger than GRACE would fail-fast before this command exits 65.
+    if [[ -n ${FAKE_AFTER_KILL_SLEEP:-} && ${FAKE_AFTER_KILL_SLEEP} != 0 ]]; then
+      sleep "$FAKE_AFTER_KILL_SLEEP"
+    fi
     # hangz: exit 65 while last_step is still Launch so the grace skip path
     # can run (a Tear Down line would clear killed_at first).
     if [[ $mode == hangz ]]; then
@@ -170,6 +176,23 @@ case $mode in
     echo "	ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement()"
     echo "** TEST EXECUTE FAILED **"
     exit 65 ;;
+  term0)
+    # Stay in Launch. Catch TERM and exit 0 so a fail-fast kill must not
+    # be reported as a green run (status 0 is not > 128).
+    trap 'exit 0' TERM
+    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
+    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    exit 0 ;;
+  postkill)
+    # After the kill, leave Launch and stay alive. A live command past GRACE
+    # must still fail fast (pre-#758), not wait out the job timeout.
+    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
+    while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    [[ -e $KILLED ]] || exit 99
+    echo "    t =     4.00s         Setting up automation session"
+    i=0
+    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    exit 0 ;;
   stuck)
     # Stay in Launch until fail-fast kills us, but cap at FAKE_WAIT so a
     # leaked child cannot hold the test's command substitution for minutes.
@@ -197,6 +220,8 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+    FAKE_AFTER_KILL_SLEEP="${FAKE_AFTER_KILL_SLEEP:-}" \
+    DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -226,6 +251,20 @@ run_wd hang --state-file "$tmp/state"
 [[ $(cat "$tmp/state") -eq 1 ]] || fail "recovery was not counted in the state file"
 [[ $out != *'::error::'* ]] || fail "recovered hang printed ::error::"
 printf '%s\n' "$out" > "$tmp/hang.log"
+
+# 3d. A wall-clock jump longer than GRACE, while the recovered command is still
+# in Launch, must not become fail-fast 124. Run 47621115808 job 145992600560:
+# kill reported at 2 s, diag line already present, fail-fast said "stuck 17 s"
+# and the step saw exit 124. The jump is the runner's stall (date +%s moves,
+# the command does not get to exit 65). GRACE stays 3; the stall is not grace.
+FAKE_AFTER_KILL_SLEEP=1
+DUO_LAUNCH_CLOCK_JUMP_SECONDS=15
+run_wd hang --state-file "$tmp/state-stall"
+unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
+[[ $code -eq 65 ]] || fail "stalled recovery exited $code, want 65 (the command's own status)"
+[[ $out != *'::error::'* ]] || fail "stalled recovery printed ::error::"
+[[ $out != *FAILFAST* ]] || fail "stalled recovery fail-fasted"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG: killed the app after'* ]] || fail "stalled recovery did not kill the app"
 
 # 3b. The retry script classifies that log: only the killed test is rerun.
 ids=$("$RETRY" --decide "$tmp/hang.log") || fail "watchdog-killed launch was not retryable"
@@ -259,6 +298,28 @@ grep -q '^shutdown FAKE-UDID' "$tmp/sim" || fail "simulator was not shut down"
 ! kill -0 "$(cat "$tmp/pid")" 2>/dev/null || fail "fake xcodebuild is still running"
 printf '%s\n' "$out" > "$tmp/stuck.log"
 if "$RETRY" --decide "$tmp/stuck.log" >/dev/null; then fail "fail-fast log was retryable"; fi
+
+# 4b. Fail-fast TERM that the command traps, then exits 0, must still be 124.
+# KILL_WAIT is 1 here, not 0, so the trap's exit 0 is the waited status
+# (a 0-second wait SIGKILLs first and the status is already > 128).
+echo 1 > "$tmp/state-term0"
+DUO_LAUNCH_KILL_WAIT_SECONDS=1
+run_wd term0 --state-file "$tmp/state-term0"
+DUO_LAUNCH_KILL_WAIT_SECONDS=0
+[[ $code -eq 124 ]] || fail "TERM trap exit 0 was $code, want 124"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "TERM trap exit 0 printed no FAILFAST"
+
+# 4c. After the kill the step leaves Launch, but the command stays alive
+# past GRACE. Pre-#758 fail-fasted on cmd_alive alone. The #758 grace check
+# skipped fail-fast once last_step was not Launch. A 4 s clock jump crosses
+# GRACE (3) on the next poll, before the step-change path can clear
+# killed_at, and stays under the 5 s stall slide.
+DUO_LAUNCH_CLOCK_JUMP_SECONDS=4
+run_wd postkill --state-file "$tmp/state-postkill"
+unset DUO_LAUNCH_CLOCK_JUMP_SECONDS
+[[ $code -eq 124 ]] || fail "post-kill hang after Launch exited $code, want 124"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "post-kill hang printed no FAILFAST"
+[[ $out == *'Setting up automation session'* ]] || fail "post-kill hang never left Launch"
 
 # 5. Hang again after the recovery was used (state already 1): no second kill, fail fast.
 echo 1 > "$tmp/state-used"
@@ -418,6 +479,49 @@ set -e
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 [[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 
+# A non-writing member of the command group must not survive the leader.
+# `sleep 300 & exec yes`: yes is the leader (SIGPIPE or the group kill),
+# sleep is reparented once the leader is gone, and pkill -P cannot see it.
+# It holds the log fifo unless stop_command_tree runs when cmd_alive is
+# already false (copier gone, or recovery already ended).
+sleep_pidfile=$tmp/sleep300.pid
+rm -f "$sleep_pidfile"
+set +e
+nest_start=$(date +%s)
+nest=$(perl -e 'alarm 12; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'sleep 300 & echo $! > "$1"; exec yes' sh "$sleep_pidfile")
+nest_code=$?
+nest_elapsed=$(( $(date +%s) - nest_start ))
+set -e
+nest_pid=$(tr -d ' \n' < "$sleep_pidfile" 2>/dev/null || true)
+if [[ $nest_elapsed -ge 10 ]]; then
+  if [[ -n $nest_pid ]]; then
+    kill -KILL "$nest_pid" 2>/dev/null || true
+  fi
+  fail "non-writing group member hung ${nest_elapsed}s"
+fi
+if [[ -z $nest_pid ]]; then
+  fail "non-writing group member never started"
+fi
+if kill -0 "$nest_pid" 2>/dev/null; then
+  case $(ps -o state= -p "$nest_pid" 2>/dev/null) in
+    *Z*) ;;
+    *)
+      kill -KILL "$nest_pid" 2>/dev/null || true
+      fail "non-writing group member $nest_pid still running after the watchdog returned"
+      ;;
+  esac
+fi
+[[ $nest_code -ne 0 ]] || fail "non-writing group member run exited 0, want non-zero"
+[[ $nest == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "non-writing group member printed no ::error::"
 
 # A lost command status must fail closed, not become a green run (Sentinel
 # on #752 at dae298be). The hook only corrupts the status file after the

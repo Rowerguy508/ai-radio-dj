@@ -1157,10 +1157,9 @@ jobs:
   # "iPhone Duo" on iOS 27.2). The same label archived successfully on run
   # 45102693288 (runner group "GitHub Actions"). This job fails closed if that
   # Xcode, simulator SDK, or device is missing. It does not substitute another
-  # image, SDK, or device. It uses continue-on-error: true while the hosted
-  # image is unproven (runner-images#15334), so the result shows on every run
-  # without blocking merges.
-  # Branch protection is not changed here, so the check is not required.
+  # image, SDK, or device. continue-on-error stays: whether a Duo failure
+  # gates merges is the owner's decision, not this change. The hosted image
+  # is still unproven (runner-images#15334).
   # Scheme AeroDJStudioUI is the existing AeroDJUITests suite, run once.
   # A phone-idiom simulator still skips the tests that skip on iPhone today
   # (TentPoseTests, StationsLayoutTests needsPad). runner-images#15334 (simulator
@@ -1172,7 +1171,7 @@ jobs:
     if: needs.changes.outputs.ios == 'true'
     runs-on: xcode-27
     timeout-minutes: 150
-    # Non-required while the hosted image is unproven (runner-images#15334); the result still shows on every run.
+    # Non-required while the hosted image is unproven (runner-images#15334).
     continue-on-error: true
     env:
       XCODEGEN_VERSION: 2.46.0
