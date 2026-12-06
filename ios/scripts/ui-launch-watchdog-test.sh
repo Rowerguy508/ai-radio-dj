@@ -20,7 +20,13 @@ trap 'rm -rf "$tmp"' EXIT
 # sometimes hit the 5 min step timeout, because the diag/simctl/kill-wait
 # bounds were hardcoded and the fake hangs used multi-second sleeps. The
 # overrides keep every case; they only shrink the waits.
-export DUO_LAUNCH_HANG_SECONDS=1
+# HANG 2, not 1: now() is date +%s, so HANG=1 can expire on the next poll
+# after Launch appears (the same or next wall-clock second). The quiet case
+# only leaves Launch after 0.2 s, and a line-buffered log makes Launch
+# visible immediately, so the watchdog can terminate a healthy quiet run
+# (1 of 20 stress loops under bash 3.2). 2 s cannot expire in the same
+# second and is still tiny next to the production 120 s.
+export DUO_LAUNCH_HANG_SECONDS=2
 # GRACE 3, not 1: now() is date +%s, so GRACE=1 can expire in the same
 # wall-clock second as the kill and fail-fast (exit 124) before the fake
 # recovery finishes. 3 s is still tiny next to the production 30 s.
@@ -115,11 +121,19 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
   local modes=$1; shift
   : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
   set +e
-  # Pass FAKE_WAIT and MAX_RECOVERIES explicitly: env only forwards exported
+  # Pass every override and fake path explicitly: env only forwards exported
   # values, and a VAR=value prefix on this function is not reliable on the
-  # hosted runner's bash 3.2.
+  # hosted runner's bash 3.2. Omitting HANG/GRACE/SIMCTL here would fall back
+  # to production 120/30 and real xcrun simctl (no KILLED file, fail-fast 124).
   out=$(env MODES="$modes" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+    DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+    DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
     DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+    DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+    DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+    DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+    DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+    DUO_LAUNCH_SIMCTL="$DUO_LAUNCH_SIMCTL" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -235,6 +249,14 @@ set -e
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state"
 set +e
 e2e=$(env MODES="hang,healthy" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="$DUO_LAUNCH_SIMCTL" \
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e_code=$?
 set -e
@@ -248,6 +270,14 @@ grep -qx -- "-only-testing:$TEST_ID" "$tmp/calls" || fail "rerun was not narrowe
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state2"
 set +e
 e2e2=$(env MODES="hang,stuck" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="$DUO_LAUNCH_SIMCTL" \
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state2" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e2_code=$?
 set -e

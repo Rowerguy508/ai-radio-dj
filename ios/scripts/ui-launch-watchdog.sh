@@ -81,9 +81,11 @@ wlog="$work/output.log"
 : > "$wlog"
 monitor_pid=
 cmd_pid=
+log_pid=
 # shellcheck disable=SC2329 # invoked by the EXIT trap
 cleanup() {
   if [[ -n $monitor_pid ]]; then kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null; fi
+  if [[ -n $log_pid ]]; then kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -110,9 +112,11 @@ current_test() {
     | sed -e "s/^.*Test Case '-\[//" -e "s/\]' started.*$//"
 }
 
-# Last recorded step line with its byte offset, e.g. "48213:    t =     0.19s     Launch com.aerodj.app".
+# Last recorded step line, e.g. "    t =     0.19s     Launch com.aerodj.app".
+# perl, not GNU grep -b (byte offsets): the line text is enough to see whether
+# the launch has moved on, and perl is already required for bounded().
 last_step() {
-  grep -b -E '(^|[[:space:]])t = +[0-9]+\.[0-9]+s ' "$wlog" 2>/dev/null | tail -n 1 | tr -d '\r'
+  perl -ne 'if (/(?:^|\s)t = +\d+\.\d+s /) { $l = $_; $l =~ s/\r//g; } END { print $l if defined $l }' "$wlog" 2>/dev/null
 }
 
 fail_fast() {
@@ -121,7 +125,11 @@ fail_fast() {
   echo "AERODJ-LAUNCH-WATCHDOG-FAILFAST: ${why}"
   : > "$work/failfast"
   bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" shutdown "$udid" >/dev/null 2>&1 || true
-  if [[ -n $cmd_pid ]]; then
+  # Only record a stop if the command is still running. A recovered xcodebuild
+  # may already have exited 65 (launch() unblocked) while the grace timer also
+  # fired; killing a dead pid must not turn that 65 into 124.
+  if [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null; then
+    : > "$work/failfast_stopped"
     pkill -TERM -P "$cmd_pid" 2>/dev/null
     kill -TERM "$cmd_pid" 2>/dev/null
     sleep "$KILL_WAIT"
@@ -153,7 +161,10 @@ monitor() {
     test=$(current_test)
     if [[ -n $killed_at ]]; then
       if (( $(now) - killed_at >= GRACE )); then
-        fail_fast "launch still stuck $elapsed s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
+        # Command already gone: keep its own status; do not print ::error::.
+        if kill -0 "$cmd_pid" 2>/dev/null; then
+          fail_fast "launch still stuck $elapsed s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
+        fi
         return
       fi
       continue
@@ -161,7 +172,9 @@ monitor() {
     (( elapsed >= HANG )) || continue
     used=$(recoveries_used)
     if (( used >= MAX_RECOVERIES )); then
-      fail_fast "launch stuck $elapsed s (limit $HANG s) and the $used allowed recovery was already used" "$test"
+      if kill -0 "$cmd_pid" 2>/dev/null; then
+        fail_fast "launch stuck $elapsed s (limit $HANG s) and the $used allowed recovery was already used" "$test"
+      fi
       return
     fi
     if [[ -n $state_file ]]; then echo $((used + 1)) > "$state_file"; fi
@@ -173,16 +186,37 @@ monitor() {
   done
 }
 
-"$@" > >(tee "$wlog") 2>&1 &
+# Line-buffer the command's output into the monitor log and stdout. `tee`
+# may fully buffer when stdout is a pipe (the tests' command substitution,
+# or a piped CI log), so last_step would still show Launch after a recovered
+# command had already printed Tear Down and exited 65. A named pipe also
+# makes cmd_pid the command itself under bash 3.2, not a process-substitution
+# wrapper. Open the reader first so the command's open-for-write does not hang.
+mkfifo "$work/out"
+perl -e '
+  my $log = $ARGV[0];
+  open(my $f, ">", $log) or exit 1;
+  select $f; $| = 1;
+  select STDOUT; $| = 1;
+  while (<STDIN>) { print $f $_; print STDOUT $_; }
+' "$wlog" < "$work/out" &
+log_pid=$!
+"$@" > "$work/out" 2>&1 &
 cmd_pid=$!
 monitor &
 monitor_pid=$!
 
 wait "$cmd_pid"
 status=$?
-# Let the output tee finish before the monitor and the temp dir go away.
-sleep 0.2
-if [[ -e "$work/failfast" ]]; then
+# Reap the log copier so stdout and wlog are complete before we decide the
+# status and the EXIT trap removes the temp dir.
+if [[ -n $log_pid ]]; then wait "$log_pid" 2>/dev/null; log_pid=; fi
+# Fail-fast must not hide a command that already finished on its own.
+# Recovery unblocks launch() and xcodebuild exits 65; a grace-timer race
+# that only writes the failfast marker after that exit must not turn 65
+# into 124 (run 47568851818, job 145826810865). 124 only when we actually
+# stopped a still-running command.
+if [[ -e "$work/failfast_stopped" ]]; then
   exit "$FAILFAST_STATUS"
 fi
 exit "$status"

@@ -282,12 +282,22 @@ fi
 [[ $# -gt 0 ]] || usage
 
 log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+status_file=$(mktemp)
+trap 'rm -f "$log" "$status_file"' EXIT
+
+# The command's status, not tee's. PIPESTATUS[0] is wrong when bash has no
+# job control (PIPESTATUS[0] can be 0 after exit 65 | tee). Write the status
+# beside the pipe so bash 3.2 without job control, and macOS /bin/bash, agree.
+run_logged() {
+  : > "$status_file"
+  { "$@" 2>&1; echo $? > "$status_file"; } | tee "$log"
+  status=$(cat "$status_file")
+  case $status in ''|*[!0-9]*) status=0 ;; esac
+}
 
 set +e
 set +o pipefail
-"$@" 2>&1 | tee "$log"
-status=${PIPESTATUS[0]}
+run_logged "$@"
 set -o pipefail
 set -e
 if [[ $status -eq 0 ]]; then
@@ -370,8 +380,7 @@ fi
 
 set +e
 set +o pipefail
-"$@" ${only_args[@]+"${only_args[@]}"} 2>&1 | tee "$log"
-status=${PIPESTATUS[0]}
+run_logged "$@" ${only_args[@]+"${only_args[@]}"}
 set -o pipefail
 set -e
 exit "$status"
