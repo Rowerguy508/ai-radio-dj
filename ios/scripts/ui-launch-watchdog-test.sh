@@ -26,11 +26,12 @@ fail() {
   dump_captured lost "${lost:-}"
   dump_captured cop0 "${cop0:-}"
   dump_captured inf "${inf:-}"
+  dump_captured nest "${nest:-}"
   exit 1
 }
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true; fi; rm -rf "$tmp"' EXIT
 
 # Fast variables: production defaults stay 120 / 30 / 1 / 2 / 20 / 60 / 3.
 # The hosted macOS run of these tests took ~3 min (run 47407427869: 184 s) and
@@ -175,6 +176,13 @@ case $mode in
     echo "	ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement()"
     echo "** TEST EXECUTE FAILED **"
     exit 65 ;;
+  term0)
+    # Stay in Launch. Catch TERM and exit 0 so a fail-fast kill must not
+    # be reported as a green run (status 0 is not > 128).
+    trap 'exit 0' TERM
+    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
+    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    exit 0 ;;
   stuck)
     # Stay in Launch until fail-fast kills us, but cap at FAKE_WAIT so a
     # leaked child cannot hold the test's command substitution for minutes.
@@ -280,6 +288,16 @@ grep -q '^shutdown FAKE-UDID' "$tmp/sim" || fail "simulator was not shut down"
 ! kill -0 "$(cat "$tmp/pid")" 2>/dev/null || fail "fake xcodebuild is still running"
 printf '%s\n' "$out" > "$tmp/stuck.log"
 if "$RETRY" --decide "$tmp/stuck.log" >/dev/null; then fail "fail-fast log was retryable"; fi
+
+# 4b. Fail-fast TERM that the command traps, then exits 0, must still be 124.
+# KILL_WAIT is 1 here, not 0, so the trap's exit 0 is the waited status
+# (a 0-second wait SIGKILLs first and the status is already > 128).
+echo 1 > "$tmp/state-term0"
+DUO_LAUNCH_KILL_WAIT_SECONDS=1
+run_wd term0 --state-file "$tmp/state-term0"
+DUO_LAUNCH_KILL_WAIT_SECONDS=0
+[[ $code -eq 124 ]] || fail "TERM trap exit 0 was $code, want 124"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "TERM trap exit 0 printed no FAILFAST"
 
 # 5. Hang again after the recovery was used (state already 1): no second kill, fail fast.
 echo 1 > "$tmp/state-used"
@@ -439,6 +457,47 @@ set -e
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 [[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 
+# A non-writing member of the command group must not survive the leader.
+# `sleep 300 & exec yes`: yes is the leader (SIGPIPE or the group kill),
+# sleep is reparented once the leader is gone, and pkill -P cannot see it.
+# It holds the log fifo unless stop_command_tree runs when cmd_alive is
+# already false (copier gone, or recovery already ended).
+sleep_pidfile=$tmp/sleep300.pid
+rm -f "$sleep_pidfile"
+set +e
+nest_start=$(date +%s)
+nest=$(perl -e 'alarm 12; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'sleep 300 & echo $! > "$1"; exec yes' sh "$sleep_pidfile")
+nest_code=$?
+nest_elapsed=$(( $(date +%s) - nest_start ))
+set -e
+nest_pid=$(tr -d ' \n' < "$sleep_pidfile" 2>/dev/null || true)
+if [[ $nest_elapsed -ge 10 ]]; then
+  [[ -n $nest_pid ]] && kill -KILL "$nest_pid" 2>/dev/null || true
+  fail "non-writing group member hung ${nest_elapsed}s"
+fi
+if [[ -z $nest_pid ]]; then
+  fail "non-writing group member never started"
+fi
+if kill -0 "$nest_pid" 2>/dev/null; then
+  case $(ps -o state= -p "$nest_pid" 2>/dev/null) in
+    *Z*) ;;
+    *)
+      kill -KILL "$nest_pid" 2>/dev/null || true
+      fail "non-writing group member $nest_pid still running after the watchdog returned"
+      ;;
+  esac
+fi
+[[ $nest_code -ne 0 ]] || fail "non-writing group member run exited 0, want non-zero"
+[[ $nest == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "non-writing group member printed no ::error::"
 
 # A lost command status must fail closed, not become a green run (Sentinel
 # on #752 at dae298be). The hook only corrupts the status file after the

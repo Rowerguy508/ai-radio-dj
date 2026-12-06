@@ -51,6 +51,13 @@
 # KILL after a short bound, and the run fails closed (an ::error:: line;
 # an already-nonzero status is kept; a green 0 becomes 1). A dummy reader
 # is opened on the log fifo so a writer cannot block forever in open().
+# The command runs in its own process group (perl setpgid/setpgrp, then
+# exec, so cmd_pid stays the command). When the copier is gone or a
+# recovery ends, that group is signalled even if the leader has already
+# died: a non-writing member such as `sleep 300 &` is reparented, pkill -P
+# cannot see it, and it keeps the log fifo open. The kill never targets
+# pgid 0 or the watchdog's own group. bash 3.2 may have no job control,
+# so this does not use set -m.
 #
 #   ui-launch-watchdog.sh --udid UDID [--state-file FILE] -- command...
 #
@@ -115,7 +122,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-trap 'if [[ -n $cmd_pid ]]; then kill -TERM "$cmd_pid" 2>/dev/null; fi; exit 143' INT TERM
+trap 'if [[ -n $cmd_pid ]]; then stop_command_tree; fi; exit 143' INT TERM
 
 # Test hook (unset in production): after killed_at is recorded, now() adds
 # DUO_LAUNCH_CLOCK_JUMP_SECONDS once the clock_jump file exists. A real stall
@@ -152,23 +159,55 @@ cmd_alive() {
   return 0
 }
 
+# True when pgid still has a member that is not a zombie.
+group_has_live() {
+  local g=$1
+  ps -axo state=,pgid= 2>/dev/null | awk -v g="$g" '$2==g && $1 !~ /Z/ { found=1 } END { exit found ? 0 : 1 }'
+}
+
+# TERM, then KILL after KILL_WAIT, every live member of the command's group.
+# Called when the copier is gone or a recovery ends, including after the
+# leader has exited: `sleep 300 &` outlives `exec yes` and holds the fifo.
+# Never signals pgid 0 or the watchdog's own group.
+stop_command_tree() {
+  local pgid self_pgid
+  [[ -n $cmd_pid ]] || return 0
+  self_pgid=$(ps -o pgid= -p $$ 2>/dev/null | awk '{print $1; exit}')
+  pgid=$(ps -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
+  # setpgid(0,0) makes the group id the command's pid. After the leader
+  # exits, ps has no row, but leftover members still use that pgid.
+  if [[ -z $pgid ]]; then
+    pgid=$cmd_pid
+  fi
+  case $pgid in
+    ''|0|"$self_pgid")
+      if cmd_alive; then
+        kill -TERM "$cmd_pid" 2>/dev/null || true
+        sleep "$KILL_WAIT"
+        if cmd_alive; then
+          kill -KILL "$cmd_pid" 2>/dev/null || true
+        fi
+      fi
+      return 0
+      ;;
+  esac
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  if group_has_live "$pgid"; then
+    sleep "$KILL_WAIT"
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+  fi
+}
+
 # The log copier is gone and no recover is in flight: stop the command
-# ourselves. SIGPIPE cannot be trusted (it may still be ignored).
+# ourselves. SIGPIPE cannot be trusted (it may still be ignored). The
+# group is signalled even when the leader has already died.
 stop_lost_logger() {
   : > "$work/log_lost"
   # Unblock anyone stuck in open() on the fifo now that there is no reader.
   if [[ -p $work/out ]]; then
     perl -e 'alarm 2; sysopen(F, $ARGV[0], 0) or exit 0; sleep 2' "$work/out" &
   fi
-  if cmd_alive; then
-    pkill -TERM -P "$cmd_pid" 2>/dev/null
-    kill -TERM "$cmd_pid" 2>/dev/null
-    sleep "$KILL_WAIT"
-    if cmd_alive; then
-      pkill -KILL -P "$cmd_pid" 2>/dev/null
-      kill -KILL "$cmd_pid" 2>/dev/null
-    fi
-  fi
+  stop_command_tree
 }
 
 # A bounded command, best effort: perl's alarm ends it, as around the warm-up simctl terminate.
@@ -208,12 +247,11 @@ fail_fast() {
   # fired; killing a dead pid must not turn that 65 into 124.
   if cmd_alive; then
     : > "$work/failfast_stopped"
-    pkill -TERM -P "$cmd_pid" 2>/dev/null
-    kill -TERM "$cmd_pid" 2>/dev/null
-    sleep "$KILL_WAIT"
-    pkill -KILL -P "$cmd_pid" 2>/dev/null
-    kill -KILL "$cmd_pid" 2>/dev/null
   fi
+  # Group kill, including after the leader has exited, so a reparented
+  # member cannot keep the log fifo open. failfast_stopped is set only
+  # when the leader was still alive, so a recovered 65 stays 65.
+  stop_command_tree
 }
 
 skip_failfast() {
@@ -256,11 +294,16 @@ monitor() {
           if cmd_alive; then
             fail_fast "launch still stuck $(( tick - killed_at )) s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
           else
+            # Recovery ended and the leader is already gone. Reap the group.
             skip_failfast
+            stop_command_tree
           fi
           ;;
         *)
           skip_failfast
+          if ! cmd_alive; then
+            stop_command_tree
+          fi
           ;;
       esac
       return
@@ -271,19 +314,26 @@ monitor() {
     if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
       if [[ -n $killed_at ]]; then
         : # recover in flight: stay until grace is decided
-      elif cmd_alive; then
-        # Copier died while the command is still running: stop it ourselves.
-        # A copier that just got EOF after a natural exit is not this path
-        # (cmd_alive is then false).
-        stop_lost_logger
-        return
       else
+        # Copier is gone. Reap the group even when the leader already died
+        # (SIGPIPE, or `sleep 300 & exec yes`). A natural EOF with no
+        # survivors is stop_command_tree's no-op; the killed-copier hook
+        # still marks the log lost.
+        if [[ -e $work/copier_killed ]] || cmd_alive; then
+          stop_lost_logger
+        else
+          stop_command_tree
+        fi
         return
       fi
     fi
     if ! cmd_alive; then
       # No recovery in flight: we are done. After a recover, wait out grace.
-      [[ -n $killed_at ]] || return
+      if [[ -z $killed_at ]]; then
+        # Leader exited. Group members can still hold the fifo.
+        stop_command_tree
+        return
+      fi
       sleep "$POLL"
       continue
     fi
@@ -312,6 +362,8 @@ monitor() {
     if (( used >= MAX_RECOVERIES )); then
       if cmd_alive; then
         fail_fast "launch stuck $elapsed s (limit $HANG s) and the $used allowed recovery was already used" "$test"
+      else
+        stop_command_tree
       fi
       return
     fi
@@ -352,9 +404,10 @@ perl -e '
   while (<STDIN>) { print $f $_; print STDOUT $_; }
 ' "$wlog" < "$work/out" &
 log_pid=$!
-# cmd_pid is the command itself (no wrapper subshell). Do not try to
+# cmd_pid is the command itself: perl setpgid/setpgrp then exec, so the
+# pid does not change and the new group id is that pid. Do not try to
 # restore SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
-"$@" > "$work/out" 2>&1 &
+perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$@" > "$work/out" 2>&1 &
 cmd_pid=$!
 monitor &
 monitor_pid=$!
@@ -375,20 +428,25 @@ if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
     waited=$((waited + 1))
   done
 fi
-# Reap the command, but if the copier has died and the command is still
-# running, kill it instead of waiting for SIGPIPE (parent-side backup
-# for the same path the monitor handles). Re-check cmd_alive after
-# noticing the copier is gone: a natural exit closes the fifo and the
-# copier then exits 0, which must not be treated as a lost log.
+# Reap the command. If the copier is gone, stop the group even when the
+# leader has already died (the loop never runs in that case). A natural
+# EOF is not a lost log; the killed-copier hook is. If the leader is gone
+# and the copier is still blocked, group members are holding the fifo.
 while cmd_alive; do
   if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
-    if cmd_alive; then
-      stop_lost_logger
-    fi
     break
   fi
   sleep 0.1
 done
+if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+  if [[ -e $work/copier_killed ]] || cmd_alive; then
+    stop_lost_logger
+  else
+    stop_command_tree
+  fi
+elif ! cmd_alive; then
+  stop_command_tree
+fi
 wait "$cmd_pid" 2>/dev/null
 status=$?
 # Reap the log copier so stdout and wlog are complete before we decide the
@@ -403,9 +461,10 @@ fi
 # Recovery unblocks launch() and xcodebuild exits 65; a grace-timer race
 # that only writes the failfast marker after that exit must not turn 65
 # into 124 (run 47568851818, job 145826810865; runs 47621115808 and
-# 47621141037). 124 only when wait reports a signal death: we actually
-# stopped a still-running command. Any other status is the command's own.
-if [[ -e "$work/failfast_stopped" ]] && (( status > 128 )); then
+# 47621141037). A signal death (> 128) means we stopped it. Exit 0 after
+# fail-fast is the same stop: the command trapped TERM and exited 0, which
+# must not go green. A real 65 or any other nonzero status is kept.
+if [[ -e "$work/failfast_stopped" ]] && (( status > 128 || status == 0 )); then
   exit "$FAILFAST_STATUS"
 fi
 # Only the log_lost marker means we stopped a still-running command
