@@ -34,16 +34,20 @@ class JobNames(NoNetwork):
                          ["changes", "AeroDJCore tests", "Release archive (Xcode 27.2, unsigned)"])
         self.assertEqual(m.job_check_names(f["workflows"][1]["text"]), ["checks"])
 
-    def test_repo_workflows_give_10_ios_jobs_and_2_ci_jobs(self):
+    def test_repo_workflows_give_12_ios_jobs_and_2_ci_jobs(self):
         with open(os.path.join(ROOT, ".github/workflows/ios.yml")) as f:
             ios = m.job_check_names(f.read())
         with open(os.path.join(ROOT, ".github/workflows/ci.yml")) as f:
             ci = m.job_check_names(f.read())
-        # 10 since #653 added the dispatch-only system bars capture. job_check_names lists every
-        # job (it is not hidden). The capture job is N/A on PR runs; see DispatchOnlyNA.
-        self.assertEqual(len(ios), 10, ios)
+        # 10 since #653 added the dispatch-only system bars capture, 12 since #717 added the two
+        # Mini route jobs (the job list really changed; it was not edited to pass). job_check_names
+        # lists every job (it is not hidden). The capture job is N/A on PR runs; see DispatchOnlyNA.
+        # The named jobs below are the ones #556 rule 1 and Orion's Dec 5 ask call out. -Atlas
+        self.assertEqual(len(ios), 12, ios)
         self.assertIn("Duo UI tests (Xcode 27.2, iOS 27.2)", ios)
         self.assertIn("Release archive (Xcode 27.2, unsigned)", ios)
+        self.assertIn("Mini route", ios)
+        self.assertIn("Mini route script tests", ios)
         self.assertIn("changes", ios)
         self.assertIn("System vertical bars capture (Xcode 27.2, iPad iOS 27.2)", ios)
         self.assertEqual(ci, ["checks", "tts-proxy"])
@@ -100,14 +104,17 @@ class DispatchOnlyNA(NoNetwork):
         # The N/A job is listed, not hidden.
         self.assertTrue(any("Capture shot" in n and s.startswith("N/A") for n, s in r["checks"]["rows"]))
 
-    def test_repo_system_bars_job_is_na_on_a_pr_and_is_not_hidden(self):
+    def test_repo_system_bars_job_counts_as_skipped_not_required(self):
+        # Orion, 5 Dec: the capture job counts as skipped (not required), even though it is
+        # dispatch-only (job_na_reasons would otherwise call it N/A).
         with open(os.path.join(ROOT, ".github/workflows/ios.yml")) as f:
             ios = f.read()
         names = m.job_check_names(ios)
         self.assertIn(BARS, names)
         wf = [{"path": IOS, "text": ios}, fixture()["workflows"][1]]
         r = self._report(wf, check_runs=[])
-        self.assertTrue(any(BARS in n and s.startswith("N/A") for n, s in r["checks"]["rows"]), r["checks"]["rows"])
+        self.assertTrue(any(BARS in n and s == "skipped (not required)" for n, s in r["checks"]["rows"]),
+                        r["checks"]["rows"])
         self.assertFalse(any(BARS in b for b in r["checks"]["bad"]), r["checks"]["bad"])
         # A job that normally runs on PRs is still flagged when missing.
         self.assertTrue(any("Duo UI tests" in b and "missing" in b for b in r["checks"]["bad"]), r["checks"]["bad"])
@@ -759,6 +766,16 @@ class DeviceLine(NoNetwork):
         self.assertEqual(m.parse_device_line("a\r\nDevice: TESTED " + self.HEAD + "\r\nb"),
                          {"status": "TESTED", "named": self.HEAD})
 
+    def test_accepts_device_not_tested_without_a_colon(self):
+        # Orion, 5 Dec: accept both `Device: ...` and `Device NOT TESTED` (no colon). Missing is a FAIL.
+        for body in ("Device NOT TESTED", "Device NOT TESTED (test-only)", "Summary\nDevice NOT TESTED\n-Fry"):
+            self.assertEqual(m.parse_device_line(body), {"status": "NOT TESTED"}, body)
+        r = self._ready(m.parse_device_line("Device NOT TESTED"))
+        self.assertTrue(r["ready"], r["reasons"])
+        self.assertIn("Device line: Device: NOT TESTED", m.render(r))
+        # The no-colon form is only for NOT TESTED; `Device TESTED` without a colon does not count.
+        self.assertIsNone(m.parse_device_line("Device TESTED " + self.HEAD))
+
     def test_everything_else_is_missing(self):
         for body in (None, "", "no such line", "Device check: NOT TESTED", "device: NOT TESTED",
                      "  Device: NOT TESTED", "- Device: NOT TESTED", "> Device: NOT TESTED",
@@ -769,7 +786,7 @@ class DeviceLine(NoNetwork):
     def test_a_missing_device_line_is_the_only_reason_when_all_else_is_ready(self):
         r = self._ready(None)
         self.assertFalse(r["ready"])
-        self.assertEqual(r["reasons"], ["PR body has no line starting `Device: NOT TESTED` (or `Device: TESTED`)"])
+        self.assertEqual(r["reasons"], ["PR body has no line starting `Device: NOT TESTED` / `Device: TESTED` (or `Device NOT TESTED`)"])
         self.assertIn("Device line: missing", m.render(r))
 
     def test_a_pr_without_the_field_fails_closed(self):

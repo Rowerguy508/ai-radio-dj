@@ -507,4 +507,162 @@ set -e
 [[ $stall2_code -eq 65 ]] || fail "second stall crash exited $stall2_code, want 65"
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "stall crash was retried more than once"
 
+# ---- Allowance in a launch or teardown hang, runner restart, no "failed" line (#551, #718, #611) ----
+# Real excerpts live under ios/scripts/testdata (see its README). The listing under "Failing tests:" is
+# what xcodebuild failed; only a listed test that has an allowance record from its launch or its
+# teardown is retried, and only when no assertion or other error was recorded anywhere.
+DATA="$SCRIPT_DIR/testdata"
+T551='AeroDJUITests/ArrangementPaneTests/testAccessibilitySizeAtTheDuoIsNotTheArrangement'
+T718='AeroDJUITests/LiquidGlassTransportTests/testAllAccessibilitySettingsTransport'
+[[ -f $DATA/ui-launch-551-allowance-restart.log && -f $DATA/ui-launch-718-teardown-allowance.log ]] || fail "fixtures missing"
+
+expect_ids() { # expect_ids FILE WANT
+  local got code
+  set +e; got=$("$RETRY" --decide "$1"); code=$?; set -e
+  [[ $code -eq 0 ]] || fail "$1 was not retryable (exit $code)"
+  [[ $got == "$2" ]] || fail "$1 retry ids were:
+$got
+want:
+$2"
+}
+expect_none() { # expect_none FILE WHY
+  local got code
+  set +e; got=$("$RETRY" --decide "$1"); code=$?; set -e
+  [[ $code -ne 0 ]] || fail "$2 was retried: $got"
+  [[ -z $got ]] || fail "$2 printed retry ids: $got"
+}
+
+# The real #551 log: exactly that one test (launch hang, "does not have a process ID", restart).
+expect_ids "$DATA/ui-launch-551-allowance-restart.log" "$T551"
+# The real #718 / #611 shape: the allowance hit in Tear Down, the test printed "passed" after it, restart, listed.
+expect_ids "$DATA/ui-launch-718-teardown-allowance.log" "$T718"
+
+# Same #551 log, listing removed: nothing says what xcodebuild failed, so not retried.
+awk '/^Failing tests:/ {skip=1} /^\*\* TEST EXECUTE FAILED/ {skip=0} !skip' "$DATA/ui-launch-551-allowance-restart.log" > "$tmp/n-nolist.log"
+expect_none "$tmp/n-nolist.log" "allowance + restart without a Failing tests listing"
+
+# Listing names a different test than the one with the allowance record.
+sed 's/ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement()/ArrangementPaneTests.testCompactCaptureDoesNotShowArrangementPanes()/' \
+  "$DATA/ui-launch-551-allowance-restart.log" > "$tmp/n-otherlist.log"
+expect_none "$tmp/n-otherlist.log" "a listed test without an allowance record"
+
+# Listing names the hung test and another one that has no record at all.
+{ cat "$DATA/ui-launch-551-allowance-restart.log"; } | sed 's/^\tArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement()$/&\n\tStudioScreenTests.testSomethingElse()/' > "$tmp/n-extra.log"
+expect_none "$tmp/n-extra.log" "a hung test listed next to an unexplained failing test"
+
+# An assertion failure anywhere next to the hang: not retried (either test).
+{ sed '/^Test Suite .Selected tests. passed/,$d' "$DATA/ui-launch-551-allowance-restart.log"
+  echo "Test Case '-[AeroDJUITests.StudioScreenTests testOther]' started."
+  echo "/Users/runner/StudioScreenTests.swift:9: error: -[AeroDJUITests.StudioScreenTests testOther] : XCTAssertEqual failed: (\"1\") is not equal to (\"2\")"
+  echo "Test Case '-[AeroDJUITests.StudioScreenTests testOther]' failed (1.000 seconds)."
+  sed -n '/^Test Suite .Selected tests. passed/,$p' "$DATA/ui-launch-551-allowance-restart.log"
+} > "$tmp/n-assert-other.log"
+expect_none "$tmp/n-assert-other.log" "hang next to an assertion failure in another test"
+
+# A real crash reported for another test next to the hang: not retried.
+{ sed '/^Test Suite .Selected tests. passed/,$d' "$DATA/ui-launch-551-allowance-restart.log"
+  echo "Test Case '-[AeroDJUITests.StudioScreenTests testY]' started."
+  echo "<unknown>:0: error: -[AeroDJUITests.StudioScreenTests testY] : Crash: AeroDJ (4321): Fatal error: Index out of range"
+  sed -n '/^Test Suite .Selected tests. passed/,$p' "$DATA/ui-launch-551-allowance-restart.log"
+} > "$tmp/n-crash.log"
+expect_none "$tmp/n-crash.log" "hang next to a crash report in another test"
+
+# An allowance hit in a test BODY (last step is a body step, no Tear Down yet) with a recorded
+# assertion failure for the same test: never retried, whatever the listing says.
+cat > "$tmp/n-body-assert.log" << 'EOF2'
+Test Case '-[AeroDJUITests.StudioScreenTests testBody]' started.
+    t =     0.04s Start Test at 2026-12-04 17:30:53.578
+    t =     0.17s Set Up
+    t =     0.19s Open com.aerodj.app
+    t =     0.19s     Launch com.aerodj.app
+    t =     5.00s Find the "transport.playPause" Button
+/Users/runner/StudioScreenTests.swift:72: error: -[AeroDJUITests.StudioScreenTests testBody] : XCTAssertTrue failed - play button missing
+Test Case '-[AeroDJUITests.StudioScreenTests testBody]' exceeded execution time allowance of 3 minutes. The test may have hung; check Xcode's test report for additional diagnostics.
+Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.
+
+Failing tests:
+	StudioScreenTests.testBody()
+
+** TEST EXECUTE FAILED **
+EOF2
+expect_none "$tmp/n-body-assert.log" "body allowance with an assertion failure"
+
+# The same body hang without any assertion: a real hang in the test, not retried.
+grep -v 'XCTAssertTrue failed' "$tmp/n-body-assert.log" > "$tmp/n-body-hang.log"
+expect_none "$tmp/n-body-hang.log" "allowance in a test body (last step not launch or teardown)"
+
+# #718 shape but the allowance came before any Tear Down step (a hang in the body's own terminate):
+# the teardown rule does not apply.
+grep -v 't =   132.55s Tear Down' "$DATA/ui-launch-718-teardown-allowance.log" > "$tmp/n-noteardown.log"
+expect_none "$tmp/n-noteardown.log" "allowance before the Tear Down step"
+
+# #718 shape with an assertion failure recorded for the same test: not retried.
+{ sed '/exceeded execution time allowance/,$d' "$DATA/ui-launch-718-teardown-allowance.log"
+  echo "/Users/runner/LiquidGlassTransportTests.swift:50: error: -[AeroDJUITests.LiquidGlassTransportTests testAllAccessibilitySettingsTransport] : XCTAssertTrue failed - glass missing"
+  sed -n '/exceeded execution time allowance/,$p' "$DATA/ui-launch-718-teardown-allowance.log"
+} > "$tmp/n-td-assert.log"
+expect_none "$tmp/n-td-assert.log" "teardown allowance with an assertion failure"
+
+# #718 shape where another test genuinely failed (Test Case ... failed): not retried.
+{ cat "$DATA/ui-launch-718-teardown-allowance.log"
+  echo "Test Case '-[AeroDJUITests.StudioScreenTests testOther]' failed (3.000 seconds)."
+} > "$tmp/n-td-failed.log"
+expect_none "$tmp/n-td-failed.log" "teardown allowance next to a failed test"
+
+# The watchdog's fail-fast marker keeps the real #551 log non-retryable.
+{ cat "$DATA/ui-launch-551-allowance-restart.log"
+  echo "AERODJ-LAUNCH-WATCHDOG-FAILFAST: launch still stuck 31 s after the app was killed"
+} > "$tmp/n-failfast.log"
+expect_none "$tmp/n-failfast.log" "fail-fast marker"
+
+# A runner restart alone, with a listing but no allowance record, still goes through the existing
+# cut-off rule only (unchanged): a listed test that finished is not retried.
+cat > "$tmp/n-restart-finished.log" << 'EOF2'
+Test Case '-[AeroDJUITests.StudioScreenTests testDone]' started.
+Test Case '-[AeroDJUITests.StudioScreenTests testDone]' passed (3.000 seconds).
+Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.
+
+Failing tests:
+	StudioScreenTests.testDone()
+
+** TEST EXECUTE FAILED **
+EOF2
+expect_none "$tmp/n-restart-finished.log" "a restart listing of a finished test with no allowance record"
+
+# End to end: the real #551 log reruns exactly that test once, after a reboot, and names the cause.
+cat > "$tmp/fake-551-xcodebuild" << 'EOF2'
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$@" >> "$CALLS"
+echo "--" >> "$CALLS"
+echo x >> "$COUNT"
+if [[ ${MODE:-} == always || $(wc -l < "$COUNT") -eq 1 ]]; then
+  mkdir -p "$BUNDLE"
+  cat "$FIXTURE"
+  exit 65
+fi
+exit 0
+EOF2
+chmod +x "$tmp/fake-551-xcodebuild"
+: > "$tmp/count"; : > "$tmp/calls551"
+e551=$("$RETRY" -- \
+  env FIXTURE="$DATA/ui-launch-551-allowance-restart.log" COUNT="$tmp/count" CALLS="$tmp/calls551" BUNDLE="$tmp/r551.xcresult" \
+  "$tmp/fake-551-xcodebuild" -resultBundlePath "$tmp/r551.xcresult" CODE_SIGNING_ALLOWED=NO)
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "#551 shape was not retried exactly once"
+grep -qx -- "-only-testing:$T551" "$tmp/calls551" || fail "#551 rerun was not narrowed to the hung test"
+[[ $(grep -c -- '-only-testing' "$tmp/calls551") -eq 1 ]] || fail "#551 rerun narrowed to more than one test"
+[[ $e551 == *"::warning::Retrying UI tests after a simulator "*"launch hang past the test time allowance: $T551"* ]] \
+  || fail "#551 warning was:
+$e551"
+# A second hang of that shape is not retried again; the original status comes back.
+: > "$tmp/count"
+set +e
+env MODE=always "$RETRY" -- \
+  env MODE=always FIXTURE="$DATA/ui-launch-551-allowance-restart.log" COUNT="$tmp/count" CALLS="$tmp/calls551" BUNDLE="$tmp/r551b.xcresult" \
+  "$tmp/fake-551-xcodebuild" -resultBundlePath "$tmp/r551b.xcresult" >/dev/null 2>&1
+r551b=$?
+set -e
+[[ $r551b -eq 65 ]] || fail "second #551-shape hang exited $r551b, want 65"
+[[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "#551 shape was retried more than once"
+
 echo "OK: UI launch-timeout retry script tests"

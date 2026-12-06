@@ -286,6 +286,10 @@ public struct DJSessionPlan: Equatable, Sendable {
     /// What the ordinary-break caps left out. Fact-free presenter lines only: no briefing cue is
     /// ever counted here (those are in `briefingReport`).
     public var ordinaryCapReport = OrdinaryBreakCapReport()
+    /// #200 (-Echo): briefing-break fact lines (weather) left out, by boundary: counts only
+    /// (expired, unavailable, overCap; `kept` is what aired in the plan). A boundary is present
+    /// only when the extra-line source offered or skipped something there.
+    public var briefingFactSkips: [Int: FactCueCounts] = [:]
 }
 
 /// Ordinary-break lines omitted by `DJCadence.maxTransitionSeconds` or
@@ -316,6 +320,8 @@ public struct DJScriptWriter: Sendable {
     public var stationName: String
     /// The phrase bank. Swapping it changes the words, never the engine. Set with `setTone`.
     public private(set) var tone: EditorialTone
+    /// `tone`'s personality (nil for a bank that is none of them), stamped on every cue for bundled-clip lookup.
+    private var presenterTone: DJPersonality?
     /// Talk/silence rolls only, so phrasing changes never move where breaks fall.
     private var rng: SeededGenerator
     /// Chooses the break shape.
@@ -390,6 +396,7 @@ public struct DJScriptWriter: Sendable {
         self.cadence = cadence
         self.stationName = stationName
         self.tone = tone
+        self.presenterTone = tone.personality
         self.shapes = shapes
         // Its own stream, so turning shapes on never moves where breaks fall (`rng`).
         self.shapePicker = shapes.map { DJBreakShapePicker(config: $0, seed: seed &+ 0x5851_F42D_4C95_7F2D) }
@@ -423,6 +430,7 @@ public struct DJScriptWriter: Sendable {
     public mutating func setTone(_ newTone: EditorialTone) {
         guard newTone != tone else { return }
         tone = newTone
+        presenterTone = newTone.personality
         combined = TemplatePool(shapes?.combinedLines(for: newTone) ?? [])
         timeCheckPools = Self.makeTimeCheckPools(shapes, newTone)
         openerStation = TemplatePool(newTone.opener.station)
@@ -481,6 +489,7 @@ public struct DJScriptWriter: Sendable {
 
         var breaks: [DJBreak] = []
         var capReport = OrdinaryBreakCapReport()
+        var briefingFactSkips: [Int: FactCueCounts] = [:]
         var lastBreak: Int?
         var order = 0
         for boundary in 0..<max(0, tracks.count - 1) {
@@ -572,6 +581,29 @@ public struct DJScriptWriter: Sendable {
                             outcomes[cue.id] = .scheduled(.afterTrack(boundary))
                             attributions[cue.id] = .personalContext(itemID: cue.sourceItemID!, source: cue.source!, provenance: cue.provenance!)
                         }
+                        // #200 (-Echo): a weather segment after the updates, from the extra-line
+                        // source (none by default; `WeatherInterludes.isEnabled`), inside this cap.
+                        if let source = extraLineSource {
+                            let offered = source.briefingLines(budgetSeconds: max(0, Int((limit - spent).rounded(.down))))
+                            var skips = offered.skipped
+                            skips.kept = 0   // kept only once the break takes the line (below)
+                            for extra in offered.lines {
+                                let text = extra.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !text.isEmpty, !text.contains(where: { "{}\n\r".contains($0) }) else {
+                                    skips.unavailable += 1; continue
+                                }
+                                guard spent + estimate(text) <= limit else {
+                                    skips.overCap += 1; continue
+                                }
+                                var cue = transitionCue(text, order: &order, provenance: extra.plannedProvenance)
+                                cue.expiresAt = extra.expiresAt   // dropped at the take once stale
+                                attributions[cue.id] = extra.attribution.resolvingTrackOrigins(in: tracks)
+                                cues.append(cue)
+                                spent += estimate(text)
+                                skips.kept += 1
+                            }
+                            if skips != FactCueCounts() { briefingFactSkips[boundary] = skips }
+                        }
                         // A short sign-off, only when it still fits the briefing cap.
                         if let outro = briefingOutro.nextPicked(filling: [:], using: &phrasing), spent + estimate(outro.text) <= limit {
                             cues.append(add(outro.text, .presenter, pool: SpokenLinePool.briefingOutro, template: outro.template))
@@ -649,6 +681,7 @@ public struct DJScriptWriter: Sendable {
         }
         var sessionPlan = DJSessionPlan(breaks: breaks, briefingReport: NarrationScheduleReport(entries: entries))
         sessionPlan.ordinaryCapReport = capReport
+        sessionPlan.briefingFactSkips = briefingFactSkips
         return sessionPlan
     }
 
@@ -1459,6 +1492,6 @@ public struct DJScriptWriter: Sendable {
         let seconds = DefaultBriefingPlanner.estimatedSpokenSeconds(for: text)
         return NarrationCue(id: UUID(), order: order, group: -1, kind: .transition, text: text,
                             estimatedSeconds: seconds, maxSeconds: max(8, seconds * 2), sourceItemID: nil,
-                            source: nil, provenance: provenance)
+                            source: nil, provenance: provenance, presenterTone: presenterTone)
     }
 }

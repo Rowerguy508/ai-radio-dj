@@ -393,6 +393,27 @@ public struct DJExtraLine: Equatable, Sendable {
 /// Seam for an optional extra line (weather is the planned first user). Not implemented here.
 public protocol DJBreakExtraLineSource: Sendable {
     func extraLine(after previous: DJTrack, before next: DJTrack, shape: DJBreakShape) -> DJExtraLine?
+    /// #200 (-Echo): fact lines (weather) for a briefing break that is airing personal updates,
+    /// within `budgetSeconds` of the 45 s briefing cap, plus what was skipped and why. The default
+    /// offers none, so every existing source keeps its behavior.
+    func briefingLines(budgetSeconds: Int) -> DJBriefingExtraLines
+}
+
+extension DJBreakExtraLineSource {
+    public func briefingLines(budgetSeconds: Int) -> DJBriefingExtraLines { DJBriefingExtraLines() }
+}
+
+/// #200 (-Echo): a briefing break's fact lines and the count-only report of the ones left out
+/// (`expired`: stale or past expiry at air time; `unavailable`: missing or odd fields; `overCap`:
+/// over the briefing budget). The writer adds its own skips and files the counts in
+/// `DJSessionPlan.briefingFactSkips`; nothing is held for a later show.
+public struct DJBriefingExtraLines: Equatable, Sendable {
+    public var lines: [DJExtraLine]
+    public var skipped: FactCueCounts
+    public init(lines: [DJExtraLine] = [], skipped: FactCueCounts = FactCueCounts()) {
+        self.lines = lines
+        self.skipped = skipped
+    }
 }
 
 extension TemplatePool {

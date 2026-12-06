@@ -36,7 +36,8 @@ public struct WeatherKitWeatherProvider: WeatherProvider {
                 condition: current.condition.description.lowercased(),
                 temperature: degrees(current.temperature), unit: request.unit,
                 high: today.map { degrees($0.highTemperature) }, low: today.map { degrees($0.lowTemperature) },
-                precipitationChancePercent: today.map { Int(($0.precipitationChance * 100).rounded()) })
+                precipitationChancePercent: today.map { Int(($0.precipitationChance * 100).rounded()) },
+                conditionCode: current.condition.rawValue)
             let observed = current.date
             let expires = min(current.metadata.expirationDate, observed.addingTimeInterval(maximumValidity))
             guard expires > request.now else { return .omitted(.unavailable) }

@@ -52,7 +52,7 @@ final class LiquidGlassTransportTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES"] + mode.launchArguments
         app.launchUntilAccessible(readyIdentifier: "transport.playPause", in: self)
-        defer { app.terminateIfRunning() }
+        defer { app.terminateAtTeardown(in: self) }
 
         let loading = app.descendants(matching: .any)["capture.loading"]
         let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: loading)

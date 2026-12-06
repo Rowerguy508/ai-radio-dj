@@ -73,6 +73,8 @@ final class CarPlaySession {
         watchPlayback()
         watchRecipes()
         render()
+        // #714: the iOS 27 session path has no CarPlay-side artwork writer; this re-asks only if a load failed.
+        OnAirlyNowPlayingSession.shared.carPlayDidConnect()
     }
 
     func didDisconnect() {

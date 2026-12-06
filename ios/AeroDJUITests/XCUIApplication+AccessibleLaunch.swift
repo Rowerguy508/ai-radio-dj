@@ -37,7 +37,11 @@ extension XCUIApplication {
     func launchUntilAccessible(readyIdentifiers: [String], in test: XCTestCase,
                                timeout: TimeInterval = 30) {
         let readyLabel = readyIdentifiers.joined(separator: ", ")
-        launchAfterLeftoverExits()
+        // Cleanup (`terminateAtTeardown()`) reads this to tell a degraded session from a healthy one.
+        let started = Date()
+        var relaunched = false
+        defer { LaunchHealth.record(self, seconds: Date().timeIntervalSince(started), relaunched: relaunched) }
+        launchAfterLeftoverExits(in: test)
         switch firstProbe(readyIdentifiers: readyIdentifiers, in: test, timeout: timeout) {
         case .ready:
             return
@@ -48,13 +52,14 @@ extension XCUIApplication {
             break
         }
         let note = "#654 Duo UI: kAXError/snapshot error on first launch; relaunching once (\(readyLabel), \(test.name))"
+        relaunched = true
         print("::warning::\(note)")
         NSLog("AERODJ-AX-RELAUNCH %@", note)
         XCTContext.runActivity(named: "Relaunch once: \(note)") { _ in
             // A timed-out terminate must not proceed into launch() (the ~60 s
             // "Failed to terminate" path when the leftover is still in the foreground).
-            guard terminateIfRunning() else { return }
-            launchAfterLeftoverExits()
+            guard terminateIfRunning(in: test) else { return }
+            launchAfterLeftoverExits(in: test)
             if !probe(readyIdentifiers: readyIdentifiers, timeout: timeout) {
                 XCTFail("App still not accessible after one relaunch (\(readyLabel))")
             }

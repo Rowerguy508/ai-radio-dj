@@ -98,6 +98,12 @@ public struct BoundaryInterpreter: Sendable {
         detector.noteOwnPlayReturned()
     }
 
+    /// #444 (-Fry): MusicKit moved to the queued tail song on its own and the app adopted it
+    /// (#304 R1). See `PlaybackBoundaryDetector.noteQueueTailAdopted()`.
+    public mutating func noteQueueTailAdopted() {
+        detector.noteQueueTailAdopted()
+    }
+
     /// #444: true once when that load was cleared or rewound before it played. Not a failed start.
     public mutating func takeSkipLoadCut() -> Bool {
         detector.takeSkipLoadCut()

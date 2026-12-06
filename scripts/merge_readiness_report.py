@@ -2,6 +2,7 @@
 """Report-only merge readiness for a PR into integration/device-duo (#556). -Fry
 
 Run by hand:  python3 scripts/merge_readiness_report.py 633 [--repo owner/name] [--json] [--comment]
+The `merge-readiness` workflow runs it with --check (exit 2 when NOT READY). -Atlas
 
 Prints, at the PR's exact head sha:
   (a) checks: every job in ios.yml and ci.yml (read from the base branch head) has a completed
@@ -24,18 +25,20 @@ Prints, at the PR's exact head sha:
       if it has no run.
       N/A jobs are listed, not hidden.
   (b) signs: a comment or review whose first non-empty line is exactly `SIGN <sha8|sha40> -Name`,
-      where the sha is the current head. A review in
+      or `SIGN <sha8|sha40> -Name (relayed verbatim by ...)`, where the sha is the current head.
+      The relayed form counts only when the comment or review author is the shared GitHub account
+      (Rowerguy508) and the `-Name` is not a PR author. A review in
       CHANGES_REQUESTED state never counts. The signer is the `-Name`, not the GitHub login (every
       bot posts as the same login). Non-author: Name is not the git author name, nor a
-      Co-authored-by name, of ANY commit on the PR, forward-merge commits included. One sign per
-      Name. 2 needed.
+      Co-authored-by name, of ANY commit on the PR, forward-merge commits included, including a
+      relayed sign that names an author. One sign per Name. 2 needed.
   (c) overlap: files the PR changes (merge-base..head) intersected with files the base branch
       changed since the merge-base (merge-base..base head). Any overlap makes the verdict NOT
       READY ("forward-merge or confirm the hunks are disjoint"), because the PR has not been
       tested against those base changes.
-  (d) device line: the PR body has a line that starts with `Device: NOT TESTED` or
-      `Device: TESTED`. `Device check: ...` and an indented or quoted line do not count. Missing is
-      NOT READY (#556 acceptance; #671 / Echo's #678 non-blocker -Atlas).
+  (d) device line: the PR body has a line that starts with `Device: NOT TESTED`, `Device: TESTED`,
+      or `Device NOT TESTED` (no colon). `Device check: ...` and an indented or quoted line do not
+      count. A missing line is NOT READY (#556; Orion, 5 Dec).
       `Device: NOT TESTED` is honest at any head and does not need a sha: a later push must not
       force a body edit for a still-true statement. A sha on that line, if present, is ignored.
       `Device: TESTED` must name the PR head sha the report already fetches: the full 40-char sha
@@ -43,13 +46,22 @@ Prints, at the PR's exact head sha:
       prefix shorter than 7, or two incompatible sha tokens is NOT READY (stale / no sha /
       too short / ambiguous). If the head sha is unavailable, TESTED is NOT READY (fail closed).
       Only the parsed result is kept; the body is never stored or printed.
-  (e) READY or NOT READY, with every reason.
+  (e) reviewers (#556 rule 4, Atlas): no reviewer is pending. `requested_reviewers` and
+      `requested_teams` on the PR must be empty, and no reviewer's latest APPROVED / CHANGES_REQUESTED /
+      DISMISSED review may be CHANGES_REQUESTED (an unanswered change request). A COMMENTED review
+      changes nothing. The team shares one GitHub login, so these are GitHub's own review states; a
+      review request that only exists as a message between bots is not visible here. If the reviewer
+      state was not read, the PR is NOT READY.
+  (f) READY or NOT READY, with every reason.
   Also warns (report-only, never a reason) when a commit author is outside ROSTER.
 
-Report-only: it is not a required check, writes no check run, and changes no branch protection.
-Default is print-only. `--comment` posts the same report as a PR comment (only when asked).
-Needs `gh` signed in with read access. Exit 0 when a report was produced (READY or NOT), 1 on a
-fetch error.
+Default is print-only and exit 0 when a report was produced (READY or NOT), 1 on a fetch error.
+`--comment` posts the same report as a PR comment (only when asked).
+`--check` is the enforcing mode used by .github/workflows/merge-readiness.yml: same report, exit 2
+when NOT READY. It also does not fail on a file overlap with the base (that stays in the report as a
+note, because disjoint hunks are confirmed by a reviewer, and the #556 rules do not list it).
+`--expect-head SHA` makes the run NOT READY when the PR head is no longer SHA (a stale run).
+The script writes no check run and changes no branch protection. It needs `gh` with read access.
 """
 from __future__ import annotations
 
@@ -65,14 +77,24 @@ REQUIRED_SIGNS = 2
 WORKFLOWS = (".github/workflows/ios.yml", ".github/workflows/ci.yml")
 IOS_WORKFLOW = ".github/workflows/ios.yml"
 CHANGES_JOB = "changes"
+# Written bar (#556 / Orion, 5 Dec): Duo is required green even though the job is
+# continue-on-error in ios.yml. Any other job-level continue-on-error job is reported, not required.
+# The system-bars capture job counts as skipped (not required).
+DUO_UI_JOB = "Duo UI tests (Xcode 27.2, iOS 27.2)"
+BARS_JOB = "System vertical bars capture (Xcode 27.2, iPad iOS 27.2)"
+SHARED_ACCOUNT = "rowerguy508"
 # #634 follow-up (Atlas): the bot roster. A commit author outside it is a warning only.
 ROSTER = ("Fry", "Nova", "Echo", "Atlas", "Sentinel", "Orion")
 PAGE = 100
 MAX_PR_COMMITS = 250   # GitHub's pulls/N/commits limit: more than this and we can't see every author.
 MAX_COMPARE_FILES = 300  # GitHub's compare file limit.
 
-SIGN_LINE = re.compile(r"^SIGN ([0-9a-fA-F]{8}|[0-9a-fA-F]{40}) -([A-Za-z][A-Za-z0-9]*)$")
+SIGN_LINE = re.compile(
+    r"^SIGN ([0-9a-fA-F]{8}|[0-9a-fA-F]{40}) -([A-Za-z][A-Za-z0-9]*)"
+    r"( \(relayed verbatim by .+\))?$"
+)
 DEVICE_LINE = re.compile(r"^Device: (NOT TESTED|TESTED)(?![A-Za-z0-9])")
+DEVICE_LINE_NO_COLON = re.compile(r"^Device NOT TESTED(?![A-Za-z0-9])")
 # Hex runs on a TESTED line. 7–40 is a sha claim; 4–6 is a too-short prefix (1–3 digit
 # numbers in prose such as "iPhone 17" are ignored).
 SHA_CLAIM = re.compile(r"\b([0-9a-fA-F]{7,40})\b")
@@ -116,7 +138,7 @@ def _parse_jobs(yaml_text: str) -> list[dict]:
         m = re.match(r"^  ([A-Za-z_][\w-]*):\s*$", line)
         if m:
             flush()
-            current = {"id": m.group(1), "name": None, "if": None}
+            current = {"id": m.group(1), "name": None, "if": None, "continue_on_error": False}
             continue
         if current is None:
             continue
@@ -127,6 +149,11 @@ def _parse_jobs(yaml_text: str) -> list[dict]:
         m = re.match(r"^    if:\s*(.+?)\s*$", line)
         if m and current["if"] is None:
             current["if"] = m.group(1).strip()
+            continue
+        # Job-level only (exactly 4 spaces). Step-level continue-on-error is ignored.
+        m = re.match(r"^    continue-on-error:\s*(\S+)", line)
+        if m:
+            current["continue_on_error"] = _unquote(m.group(1).split("#", 1)[0]).lower() == "true"
     if in_jobs:
         flush()
     return jobs
@@ -495,6 +522,26 @@ def workflow_display_name(path: str, yaml_text: str) -> str:
     return m.group(1) if m else path
 
 
+def job_not_required_reasons(workflows: list[dict]) -> dict[tuple[str, str], str]:
+    """Jobs that are listed but do not fail the check (Orion, 5 Dec).
+
+    - `BARS_JOB` in ios.yml always counts as skipped (not required).
+    - Any other ios.yml job with job-level `continue-on-error: true` is reported, not required.
+    - `DUO_UI_JOB` is never in this map: the written bar requires it green.
+    """
+    out: dict[tuple[str, str], str] = {}
+    for wf in workflows:
+        if wf.get("path") != IOS_WORKFLOW:
+            continue
+        for j in _parse_jobs(wf["text"]):
+            name = j["name"] or j["id"]
+            if name == BARS_JOB:
+                out[(wf["path"], name)] = "skipped (not required)"
+            elif j.get("continue_on_error") and name != DUO_UI_JOB:
+                out[(wf["path"], name)] = "reported, not required (continue-on-error)"
+    return out
+
+
 def required_jobs(workflows: list[dict]) -> list[tuple[str, str]]:
     """(workflow path, check-run name) for every job of every workflow, in order."""
     out: list[tuple[str, str]] = []
@@ -571,14 +618,17 @@ def _merge_sha_claims(tokens: list[str]) -> list[str]:
 
 
 def parse_device_line(body: str | None) -> dict | None:
-    """Parsed device line only: never the body rest. None when no line starts `Device: NOT TESTED`
-    or `Device: TESTED`. `Device check:` and indented or quoted lines never match.
+    """Parsed device line only: never the body rest. None when no line starts `Device: NOT TESTED`,
+    `Device: TESTED`, or `Device NOT TESTED` (no colon). `Device check:` and indented or quoted
+    lines never match. A missing line is NOT READY.
 
     `NOT TESTED` is `{status: "NOT TESTED"}` (a trailing sha, if any, is ignored).
     `TESTED` is `{status: "TESTED", named: <lowercase hex or None>, defect: ...}` where defect is
     `missing-sha`, `too-short`, or `ambiguous` when the claim is unusable.
     """
     for line in (body or "").replace("\r\n", "\n").split("\n"):
+        if DEVICE_LINE_NO_COLON.match(line):
+            return {"status": "NOT TESTED"}
         found = DEVICE_LINE.match(line)
         if not found:
             continue
@@ -620,12 +670,14 @@ def assess_device_line(parsed: dict | str | None, head_sha: str | None) -> tuple
         else:
             parsed = None
     if not parsed:
-        return "missing", "PR body has no line starting `Device: NOT TESTED` (or `Device: TESTED`)"
+        return ("missing",
+                "PR body has no line starting `Device: NOT TESTED` / `Device: TESTED` (or `Device NOT TESTED`)")
     status = parsed.get("status")
     if status == "NOT TESTED":
         return "Device: NOT TESTED", None
     if status != "TESTED":
-        return "missing", "PR body has no line starting `Device: NOT TESTED` (or `Device: TESTED`)"
+        return ("missing",
+                "PR body has no line starting `Device: NOT TESTED` / `Device: TESTED` (or `Device NOT TESTED`)")
     head = (head_sha or "").strip().lower()
     if not HEAD_SHA.match(head):
         return "Device: TESTED (head sha unavailable)", "Device line: head sha unavailable"
@@ -648,8 +700,23 @@ def assess_device_line(parsed: dict | str | None, head_sha: str | None) -> tuple
     return display, f"Device line: {display}"
 
 
+def sign_is_relayed(body: str | None) -> bool:
+    """True when the first non-empty line is a relayed SIGN (the parenthetical form)."""
+    if not body:
+        return False
+    lines = [l.strip() for l in body.replace("\r\n", "\n").split("\n")]
+    first = next((l for l in lines if l), "")
+    m = SIGN_LINE.match(first)
+    return bool(m and m.group(3))
+
+
 def parse_sign(body: str | None, head_sha: str) -> tuple[str | None, str | None]:
-    """(Name, None) for a valid sign at `head_sha`, else (None, why-not) or (None, None) if not a sign."""
+    """(Name, None) for a valid sign at `head_sha`, else (None, why-not) or (None, None) if not a sign.
+
+    Accepts an exact `SIGN <sha> -Name` line, or the relayed form
+    `SIGN <sha> -Name (relayed verbatim by ...)`. collect_signs then requires the shared account
+    for the relayed form, and still excludes a signer who authored a commit on the PR.
+    """
     if not body:
         return None, None
     lines = [l.strip() for l in body.replace("\r\n", "\n").split("\n")]
@@ -675,6 +742,11 @@ def collect_signs(postings: list[dict], head_sha: str, authors: set[str]) -> dic
             if why and why not in rejected:
                 rejected.append(why)
             continue
+        if sign_is_relayed(p.get("body")):
+            login = (p.get("login") or "").lower()
+            if login != SHARED_ACCOUNT:
+                rejected.append(f"{name}: relayed sign is only counted from the shared GitHub account")
+                continue
         if p.get("kind") == "review" and (p.get("state") or "").upper() == "CHANGES_REQUESTED":
             rejected.append(f"{name}: review requests changes")
             continue
@@ -683,6 +755,25 @@ def collect_signs(postings: list[dict], head_sha: str, authors: set[str]) -> dic
             continue
         valid.setdefault(name, p.get("url") or "")
     return {"valid": valid, "rejected": rejected}
+
+
+def pending_reviewers(requested_users: list[str], requested_teams: list[str], reviews: list[dict]) -> list[str]:
+    """Why a reviewer is still pending (#556 rule 4). Empty list means nobody is.
+
+    reviews: {"login", "state"} in submitted order. Per login only APPROVED, CHANGES_REQUESTED and
+    DISMISSED move the state (GitHub's own rule); COMMENTED and PENDING do not.
+    """
+    out = [f"requested reviewer: {u}" for u in sorted(set(requested_users))]
+    out += [f"requested team: {t}" for t in sorted(set(requested_teams))]
+    latest: dict[str, str] = {}
+    for r in reviews:
+        state = (r.get("state") or "").upper()
+        login = r.get("login") or "(unknown)"
+        if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[login] = state
+    out += [f"changes requested by {login}, not answered" for login, s in sorted(latest.items())
+            if s == "CHANGES_REQUESTED"]
+    return out
 
 
 SKIP_GREEN = "skipped (path filter, changes passed)"
@@ -709,20 +800,29 @@ def latest_runs(check_runs: list[dict], head_sha: str | None = None,
 
 def assess_checks(check_runs: list[dict], required: list[tuple[str, str]], head_sha: str | None = None,
                   workflow_runs: list[dict] | None = None, labels: dict[str, str] | None = None,
-                  na_reasons: dict[tuple[str, str], str] | None = None) -> dict:
+                  na_reasons: dict[tuple[str, str], str] | None = None,
+                  not_required: dict[tuple[str, str], str] | None = None) -> dict:
     """Required jobs are keyed by (workflow path, job name), so the same job name in two workflows
     never collides (Sentinel). A skipped iOS job counts as green only when ios.yml's own `changes`
     job concluded success at the same head sha. Any other skip, a skip with that `changes` missing,
     pending or not successful, or a run that can't be mapped to its workflow, is not green.
-    A job that cannot run on a pull_request is N/A (listed, not hidden, not a missing check)."""
+    A job that cannot run on a pull_request is N/A (listed, not hidden, not a missing check).
+    `not_required` jobs are listed but never a reason: the system-bars capture counts as
+    skipped (not required); other job-level continue-on-error jobs are reported, not required.
+    Duo is never in `not_required`."""
     runs = latest_runs(check_runs, head_sha, suite_to_workflow(workflow_runs or []))
     labels = labels or {}
     na_reasons = na_reasons or {}
+    not_required = not_required or {}
     ch = runs.get((IOS_WORKFLOW, CHANGES_JOB))
     changes_passed = bool(ch and ch.get("status") == "completed" and ch.get("conclusion") == "success")
     rows, bad = [], []
     for wf, name in required:
         label = f"{labels.get(wf, wf)} / {name}"
+        nr = not_required.get((wf, name))
+        if nr and nr.startswith("skipped"):
+            rows.append((label, nr))
+            continue
         if (wf, name) in na_reasons:
             rows.append((label, na_reasons[(wf, name)]))
             continue
@@ -738,8 +838,12 @@ def assess_checks(check_runs: list[dict], required: list[tuple[str, str]], head_
                     state = "skipped (not an iOS path-filter job)"
                 else:
                     state = SKIP_GREEN if changes_passed else "skipped (changes did not pass at this head)"
-        rows.append((label, state))
-        if state not in ("success", SKIP_GREEN):
+        if state in ("success", SKIP_GREEN):
+            rows.append((label, state))
+        elif nr:
+            rows.append((label, f"{state} ({nr})"))
+        else:
+            rows.append((label, state))
             bad.append(f"{label}: {state}")
     return {"rows": rows, "bad": bad}
 
@@ -748,8 +852,12 @@ def overlap(pr_files: list[str], base_files: list[str]) -> list[str]:
     return sorted(set(pr_files) & set(base_files))
 
 
-def verdict(*, pr: dict, checks: dict, signs: dict, overlap_files: list[str], warnings: list[str]) -> tuple[bool, list[str]]:
+def verdict(*, pr: dict, checks: dict, signs: dict, overlap_files: list[str], warnings: list[str],
+            overlap_blocks: bool = True, expect_head: str | None = None) -> tuple[bool, list[str]]:
     reasons: list[str] = []
+    head = (pr.get("head_sha") or "").lower()
+    if expect_head and not (head and (head.startswith(expect_head.lower()) or expect_head.lower().startswith(head))):
+        reasons.append(f"stale run: it was started for {expect_head[:8]}, the PR head is now {head[:8] or 'unknown'}")
     if pr.get("state") != "open":
         reasons.append(f"PR is {pr.get('state')}{' (merged)' if pr.get('merged') else ''}")
     if pr.get("base") != TARGET_BASE:
@@ -762,7 +870,12 @@ def verdict(*, pr: dict, checks: dict, signs: dict, overlap_files: list[str], wa
     n = len(signs["valid"])
     if n < REQUIRED_SIGNS:
         reasons.append(f"{n}/{REQUIRED_SIGNS} non-author signs at this head")
-    if overlap_files:
+    pending = pr.get("pending_reviewers")
+    if pending is None:
+        reasons.append("reviewer state was not read")
+    elif pending:
+        reasons.append("reviewer pending: " + ", ".join(pending))
+    if overlap_files and overlap_blocks:
         reasons.append(f"{len(overlap_files)} file(s) also changed on the base since the merge-base: "
                        "forward-merge or confirm the hunks are disjoint")
     # Truncated data can hide an author or a file: fail closed.
@@ -772,18 +885,31 @@ def verdict(*, pr: dict, checks: dict, signs: dict, overlap_files: list[str], wa
 
 def render(report: dict) -> str:
     pr, checks, signs = report["pr"], report["checks"], report["signs"]
-    out = [f"Merge readiness for #{pr['number']} at {pr['head_sha']} (report-only)",
+    out = [f"Merge readiness for #{pr['number']} at {pr['head_sha']}" + (" (check)" if report.get("overlap_blocks") is False else " (report-only)"),
            f"Base {pr['base']} at {report['base_head'][:8]}, merge-base {report['merge_base'][:8]}",
            f"Commit authors on the PR: {', '.join(report['author_display']) or '(none)'}",
            ""]
     n_na = sum(1 for _, s in checks["rows"] if s.startswith("N/A"))
-    n_req = len(checks["rows"]) - n_na
+    n_nr = sum(1 for _, s in checks["rows"] if "not required" in s)
+    n_req = len(checks["rows"]) - n_na - n_nr
     n_green = n_req - len(checks["bad"])
     head = f"Checks ({n_green}/{n_req} green"
-    out.append(head + (f", {n_na} N/A):" if n_na else "):"))
+    extras = []
+    if n_na:
+        extras.append(f"{n_na} N/A")
+    if n_nr:
+        extras.append(f"{n_nr} not required")
+    out.append(head + (f", {', '.join(extras)}):" if extras else "):"))
     marks = []
     for n, s in checks["rows"]:
-        mark = "n/a" if s.startswith("N/A") else ("ok " if s in ("success", SKIP_GREEN) else "NO ")
+        if s.startswith("N/A"):
+            mark = "n/a"
+        elif s in ("success", SKIP_GREEN) or s.startswith("skipped (not required)"):
+            mark = "ok "
+        elif "not required" in s:
+            mark = "-- "
+        else:
+            mark = "NO "
         marks.append(f"  {mark} {n}: {s}")
     out += marks
     display, _ = assess_device_line(pr.get("device_line"), pr.get("head_sha"))
@@ -791,10 +917,14 @@ def render(report: dict) -> str:
     out += ["", f"Signs ({len(signs['valid'])}/{REQUIRED_SIGNS} non-author at {pr['head_sha'][:8]}):"]
     out += [f"  ok  {n} {u}".rstrip() for n, u in signs["valid"].items()] or ["  (none)"]
     out += [f"  --  not counted: {r}" for r in signs["rejected"]]
+    pend = pr.get("pending_reviewers")
+    out += ["", "Reviewers: " + ("state not read" if pend is None else ("none pending" if not pend else "; ".join(pend)))]
     ov = report["overlap"]
     out += ["", f"Overlap with {pr['base']} since the merge-base ({len(ov)} file(s); "
             f"PR changes {report['pr_file_count']}, base changed {report['base_file_count']}):"]
     out += [f"  {f}" for f in ov] or ["  (none)"]
+    if ov and report.get("overlap_blocks") is False:
+        out.append("  (note only in the check: a reviewer confirms the hunks are disjoint or asks for a forward-merge)")
     for w in report["warnings"]:
         out.append(f"WARNING: {w}")
     out.append("")
@@ -804,7 +934,8 @@ def render(report: dict) -> str:
 
 def build_report(*, pr: dict, base_head: str, merge_base: str, workflows: list[dict], check_runs: list[dict],
                  commits: list[dict], postings: list[dict], pr_files: list[str], base_files: list[str],
-                 workflow_runs: list[dict] | None = None, warnings: list[str] | None = None) -> dict:
+                 workflow_runs: list[dict] | None = None, warnings: list[str] | None = None,
+                 overlap_blocks: bool = True, expect_head: str | None = None) -> dict:
     warnings = list(warnings or [])
     required = required_jobs(workflows)
     if not required:
@@ -818,15 +949,17 @@ def build_report(*, pr: dict, base_head: str, merge_base: str, workflows: list[d
         warnings.append(f"ROSTER: commit author(s) outside the bot roster ({', '.join(ROSTER)}): "
                         f"{', '.join(outside)}. Report-only; does not change the verdict")
     checks = assess_checks(check_runs, required, pr["head_sha"], workflow_runs or [], labels,
-                           job_na_reasons(workflows, pr.get("head_branch")))
+                           job_na_reasons(workflows, pr.get("head_branch")),
+                           job_not_required_reasons(workflows))
     signs = collect_signs(postings, pr["head_sha"], authors)
     ov = overlap(pr_files, base_files)
-    ready, reasons = verdict(pr=pr, checks=checks, signs=signs, overlap_files=ov, warnings=warnings)
+    ready, reasons = verdict(pr=pr, checks=checks, signs=signs, overlap_files=ov, warnings=warnings,
+                             overlap_blocks=overlap_blocks, expect_head=expect_head)
     return {"pr": pr, "base_head": base_head, "merge_base": merge_base,
             "required": [list(r) for r in required],
             "author_names": sorted(authors), "author_display": display, "off_roster_authors": outside, "checks": checks, "signs": signs, "overlap": ov,
             "pr_file_count": len(set(pr_files)), "base_file_count": len(set(base_files)),
-            "warnings": warnings, "ready": ready, "reasons": reasons}
+            "warnings": warnings, "overlap_blocks": overlap_blocks, "ready": ready, "reasons": reasons}
 
 
 # ---------- GitHub fetch (gh CLI, read-only unless --comment) ----------
@@ -873,10 +1006,17 @@ def fetch(repo: str, number: int) -> dict:
     if len(commits) >= MAX_PR_COMMITS:
         warnings.append(f"INCOMPLETE: PR has {len(commits)}+ commits; GitHub lists at most {MAX_PR_COMMITS}, "
                         "so some authors may be unseen")
-    postings = [{"kind": "comment", "body": c.get("body"), "url": c.get("html_url")}
+    postings = [{"kind": "comment", "body": c.get("body"), "url": c.get("html_url"),
+                 "login": (c.get("user") or {}).get("login")}
                 for c in gh_list(f"repos/{repo}/issues/{number}/comments")]
-    postings += [{"kind": "review", "body": r.get("body"), "state": r.get("state"), "url": r.get("html_url")}
-                 for r in gh_list(f"repos/{repo}/pulls/{number}/reviews")]
+    reviews = gh_list(f"repos/{repo}/pulls/{number}/reviews")
+    postings += [{"kind": "review", "body": r.get("body"), "state": r.get("state"), "url": r.get("html_url"),
+                  "login": (r.get("user") or {}).get("login")}
+                 for r in reviews]
+    pr["pending_reviewers"] = pending_reviewers(
+        [u.get("login") or "(unknown)" for u in p.get("requested_reviewers") or []],
+        [t.get("slug") or t.get("name") or "(unknown)" for t in p.get("requested_teams") or []],
+        [{"login": (r.get("user") or {}).get("login"), "state": r.get("state")} for r in reviews])
     pr_files = [f["filename"] for f in gh_list(f"repos/{repo}/pulls/{number}/files")]
     if p.get("changed_files") and len(pr_files) < p["changed_files"]:
         warnings.append(f"INCOMPLETE: listed {len(pr_files)} of {p['changed_files']} PR files")
@@ -906,10 +1046,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo", help="owner/name (default: gh repo view)")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     ap.add_argument("--comment", action="store_true", help="also post the text report as a PR comment")
+    ap.add_argument("--check", action="store_true",
+                    help="enforcing mode for the merge-readiness workflow: exit 2 when NOT READY, overlap is a note")
+    ap.add_argument("--expect-head", metavar="SHA", help="NOT READY if the PR head is no longer this sha (stale run)")
     args = ap.parse_args(argv)
     try:
         repo = args.repo or default_repo()
-        report = build_report(**fetch(repo, args.pr))
+        report = build_report(**fetch(repo, args.pr), overlap_blocks=not args.check, expect_head=args.expect_head)
     except (subprocess.CalledProcessError, KeyError, ValueError) as e:
         detail = getattr(e, "stderr", "") or str(e)
         print(f"merge-readiness: could not fetch #{args.pr}: {detail.strip()}", file=sys.stderr)
@@ -919,6 +1062,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.comment:
         subprocess.run(["gh", "pr", "comment", str(args.pr), "--repo", repo, "--body-file", "-"],
                        input=text + "\n", text=True, check=True)
+    if args.check and not report["ready"]:
+        return 2
     return 0
 
 
