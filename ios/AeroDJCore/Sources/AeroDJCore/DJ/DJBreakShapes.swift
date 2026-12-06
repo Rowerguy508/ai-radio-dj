@@ -13,7 +13,9 @@ import Foundation
 //     greeting.
 //   - Cross-pool anti-repeat: a template used in the last `recentBreakWindow` breaks is not
 //     picked again while another fits; an opener never starts with the previous break's opener
-//     word; at most one line starting "Here's" in any `hereWindow` consecutive breaks.
+//     word; at most one line starting "Here's" in any `hereWindow` consecutive breaks; and at most
+//     one line carrying a capped catchphrase ("seguimos", "mi gente"; `cappedPhrases`) in any
+//     `cappedPhraseWindow` consecutive breaks (#680 line memory).
 //   - Every ordinary break fits `DJCadence.maxOrdinaryBreakSeconds` (12 s, closing line and the
 //     0.3 s pause before it included; the station's cadence, as classic breaks) and the main
 //     segment cap, at the word-rate estimate, with at most `maxCuesPerBreak` (4) cues, which is
@@ -220,6 +222,19 @@ public struct RecentSpokenTemplates: Sendable {
     /// Sentences this long or longer count as phrases: "Glad you're here." inside
     /// "{station}. Glad you're here." and "Still up? Glad you're here." is the same phrase.
     public static let minPhraseWords = 3
+    /// #680 line memory (-Echo): a catchphrase that is fine once and grating twice. At most one
+    /// line carrying a `cappedPhrases` entry may air in any `cappedPhraseWindow` consecutive
+    /// breaks, so two "Seguimos" lines are at least 4 breaks (a dozen or so songs) apart.
+    /// Why 4: 3 (`hereWindow`'s value) still lets a catchphrase open a third of all breaks, about
+    /// what the 7 "Seguimos" lines in 22 produced before the cap; 4 holds it to a quarter at most
+    /// and is the widest the leanest Spanglish bank carries (3 plain closings next to 4 capped
+    /// ones, so the 3 breaks between two capped lines each get a plain line without repeating
+    /// one inside two breaks). Wider would starve that bank and push it onto the fallback.
+    /// A pool with nothing uncapped left airs its least recently aired line (`breaksSinceAired`).
+    public static let cappedPhraseWindow = 4
+    /// Whole words or word runs, lowercase. Matched anywhere in a line's template (never in what
+    /// a song title fills in), so "¡Dale! Seguimos con..." counts the same as "Seguimos con...".
+    public static let cappedPhrases: [String] = ["seguimos", "mi gente"]
     private var history: [Aired] = []
 
     public init(window: Int, hereWindow: Int) {
@@ -241,6 +256,21 @@ public struct RecentSpokenTemplates: Sendable {
     static func phrases(_ text: String) -> Set<String> {
         Set(text.split(whereSeparator: { ".!?…".contains($0) }).map { textKey(String($0)) }
             .filter { $0.split(separator: " ").count >= minPhraseWords })
+    }
+
+    /// The `cappedPhrases` a template carries. Punctuation is ignored; whole words only.
+    static func cappedKeys(_ template: String) -> Set<String> {
+        let words = template.lowercased().split(whereSeparator: { !($0.isLetter || $0.isNumber) }).joined(separator: " ")
+        let padded = " \(words) "
+        return Set(cappedPhrases.filter { padded.contains(" \($0) ") })
+    }
+
+    /// Breaks since `template` last aired (0 = the previous break), or `Int.max` if it is not in
+    /// the history. The ranking behind the least-recently-used fallback.
+    func breaksSinceAired(_ template: String) -> Int {
+        let key = Self.key(template)
+        guard let at = history.lastIndex(where: { $0.entries.contains { $0.key == key } }) else { return Int.max }
+        return history.count - 1 - at
     }
 
     static func firstWord(_ template: String) -> String {
@@ -283,7 +313,23 @@ public struct RecentSpokenTemplates: Sendable {
             let recent = history.suffix((hereWindow ?? self.hereWindow) - 1).flatMap { $0.entries.map(\.key) } + sameBreak
             if recent.contains(where: Self.startsWithHere) { return true }
         }
-        return false
+        return capRejects(template, sameBreak: sameBreak)
+    }
+
+    /// True when `template` carries a capped phrase that already aired in the last
+    /// `cappedPhraseWindow - 1` breaks or sits in `sameBreak` (#680).
+    public func capRejects(_ template: String, sameBreak: [String]) -> Bool {
+        let capped = Self.cappedKeys(template)
+        guard !capped.isEmpty else { return false }
+        let recent = history.suffix(Self.cappedPhraseWindow - 1).flatMap { $0.entries.map(\.key) } + sameBreak
+        return recent.contains(where: { !Self.cappedKeys($0).isDisjoint(with: capped) })
+    }
+
+    /// The fallback for a pool that carries capped phrases (#680): when every line is rejected by
+    /// the strict tiers, pick the line aired longest ago (never aired first) rather than a random
+    /// one. Other pools are unaffected (`applies` is false for them).
+    func leastRecentFallback() -> TemplatePool.LeastRecentFallback {
+        .init(applies: { !Self.cappedKeys($0).isEmpty }, age: { self.breaksSinceAired($0) })
     }
 
     /// Records one aired break, opener first. `texts` (same order) are the spoken lines; when
@@ -371,17 +417,38 @@ public struct DJBriefingExtraLines: Equatable, Sendable {
 }
 
 extension TemplatePool {
+    /// #680 (-Echo): `applies` marks templates whose pool takes the least-recently-used fallback;
+    /// `age` is breaks since a template aired (`Int.max`: never).
+    struct LeastRecentFallback {
+        var applies: (String) -> Bool
+        var age: (String) -> Int
+    }
+
     /// Like `next(filling:using:)`, but tries `tiers` strictest first: the first tier that leaves
     /// any usable template is the candidate set; if every tier rejects everything it relaxes to
     /// the plain pick rather than go silent. Returns the template too, for cross-pool memory.
+    /// `lru` (#680): when the pool has capped phrases and the first `strictTiers` tiers all reject
+    /// everything, the pick is the least recently aired of the surviving candidates, not a random
+    /// one. Ties (several never aired) are broken by the seeded stream, so a seed still decides.
     public mutating func next(filling values: [String: String], avoiding tiers: [(String) -> Bool],
                               using rng: inout SeededGenerator) -> (template: String, text: String)? {
+        next(filling: values, avoiding: tiers, strictTiers: tiers.count, lru: nil, using: &rng)
+    }
+
+    mutating func next(filling values: [String: String], avoiding tiers: [(String) -> Bool],
+                       strictTiers: Int, lru: LeastRecentFallback?,
+                       using rng: inout SeededGenerator) -> (template: String, text: String)? {
         let usable = templates.indices.filter { Self.fill(templates[$0], values) != nil }
         guard !usable.isEmpty else { return nil }
         var candidates = usable
-        for avoid in tiers {
+        var reached = tiers.count
+        for (tier, avoid) in tiers.enumerated() {
             let preferred = usable.filter { !avoid(templates[$0]) }
-            if !preferred.isEmpty { candidates = preferred; break }
+            if !preferred.isEmpty { candidates = preferred; reached = tier; break }
+        }
+        if let lru, reached >= strictTiers, usable.contains(where: { lru.applies(templates[$0]) }) {
+            let oldest = candidates.map { lru.age(templates[$0]) }.max() ?? 0
+            candidates = candidates.filter { lru.age(templates[$0]) == oldest }
         }
         guard let pick = pickIndex(from: candidates, usable: usable, using: &rng),
               let text = Self.fill(templates[pick], values) else { return nil }
