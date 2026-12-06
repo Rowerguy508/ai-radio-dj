@@ -60,7 +60,7 @@ public struct BundledClipManifest: Codable, Equatable, Sendable {
     /// Model and settings the proxy renders with today (services/aerodj-tts/src/handler.ts:
     /// `DEFAULT_MODEL_ID`, `VOICE_SETTINGS`). A manifest rendered with anything else never plays.
     /// Bump this whenever the proxy's model or settings change.
-    public static let currentRenderSettingsVersion = "eleven_flash_v2_5;stability=0.40;similarity=0.75;speed=1.0"
+    public static let currentRenderSettingsVersion = "eleven_flash_v2_5;stability=0.32;similarity=0.75;speed=1.03"
 
     private enum CodingKeys: String, CodingKey { case voiceID, renderSettingsVersion, entries }
 
