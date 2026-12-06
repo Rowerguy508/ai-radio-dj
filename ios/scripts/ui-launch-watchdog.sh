@@ -55,6 +55,23 @@
 # copier failed, including this script's own `open ... or exit 1`) and
 # status over 128 (signalled) fail closed. Sentinel's #752 nit on 3199f5c7.
 #
+# The command is started in its own process group, and both the lost-copier
+# and fail-fast kill paths signal that group (TERM, then KILL after
+# KILL_WAIT), not just cmd_pid and `pkill -P` (direct children only).
+# After xcodebuild is killed, a grandchild such as xctest is reparented
+# and `pkill -P` can no longer see it; it can keep the log fifo open and
+# hang the watchdog. A `ps -o pid=,ppid=` tree walk from cmd_pid has the
+# same gap once reparenting happens, and can miss forks that appear
+# between snapshot and kill. killpg reaches already-reparented members
+# and later forks that stayed in the group. A process that calls
+# setpgrp/setsid itself can leave the group; xctest does not. The
+# watchdog, log copier, and monitor stay in the shell's group and are
+# never the target of that kill. bash 3.2 may have no job control, so
+# this does not use `set -m`. Instead the child runs perl
+# POSIX::setpgid / setpgrp and then exec (same pid, works on Linux and
+# macOS). setpgrp failure exits 255 before exec. Nova's #752 nit on
+# 3199f5c7.
+#
 #   ui-launch-watchdog.sh --udid UDID [--state-file FILE] -- command...
 #
 # Variables (environment; the Duo step sets them):
@@ -120,7 +137,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-trap 'if [[ -n $cmd_pid ]]; then kill -TERM "$cmd_pid" 2>/dev/null; fi; exit 143' INT TERM
+trap 'if [[ -n $cmd_pid ]]; then stop_command_tree; fi; exit 143' INT TERM
 
 now() { date +%s; }
 
@@ -135,6 +152,39 @@ cmd_alive() {
   return 0
 }
 
+# TERM, then KILL after KILL_WAIT, every process in the command's group.
+# Never signals the watchdog's own group. KILL is sent even if cmd_pid
+# has already exited, because an orphaned grandchild may still be running
+# and holding the log fifo open.
+stop_command_tree() {
+  [[ -n $cmd_pid ]] || return 0
+  local pgid self_pgid
+  self_pgid=$(ps -o pgid= -p $$ 2>/dev/null | awk '{print $1; exit}')
+  pgid=$(ps -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
+  # The command was the group leader (setpgrp, then exec). If it has
+  # already exited, the pgid is still that pid for any leftover members.
+  if [[ -z $pgid ]]; then
+    pgid=$cmd_pid
+  fi
+  case $pgid in
+    ''|0|"$self_pgid"|"$$")
+      # Defensive: setpgrp failure exits 255 before exec, so a live
+      # command should not share the watchdog's group.
+      if cmd_alive; then
+        kill -TERM "$cmd_pid" 2>/dev/null
+        sleep "$KILL_WAIT"
+        if cmd_alive; then
+          kill -KILL "$cmd_pid" 2>/dev/null
+        fi
+      fi
+      return 0
+      ;;
+  esac
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  sleep "$KILL_WAIT"
+  kill -KILL -- "-$pgid" 2>/dev/null || true
+}
+
 # The log copier is gone and no recover is in flight: stop the command
 # ourselves. SIGPIPE cannot be trusted (it may still be ignored).
 stop_lost_logger() {
@@ -143,14 +193,8 @@ stop_lost_logger() {
   if [[ -p $work/out ]]; then
     perl -e 'alarm 2; sysopen(F, $ARGV[0], 0) or exit 0; sleep 2' "$work/out" &
   fi
-  if cmd_alive; then
-    pkill -TERM -P "$cmd_pid" 2>/dev/null
-    kill -TERM "$cmd_pid" 2>/dev/null
-    sleep "$KILL_WAIT"
-    if cmd_alive; then
-      pkill -KILL -P "$cmd_pid" 2>/dev/null
-      kill -KILL "$cmd_pid" 2>/dev/null
-    fi
+  if cmd_alive || [[ -n $cmd_pid ]]; then
+    stop_command_tree
   fi
 }
 
@@ -191,11 +235,8 @@ fail_fast() {
   # fired; killing a dead pid must not turn that 65 into 124.
   if cmd_alive; then
     : > "$work/failfast_stopped"
-    pkill -TERM -P "$cmd_pid" 2>/dev/null
-    kill -TERM "$cmd_pid" 2>/dev/null
-    sleep "$KILL_WAIT"
-    pkill -KILL -P "$cmd_pid" 2>/dev/null
-    kill -KILL "$cmd_pid" 2>/dev/null
+    # Group kill, not pkill -P: a grandchild can outlive cmd_pid.
+    stop_command_tree
   fi
 }
 
@@ -289,8 +330,9 @@ monitor() {
 # may fully buffer when stdout is a pipe (the tests' command substitution,
 # or a piped CI log), so last_step would still show Launch after a recovered
 # command had already printed Tear Down and exited 65. A named pipe also
-# makes cmd_pid the command itself under bash 3.2, not a process-substitution
-# wrapper. Open the reader first so the command's open-for-write does not hang.
+# makes the command's pid (after the setpgrp exec) the process that opened
+# the fifo, not a process-substitution wrapper, under bash 3.2. Open the
+# reader first so the command's open-for-write does not hang.
 mkfifo "$work/out"
 perl -e '
   my $log = $ARGV[0];
@@ -305,9 +347,15 @@ perl -e '
   exit 0;
 ' "$wlog" < "$work/out" &
 log_pid=$!
-# cmd_pid is the command itself (no wrapper subshell). Do not try to
-# restore SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
-"$@" > "$work/out" 2>&1 &
+# cmd_pid is the command itself: perl setpgrp/setpgid then exec, so the
+# pid does not change and there is no wrapper subshell. The new process
+# group is the command's pid, not the watchdog's. Do not try to restore
+# SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
+perl -e '
+  eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255;
+  exec @ARGV;
+  exit 127;
+' -- "$@" > "$work/out" 2>&1 &
 cmd_pid=$!
 monitor &
 monitor_pid=$!

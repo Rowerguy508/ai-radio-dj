@@ -27,6 +27,8 @@ fail() {
   dump_captured cop0 "${cop0:-}"
   dump_captured inf "${inf:-}"
   dump_captured c65 "${c65:-}"
+  dump_captured gccop "${gccop:-}"
+  dump_captured gcff "${gcff:-}"
   exit 1
 }
 
@@ -466,6 +468,154 @@ set -e
 [[ $c65 == *'::error::ui-launch-watchdog: command log was lost'* ]] \
   || fail "copier exit 1 + command 65 printed no ::error::"
 [[ $c65 == *keep-65* ]] || fail "copier exit 1 + command 65 swallowed output"
+
+# A leftover grandchild (e.g. xctest) that ignores TERM and keeps writing
+# must not survive copier-death or fail-fast (Nova's #752 nit on 3199f5c7).
+# `pkill -P` would miss it once it is reparented; the process-group kill
+# must still reap it so it cannot hold the log fifo open.
+pid_gone() {
+  local pid=$1
+  [[ -n $pid ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 0
+  case $(ps -o state= -p "$pid" 2>/dev/null) in
+    *Z*) return 0 ;;
+  esac
+  return 1
+}
+reap_gc() {
+  local pid=$1
+  [[ -n $pid ]] || return 0
+  pid_gone "$pid" && return 0
+  kill -KILL "$pid" 2>/dev/null || true
+}
+assert_gc_gone() {
+  local label=$1 pid=$2
+  if [[ -z $pid ]]; then
+    fail "$label: grandchild pid file was empty (grandchild never started)"
+  fi
+  if ! pid_gone "$pid"; then
+    reap_gc "$pid"
+    fail "$label: grandchild $pid still running after the watchdog returned"
+  fi
+}
+trap 'for f in "$tmp/gc-cop.pid" "$tmp/gc-ff.pid"; do
+  [[ -s $f ]] && kill -KILL "$(tr -d " \n" < "$f")" 2>/dev/null || true
+done
+rm -rf "$tmp"' EXIT
+
+cat > "$tmp/gc-writer.sh" << 'EOF'
+#!/usr/bin/env bash
+set -u
+gcfile=$1
+mode=${2:-write}
+# Mid-process forks the grandchild and exits, so the grandchild is
+# reparented (ppid is not the command) but stays in the command's
+# process group. It ignores TERM and keeps writing to stdout.
+perl -e '
+  my $pidfile = $ARGV[0];
+  defined(my $mid = fork) or exit 1;
+  if ($mid == 0) {
+    defined(my $gc = fork) or exit 1;
+    if ($gc == 0) {
+      $SIG{TERM} = "IGNORE";
+      if (open my $f, ">", $pidfile) { print $f "$$\n"; close $f; }
+      select STDOUT; $| = 1;
+      while (1) { print "grandchild-write\n"; select(undef, undef, undef, 0.05); }
+    }
+    exit 0;
+  }
+  waitpid $mid, 0;
+' "$gcfile"
+# Do not enter the parent loop until the grandchild is up, so the
+# watchdog cannot finish before the pid file exists.
+i=0
+while [[ ! -s $gcfile && $i -lt 100 ]]; do
+  sleep 0.02
+  i=$((i + 1))
+done
+[[ -s $gcfile ]] || exit 2
+if [[ $mode == stuck ]]; then
+  echo "Test Case '-[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement]' started."
+  echo "    t =     0.19s     Launch com.aerodj.app"
+  while :; do sleep 0.1; done
+else
+  while :; do echo parent-write; sleep 0.05; done
+fi
+EOF
+chmod +x "$tmp/gc-writer.sh"
+
+# Copier-death path: kill the copier, then the group, including the
+# reparented grandchild. Bound the invocation so a hang cannot stall
+# the suite. Test KILL_WAIT stays 0 (KILL follows TERM immediately).
+rm -f "$tmp/gc-cop.pid"
+set +e
+gccop_start=$(date +%s)
+gccop=$(perl -e 'alarm 10; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/gc-writer.sh" "$tmp/gc-cop.pid" write)
+gccop_code=$?
+gccop_elapsed=$(( $(date +%s) - gccop_start ))
+set -e
+gc_cop_pid=$(tr -d ' \n' < "$tmp/gc-cop.pid" 2>/dev/null || true)
+if [[ $gccop_elapsed -ge 8 ]]; then
+  reap_gc "$gc_cop_pid"
+  fail "copier-death grandchild hung ${gccop_elapsed}s after the copier died"
+fi
+if [[ $gccop_code -eq 0 ]]; then
+  reap_gc "$gc_cop_pid"
+  fail "copier-death grandchild exited 0 after a dead copier"
+fi
+if [[ $gccop != *'::error::ui-launch-watchdog: command log was lost'* ]]; then
+  reap_gc "$gc_cop_pid"
+  fail "copier-death grandchild printed no ::error::"
+fi
+assert_gc_gone "copier-death" "$gc_cop_pid"
+
+# Fail-fast path: recoveries already used, stuck Launch, grandchild
+# ignores TERM and keeps writing. Expect exit 124 and a dead grandchild.
+rm -f "$tmp/gc-ff.pid"
+echo 1 > "$tmp/state-gc-ff"
+set +e
+gcff_start=$(date +%s)
+gcff=$(perl -e 'alarm 15; exec @ARGV' env PATH="$PATH" \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-gc-ff" -- \
+  "$tmp/gc-writer.sh" "$tmp/gc-ff.pid" stuck)
+gcff_code=$?
+gcff_elapsed=$(( $(date +%s) - gcff_start ))
+set -e
+gc_ff_pid=$(tr -d ' \n' < "$tmp/gc-ff.pid" 2>/dev/null || true)
+if [[ $gcff_elapsed -ge 12 ]]; then
+  reap_gc "$gc_ff_pid"
+  fail "fail-fast grandchild hung ${gcff_elapsed}s"
+fi
+if [[ $gcff_code -ne 124 ]]; then
+  reap_gc "$gc_ff_pid"
+  fail "fail-fast grandchild exited $gcff_code, want 124"
+fi
+if [[ $gcff != *'::error::Duo UI launch watchdog: launch stuck'* ]]; then
+  reap_gc "$gc_ff_pid"
+  fail "fail-fast grandchild printed no stuck ::error::"
+fi
+if [[ $gcff != *AERODJ-LAUNCH-WATCHDOG-FAILFAST* ]]; then
+  reap_gc "$gc_ff_pid"
+  fail "fail-fast grandchild printed no FAILFAST marker"
+fi
+assert_gc_gone "fail-fast" "$gc_ff_pid"
 
 # A lost command status must fail closed, not become a green run (Sentinel
 # on #752 at dae298be). The hook only corrupts the status file after the
