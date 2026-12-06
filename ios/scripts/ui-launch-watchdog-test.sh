@@ -51,7 +51,11 @@ export DUO_LAUNCH_HANG_SECONDS=2
 export DUO_LAUNCH_KILL_GRACE_SECONDS=3
 export DUO_LAUNCH_MAX_RECOVERIES=1
 export DUO_LAUNCH_POLL_SECONDS=0.1
-export DUO_LAUNCH_DIAG_SECONDS=1
+# DIAG stays 20, the production default. 1 s SIGALRM'd simctl spawn on a
+# slow runner before the fake wrote the launchctl line (iOS run 47663868550,
+# Duo UI job 146127380177: recovered hang still exited 65, the diag line was
+# absent). A fast spawn still returns immediately; the bound is only a cap.
+export DUO_LAUNCH_DIAG_SECONDS=20
 export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=1
 export DUO_LAUNCH_KILL_WAIT_SECONDS=0
 # Default: the override points at the same fake the PATH wrappers exec.
@@ -102,9 +106,24 @@ cat > "$tmp/fake-simctl" << 'EOF2'
 #   shutdown <udid>              — fail-fast (no-op here)
 echo "$*" >> "$SIM_CALLS"
 case $1 in
-  terminate) if [[ ${FAKE_UNBLOCK:-1} == 1 ]]; then : > "$KILLED"; fi ;;
+  terminate)
+    if [[ ${FAKE_UNBLOCK:-1} == 1 ]]; then : > "$KILLED"; fi
+    # Optional: do not return until the command has recorded the post-kill
+    # step, so a grace check cannot run before that line exists.
+    if [[ -n ${FAKE_TERMINATE_HOLD:-} ]]; then
+      i=0
+      while [[ ! -e $FAKE_TERMINATE_HOLD && $i -lt 400 ]]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+    ;;
   spawn)
     # Same line whether called as fake-simctl or `xcrun simctl spawn … launchctl`.
+    # FAKE_SPAWN_DELAY holds the line back so a too-small diag alarm is visible.
+    if [[ -n ${FAKE_SPAWN_DELAY:-} && ${FAKE_SPAWN_DELAY} != 0 ]]; then
+      sleep "$FAKE_SPAWN_DELAY"
+    fi
     echo "UIKitApplication:com.aerodj.app[0x1c2d][rb-legacy]	4321	-"
     ;;
   shutdown) ;;
@@ -190,6 +209,9 @@ case $mode in
     while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     [[ -e $KILLED ]] || exit 99
     echo "    t =     4.00s         Setting up automation session"
+    if [[ -n ${FAKE_TERMINATE_HOLD:-} ]]; then
+      : > "$FAKE_TERMINATE_HOLD"
+    fi
     i=0
     while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     exit 0 ;;
@@ -221,6 +243,8 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
     FAKE_AFTER_KILL_SLEEP="${FAKE_AFTER_KILL_SLEEP:-}" \
+    FAKE_SPAWN_DELAY="${FAKE_SPAWN_DELAY:-}" \
+    FAKE_TERMINATE_HOLD="${FAKE_TERMINATE_HOLD:-}" \
     DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
@@ -251,6 +275,16 @@ run_wd hang --state-file "$tmp/state"
 [[ $(cat "$tmp/state") -eq 1 ]] || fail "recovery was not counted in the state file"
 [[ $out != *'::error::'* ]] || fail "recovered hang printed ::error::"
 printf '%s\n' "$out" > "$tmp/hang.log"
+
+# 3a. A spawn slower than the old 1 s diag alarm must still print the line.
+# Run 47663868550: the alarm killed spawn, terminate still wrote KILLED, and
+# the recovered command exited 65 with no diag line. 2 s is inside the 20 s cap.
+FAKE_SPAWN_DELAY=2
+run_wd hang --state-file "$tmp/state-slowspawn"
+unset FAKE_SPAWN_DELAY
+[[ $code -eq 65 ]] || fail "slow spawn recovered hang exited $code, want 65"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG diag launchctl: UIKitApplication:com.aerodj.app'* ]] || fail "slow spawn dropped the launchctl diag line: $out"
+[[ $out != *'::error::'* ]] || fail "slow spawn printed ::error::"
 
 # 3d. A wall-clock jump longer than GRACE, while the recovered command is still
 # in Launch, must not become fail-fast 124. Run 47621115808 job 145992600560:
@@ -313,10 +347,13 @@ DUO_LAUNCH_KILL_WAIT_SECONDS=0
 # past GRACE. Pre-#758 fail-fasted on cmd_alive alone. The #758 grace check
 # skipped fail-fast once last_step was not Launch. A 4 s clock jump crosses
 # GRACE (3) on the next poll, before the step-change path can clear
-# killed_at, and stays under the 5 s stall slide.
+# killed_at, and stays under the 5 s stall slide. Terminate waits until the
+# new step is in the log, so the jump cannot fail-fast before that line.
+rm -f "$tmp/postkill-step"
+FAKE_TERMINATE_HOLD=$tmp/postkill-step
 DUO_LAUNCH_CLOCK_JUMP_SECONDS=4
 run_wd postkill --state-file "$tmp/state-postkill"
-unset DUO_LAUNCH_CLOCK_JUMP_SECONDS
+unset FAKE_TERMINATE_HOLD DUO_LAUNCH_CLOCK_JUMP_SECONDS
 [[ $code -eq 124 ]] || fail "post-kill hang after Launch exited $code, want 124"
 [[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "post-kill hang printed no FAILFAST"
 [[ $out == *'Setting up automation session'* ]] || fail "post-kill hang never left Launch"
