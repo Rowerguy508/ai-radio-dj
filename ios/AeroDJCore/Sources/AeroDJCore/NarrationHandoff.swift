@@ -42,11 +42,16 @@ public struct NarrationCue: Identifiable, Codable, Equatable, Sendable {
     /// #200 (-Echo): when the provider fact behind this line stops being true (weather, news).
     /// `DJBreakPreparer.takeBreak` drops a line at or past it, never airs it late. Nil: no expiry.
     public var expiresAt: Date?
+    /// The DJ personality whose phrase bank wrote this line (`DJScriptWriter`), or nil when the
+    /// line came from anywhere else (a hosted Latin bank, a station intro, a fact line). It is the
+    /// tone half of a bundled clip's key (`BundledClipResolver`): nil never resolves a bundled clip.
+    public var presenterTone: DJPersonality?
 
     public init(id: UUID, order: Int, group: Int, kind: BriefingScriptSegment.Kind, text: String,
                 estimatedSeconds: Int, maxSeconds: Int, sourceItemID: UUID?, source: ContextSourceKind?,
                 provenance: String?, renderedSeconds: Double? = nil, voiceID: String? = nil,
-                providerID: String? = nil, audioCacheKey: String? = nil, expiresAt: Date? = nil) {
+                providerID: String? = nil, audioCacheKey: String? = nil, expiresAt: Date? = nil,
+                presenterTone: DJPersonality? = nil) {
         self.id = id
         self.order = order
         self.group = group
@@ -62,6 +67,7 @@ public struct NarrationCue: Identifiable, Codable, Equatable, Sendable {
         self.providerID = providerID
         self.audioCacheKey = audioCacheKey
         self.expiresAt = expiresAt
+        self.presenterTone = presenterTone
     }
 
     /// Seconds the scheduler should plan with: measured when rendered, else estimated.

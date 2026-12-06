@@ -320,6 +320,8 @@ public struct DJScriptWriter: Sendable {
     public var stationName: String
     /// The phrase bank. Swapping it changes the words, never the engine. Set with `setTone`.
     public private(set) var tone: EditorialTone
+    /// `tone`'s personality (nil for a bank that is none of them), stamped on every cue for bundled-clip lookup.
+    private var presenterTone: DJPersonality?
     /// Talk/silence rolls only, so phrasing changes never move where breaks fall.
     private var rng: SeededGenerator
     /// Chooses the break shape.
@@ -394,6 +396,7 @@ public struct DJScriptWriter: Sendable {
         self.cadence = cadence
         self.stationName = stationName
         self.tone = tone
+        self.presenterTone = tone.personality
         self.shapes = shapes
         // Its own stream, so turning shapes on never moves where breaks fall (`rng`).
         self.shapePicker = shapes.map { DJBreakShapePicker(config: $0, seed: seed &+ 0x5851_F42D_4C95_7F2D) }
@@ -427,6 +430,7 @@ public struct DJScriptWriter: Sendable {
     public mutating func setTone(_ newTone: EditorialTone) {
         guard newTone != tone else { return }
         tone = newTone
+        presenterTone = newTone.personality
         combined = TemplatePool(shapes?.combinedLines(for: newTone) ?? [])
         timeCheckPools = Self.makeTimeCheckPools(shapes, newTone)
         openerStation = TemplatePool(newTone.opener.station)
@@ -1482,6 +1486,6 @@ public struct DJScriptWriter: Sendable {
         let seconds = DefaultBriefingPlanner.estimatedSpokenSeconds(for: text)
         return NarrationCue(id: UUID(), order: order, group: -1, kind: .transition, text: text,
                             estimatedSeconds: seconds, maxSeconds: max(8, seconds * 2), sourceItemID: nil,
-                            source: nil, provenance: provenance)
+                            source: nil, provenance: provenance, presenterTone: presenterTone)
     }
 }
