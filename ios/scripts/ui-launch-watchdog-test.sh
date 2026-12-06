@@ -395,8 +395,10 @@ set -e
 [[ $cop0 == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "killed copier + exit 0 printed no ::error::"
 
 
-# Infinite writer + dead copier must not hang (default SIGPIPE ends the writer).
-# Bound the invocation so a hang cannot stall the suite.
+# Infinite writer + dead copier must not hang, even if SIGPIPE is ignored
+# (the hosted runner can start the step with SIG_IGN; trap - PIPE is then
+# a no-op). The watchdog must kill the command itself. Bound the invocation
+# so a hang cannot stall the suite.
 set +e
 inf_start=$(date +%s)
 inf=$(perl -e 'alarm 10; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
@@ -414,6 +416,7 @@ inf_elapsed=$(( $(date +%s) - inf_start ))
 set -e
 [[ $inf_elapsed -lt 8 ]] || fail "infinite writer hung ${inf_elapsed}s after the copier died"
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
+[[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 
 
 # A lost command status must fail closed, not become a green run (Sentinel

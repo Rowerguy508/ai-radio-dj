@@ -34,12 +34,14 @@
 # It never changes the exit status of a command that was not stopped by the fail-fast, and it
 # never touches the app unless a launch has been stuck for the full bound.
 #
-# SIGPIPE is restored to the default before the command is exec'd, so only this
-# wrapper (not the child or its children) can ignore it. A killed log copier
-# therefore cannot leave an infinite writer hanging. If the copier dies and the
-# command still exits 0, this script fails closed (non-zero plus an ::error::
-# line) because the log was lost. An already-nonzero status (a recovered 65,
-# or 141 from SIGPIPE) is kept.
+# This script does not rely on SIGPIPE to stop a writer. POSIX shells cannot
+# un-ignore a signal that was ignored when they started, so `trap - PIPE`
+# is a no-op on a runner that inherited SIG_IGN (hosted job 145909444942:
+# the infinite-writer test hung for the full 10 s alarm). When the log
+# copier dies and no recover is in flight, the command is sent TERM, then
+# KILL after a short bound, and the run fails closed (an ::error:: line;
+# an already-nonzero status is kept; a green 0 becomes 1). A dummy reader
+# is opened on the log fifo so a writer cannot block forever in open().
 #
 #   ui-launch-watchdog.sh --udid UDID [--state-file FILE] -- command...
 #
@@ -118,6 +120,25 @@ cmd_alive() {
   return 0
 }
 
+# The log copier is gone and no recover is in flight: stop the command
+# ourselves. SIGPIPE cannot be trusted (it may still be ignored).
+stop_lost_logger() {
+  : > "$work/log_lost"
+  # Unblock anyone stuck in open() on the fifo now that there is no reader.
+  if [[ -p $work/out ]]; then
+    perl -e 'alarm 2; sysopen(F, $ARGV[0], 0) or exit 0; sleep 2' "$work/out" &
+  fi
+  if cmd_alive; then
+    pkill -TERM -P "$cmd_pid" 2>/dev/null
+    kill -TERM "$cmd_pid" 2>/dev/null
+    sleep "$KILL_WAIT"
+    if cmd_alive; then
+      pkill -KILL -P "$cmd_pid" 2>/dev/null
+      kill -KILL "$cmd_pid" 2>/dev/null
+    fi
+  fi
+}
+
 # A bounded command, best effort: perl's alarm ends it, as around the warm-up simctl terminate.
 bounded() {
   local seconds=$1
@@ -186,7 +207,17 @@ monitor() {
     # If a recover is already in flight, stay until grace is decided (the
     # copier often exits on EOF as soon as the recovered command does).
     if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
-      [[ -n $killed_at ]] || return
+      if [[ -n $killed_at ]]; then
+        : # recover in flight: stay until grace is decided
+      elif cmd_alive; then
+        # Copier died while the command is still running: stop it ourselves.
+        # A copier that just got EOF after a natural exit is not this path
+        # (cmd_alive is then false).
+        stop_lost_logger
+        return
+      else
+        return
+      fi
     fi
     if ! cmd_alive; then
       # No recovery in flight: we are done. After a recover, wait out grace.
@@ -254,21 +285,16 @@ perl -e '
   while (<STDIN>) { print $f $_; print STDOUT $_; }
 ' "$wlog" < "$work/out" &
 log_pid=$!
-# Restore default SIGPIPE before exec so the command and its children do
-# not inherit SIG_IGN. An infinite writer then dies instead of hanging
-# once the copier is gone. cmd_pid stays the command: exec replaces the
-# subshell in place.
-(
-  trap - PIPE
-  exec "$@"
-) > "$work/out" 2>&1 &
+# cmd_pid is the command itself (no wrapper subshell). Do not try to
+# restore SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
+"$@" > "$work/out" 2>&1 &
 cmd_pid=$!
 monitor &
 monitor_pid=$!
 
 # Test hook only: kill the log copier after N seconds (unset in production).
 if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS} != 0 ]]; then
-  ( sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"; kill -KILL "$log_pid" 2>/dev/null ) &
+  ( sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"; : > "$work/copier_killed"; kill -KILL "$log_pid" 2>/dev/null ) &
 fi
 
 # Test hook only (DUO_LAUNCH_GRACE_SKIP_FILE): do not reap until the monitor
@@ -282,7 +308,21 @@ if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
     waited=$((waited + 1))
   done
 fi
-wait "$cmd_pid"
+# Reap the command, but if the copier has died and the command is still
+# running, kill it instead of waiting for SIGPIPE (parent-side backup
+# for the same path the monitor handles). Re-check cmd_alive after
+# noticing the copier is gone: a natural exit closes the fifo and the
+# copier then exits 0, which must not be treated as a lost log.
+while cmd_alive; do
+  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+    if cmd_alive; then
+      stop_lost_logger
+    fi
+    break
+  fi
+  sleep 0.1
+done
+wait "$cmd_pid" 2>/dev/null
 status=$?
 # Reap the log copier so stdout and wlog are complete before we decide the
 # status and the EXIT trap removes the temp dir.
@@ -300,9 +340,18 @@ fi
 if [[ -e "$work/failfast_stopped" ]]; then
   exit "$FAILFAST_STATUS"
 fi
-# Copier died and the command still looks green: logs were lost, fail closed.
-if [[ $log_status -ne 0 && $status -eq 0 ]]; then
+# Only the log_lost marker means we stopped a still-running command
+# because the copier died. A nonzero wait on the copier alone can be
+# 127 (already reaped after a natural EOF) and must not turn a green
+# run red. Keep an already-nonzero status; a green 0 becomes 1.
+# log_lost: we killed a still-running command after the copier died.
+# copier_killed / wait status > 128: the copier was signalled (the test
+# hook, or an unexpected kill). 127 means already reaped after a clean
+# EOF and is not treated as lost.
+if [[ -e $work/log_lost || -e $work/copier_killed || $log_status -gt 128 ]]; then
   echo "::error::ui-launch-watchdog: command log was lost"
-  status=1
+  if [[ $status -eq 0 ]]; then
+    status=1
+  fi
 fi
 exit "$status"
