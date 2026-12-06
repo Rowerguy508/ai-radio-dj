@@ -152,6 +152,11 @@ case $mode in
     i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
     while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     [[ -e $KILLED ]] || exit 99
+    # Stall repro: stay in Launch after the kill long enough that a wall-clock
+    # jump larger than GRACE would fail-fast before this command exits 65.
+    if [[ -n ${FAKE_AFTER_KILL_SLEEP:-} && ${FAKE_AFTER_KILL_SLEEP} != 0 ]]; then
+      sleep "$FAKE_AFTER_KILL_SLEEP"
+    fi
     # hangz: exit 65 while last_step is still Launch so the grace skip path
     # can run (a Tear Down line would clear killed_at first).
     if [[ $mode == hangz ]]; then
@@ -197,6 +202,8 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+    FAKE_AFTER_KILL_SLEEP="${FAKE_AFTER_KILL_SLEEP:-}" \
+    DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -226,6 +233,20 @@ run_wd hang --state-file "$tmp/state"
 [[ $(cat "$tmp/state") -eq 1 ]] || fail "recovery was not counted in the state file"
 [[ $out != *'::error::'* ]] || fail "recovered hang printed ::error::"
 printf '%s\n' "$out" > "$tmp/hang.log"
+
+# 3d. A wall-clock jump longer than GRACE, while the recovered command is still
+# in Launch, must not become fail-fast 124. Run 47621115808 job 145992600560:
+# kill reported at 2 s, diag line already present, fail-fast said "stuck 17 s"
+# and the step saw exit 124. The jump is the runner's stall (date +%s moves,
+# the command does not get to exit 65). GRACE stays 3; the stall is not grace.
+FAKE_AFTER_KILL_SLEEP=1
+DUO_LAUNCH_CLOCK_JUMP_SECONDS=15
+run_wd hang --state-file "$tmp/state-stall"
+unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
+[[ $code -eq 65 ]] || fail "stalled recovery exited $code, want 65 (the command's own status)"
+[[ $out != *'::error::'* ]] || fail "stalled recovery printed ::error::"
+[[ $out != *FAILFAST* ]] || fail "stalled recovery fail-fasted"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG: killed the app after'* ]] || fail "stalled recovery did not kill the app"
 
 # 3b. The retry script classifies that log: only the killed test is rerun.
 ids=$("$RETRY" --decide "$tmp/hang.log") || fail "watchdog-killed launch was not retryable"

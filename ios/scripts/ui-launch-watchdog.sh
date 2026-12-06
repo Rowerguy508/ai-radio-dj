@@ -26,11 +26,20 @@
 #   2. Fail fast: when the launch is still stuck DUO_LAUNCH_KILL_GRACE_SECONDS after the kill, or
 #      when a launch hangs again after the recoveries are used up, print ::error::, shut the
 #      simulator down (so XCTest's connection dies), and stop a still-running xcodebuild. Exit
-#      124 only when fail-fast actually stopped a live command. If the command has already
-#      exited on its own (recovery unblocked launch() and xcodebuild returned 65, or shutdown
-#      caused it to exit), that status is preserved and fail-fast is not applied. A zombie
-#      (macOS kill -0 still succeeds) is treated as already exited. The
-#      AERODJ-LAUNCH-WATCHDOG-FAILFAST marker tells the retry script not to rerun.
+#      124 only when fail-fast actually stopped a live command (the waited status is a
+#      signal death, > 128). If the command has already exited on its own (recovery
+#      unblocked launch() and xcodebuild returned 65, or shutdown caused it to exit), that
+#      status is preserved and fail-fast is not applied. A zombie (macOS kill -0 still
+#      succeeds) is treated as already exited. The AERODJ-LAUNCH-WATCHDOG-FAILFAST marker
+#      tells the retry script not to rerun.
+#      A stall on the hosted runner is not grace. date +%s jumps across a gap where the
+#      command was not scheduled either (run 47621115808, job 145992600560: the kill was
+#      reported at 2 s, the diag line was already back, and fail-fast still said "stuck
+#      17 s" and exited 124; run 47621141037, job 145992395288: recovered hang exited 124
+#      with "20 s"). Counting that jump expires the grace window before recovery can
+#      finish, so the command's own 65 is replaced by 124. The jump is removed from the
+#      grace clock. 124 remains the result when the launch is still stuck after a real
+#      grace and this process had to kill the command.
 # It never changes the exit status of a command that was not stopped by the fail-fast, and it
 # never touches the app unless a launch has been stuck for the full bound.
 #
@@ -58,6 +67,7 @@
 # Test hooks (unset in production; not in ios.yml):
 #   DUO_LAUNCH_GRACE_SKIP_FILE      written when fail-fast is skipped because the command already exited
 #   DUO_LAUNCH_KILL_COPIER_SECONDS  kill the log copier after this many seconds
+#   DUO_LAUNCH_CLOCK_JUMP_SECONDS   add this many seconds to now() after killed_at is recorded
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -107,14 +117,36 @@ cleanup() {
 trap cleanup EXIT
 trap 'if [[ -n $cmd_pid ]]; then kill -TERM "$cmd_pid" 2>/dev/null; fi; exit 143' INT TERM
 
-now() { date +%s; }
+# Test hook (unset in production): after killed_at is recorded, now() adds
+# DUO_LAUNCH_CLOCK_JUMP_SECONDS once the clock_jump file exists. A real stall
+# moves date +%s the same way and does not step backwards afterwards.
+now() {
+  local t
+  t=$(date +%s)
+  if [[ -n ${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-} && -f ${work}/clock_jump ]]; then
+    case $DUO_LAUNCH_CLOCK_JUMP_SECONDS in
+      ''|*[!0-9]*) ;;
+      *) t=$(( t + DUO_LAUNCH_CLOCK_JUMP_SECONDS )) ;;
+    esac
+  fi
+  echo "$t"
+}
 
 # True only if cmd_pid is a live, non-zombie process. On macOS, kill -0 succeeds
 # for a zombie until the parent reaps it; treating that as "still running" made
-# fail-fast turn a recovered 65 into 124.
+# fail-fast turn a recovered 65 into 124. An empty ps state (process already
+# gone, or ps could not see it) is not alive either: a missing state used to
+# fall through to "alive" and the same 124.
 cmd_alive() {
+  local st
   [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
-  case $(ps -o state= -p "$cmd_pid" 2>/dev/null) in
+  st=$(ps -o state= -p "$cmd_pid" 2>/dev/null) || return 1
+  # Empty or whitespace-only: process is already gone. Do not treat that as alive.
+  case $st in
+    *[![:space:]]*) ;;
+    *) return 1 ;;
+  esac
+  case $st in
     *Z*) return 1 ;;
   esac
   return 0
@@ -184,23 +216,53 @@ fail_fast() {
   fi
 }
 
+skip_failfast() {
+  echo "AERODJ-LAUNCH-WATCHDOG: skip fail-fast, command already exited"
+  if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
+    : > "$DUO_LAUNCH_GRACE_SKIP_FILE"
+  fi
+}
+
 monitor() {
   local key='' since test used elapsed line killed_at=''
+  local last_tick tick gap slide
   since=$(now)
+  last_tick=$since
   # Stay in the loop through the grace window even after the command has
   # exited (or become a zombie), so the fail-fast / skip decision actually
   # runs instead of ending the loop at !cmd_alive.
   while :; do
-    if [[ -n $killed_at ]] && (( $(now) - killed_at >= GRACE )); then
-      # Command already gone: keep its own status; do not print ::error::.
-      if cmd_alive; then
-        fail_fast "launch still stuck $elapsed s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
-      else
-        echo "AERODJ-LAUNCH-WATCHDOG: skip fail-fast, command already exited"
-        if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
-          : > "$DUO_LAUNCH_GRACE_SKIP_FILE"
-        fi
+    tick=$(now)
+    gap=$(( tick - last_tick ))
+    last_tick=$tick
+    # gap is the time since the previous loop tick, including a stall inside
+    # the previous body. A poll is POLL seconds (2 in production, 0.1 here);
+    # anything past 5 s is a scheduling stall, not the launch staying stuck.
+    # Slide killed_at forward so the stall does not consume grace, but never
+    # past "now" (a slow diag/terminate already happened before killed_at).
+    if [[ -n $killed_at ]] && (( gap > 5 )); then
+      slide=$(( gap - 1 ))
+      killed_at=$(( killed_at + slide ))
+      if (( killed_at > tick )); then
+        killed_at=$tick
       fi
+    fi
+    if [[ -n $killed_at ]] && (( tick - killed_at >= GRACE )); then
+      # Re-read the step. Tear Down (or anything after Launch) means the kill
+      # unblocked the test; do not fail-fast on a stale Launch line.
+      line=$(last_step)
+      case $line in
+        *[[:space:]]"Launch $BUNDLE_ID"|"")
+          if cmd_alive; then
+            fail_fast "launch still stuck $(( tick - killed_at )) s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
+          else
+            skip_failfast
+          fi
+          ;;
+        *)
+          skip_failfast
+          ;;
+      esac
       return
     fi
     # Logs can no longer be updated; do not keep waiting for a hung writer.
@@ -267,6 +329,11 @@ monitor() {
     done < "$work/launchctl.hit"
     bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" terminate "$udid" "$BUNDLE_ID" >/dev/null 2>&1 || true
     killed_at=$(now)
+    # Test hook only: the next now() jumps forward, as a stalled runner's
+    # date +%s does. Touched after killed_at so the grace clock itself is real.
+    if [[ -n ${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-} ]]; then
+      : > "$work/clock_jump"
+    fi
   done
 }
 
@@ -335,9 +402,10 @@ fi
 # Fail-fast must not hide a command that already finished on its own.
 # Recovery unblocks launch() and xcodebuild exits 65; a grace-timer race
 # that only writes the failfast marker after that exit must not turn 65
-# into 124 (run 47568851818, job 145826810865). 124 only when we actually
-# stopped a still-running command.
-if [[ -e "$work/failfast_stopped" ]]; then
+# into 124 (run 47568851818, job 145826810865; runs 47621115808 and
+# 47621141037). 124 only when wait reports a signal death: we actually
+# stopped a still-running command. Any other status is the command's own.
+if [[ -e "$work/failfast_stopped" ]] && (( status > 128 )); then
   exit "$FAILFAST_STATUS"
 fi
 # Only the log_lost marker means we stopped a still-running command
