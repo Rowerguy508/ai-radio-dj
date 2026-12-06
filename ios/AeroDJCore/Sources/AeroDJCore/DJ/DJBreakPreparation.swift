@@ -522,13 +522,15 @@ public actor DJBreakPreparer {
         return renderer.narrowed(to: [route])
     }
 
-    /// The planned time-check cue with its render-time words.
+    /// The planned time-check cue with its render-time words. It keeps the planned cue's `presenterTone`
+    /// (#741), so a line that ever becomes bundle-eligible still resolves by its tone; today a time check
+    /// carries a `{time}` slot and never is.
     static func cue(_ planned: NarrationCue, saying text: String) -> NarrationCue {
         let seconds = DefaultBriefingPlanner.estimatedSpokenSeconds(for: text)
         return NarrationCue(id: planned.id, order: planned.order, group: planned.group, kind: planned.kind, text: text,
                             estimatedSeconds: seconds, maxSeconds: max(planned.maxSeconds, 8, seconds * 2),
                             sourceItemID: planned.sourceItemID, source: planned.source, provenance: planned.provenance,
-                            expiresAt: planned.expiresAt)
+                            expiresAt: planned.expiresAt, presenterTone: planned.presenterTone)
     }
 
     /// Adds the late time-check clip to boundary `k`'s ready break, in its planned place, when
