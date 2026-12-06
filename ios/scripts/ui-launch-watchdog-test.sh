@@ -26,6 +26,7 @@ fail() {
   dump_captured lost "${lost:-}"
   dump_captured cop0 "${cop0:-}"
   dump_captured inf "${inf:-}"
+  dump_captured c65 "${c65:-}"
   exit 1
 }
 
@@ -197,6 +198,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+    DUO_LAUNCH_COPIER_EXIT="${DUO_LAUNCH_COPIER_EXIT:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -418,6 +420,52 @@ set -e
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 [[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 
+# Copier wait status after a natural command exit (Sentinel nit on #752
+# at 3199f5c7). 1 and 126 must fail closed even when the command already
+# exited 0. 0 (clean EOF) and 127 (bash wait on an already-reaped copier)
+# must stay passing. The hook makes the copier exit only after stdin EOF,
+# so this is "just as the command exits", not a mid-run kill.
+assert_copier_exit() {
+  local st=$1 want=$2
+  DUO_LAUNCH_COPIER_EXIT="$st"
+  export DUO_LAUNCH_COPIER_EXIT
+  run_wd healthy
+  unset DUO_LAUNCH_COPIER_EXIT
+  if [[ $want = fail ]]; then
+    [[ $code -ne 0 ]] || fail "copier exit $st + command 0 exited $code, want non-zero"
+    [[ $out == *'::error::ui-launch-watchdog: command log was lost'* ]] \
+      || fail "copier exit $st + command 0 printed no ::error::"
+  else
+    [[ $code -eq 0 ]] || fail "copier exit $st + command 0 exited $code, want 0"
+    [[ $out != *'::error::ui-launch-watchdog: command log was lost'* ]] \
+      || fail "copier exit $st + command 0 printed ::error::"
+    [[ $out == *"passed (1.700 seconds)"* ]] \
+      || fail "copier exit $st swallowed healthy output"
+  fi
+}
+assert_copier_exit 1 fail
+assert_copier_exit 126 fail
+assert_copier_exit 0 pass
+assert_copier_exit 127 pass
+
+# Already-nonzero command status is kept when the copier fails.
+set +e
+c65=$(env PATH="$PATH" DUO_LAUNCH_COPIER_EXIT=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'echo keep-65; exit 65')
+c65_code=$?
+set -e
+[[ $c65_code -eq 65 ]] || fail "copier exit 1 + command 65 exited $c65_code, want 65"
+[[ $c65 == *'::error::ui-launch-watchdog: command log was lost'* ]] \
+  || fail "copier exit 1 + command 65 printed no ::error::"
+[[ $c65 == *keep-65* ]] || fail "copier exit 1 + command 65 swallowed output"
 
 # A lost command status must fail closed, not become a green run (Sentinel
 # on #752 at dae298be). The hook only corrupts the status file after the

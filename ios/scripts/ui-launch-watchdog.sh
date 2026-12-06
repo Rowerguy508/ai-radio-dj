@@ -43,6 +43,18 @@
 # an already-nonzero status is kept; a green 0 becomes 1). A dummy reader
 # is opened on the log fifo so a writer cannot block forever in open().
 #
+# After both have been reaped, any copier wait status other than 0 or 127
+# is also a lost log (same ::error::, same keep-nonzero rule). 0 is a
+# clean EOF after a natural command exit. 127 is bash's wait status for a
+# pid that is no longer a child: the copier was already reaped after that
+# clean EOF, so a second wait returns 127. That is not a judgment that a
+# missing copier binary is acceptable (perl not found also exits 127, but
+# this path starts the copier first and records log_pid; a missing perl
+# would fail the job in other ways). Treating 127 as lost would turn a
+# healthy run red if wait raced with an earlier reap. Status 1-126 (the
+# copier failed, including this script's own `open ... or exit 1`) and
+# status over 128 (signalled) fail closed. Sentinel's #752 nit on 3199f5c7.
+#
 #   ui-launch-watchdog.sh --udid UDID [--state-file FILE] -- command...
 #
 # Variables (environment; the Duo step sets them):
@@ -58,6 +70,9 @@
 # Test hooks (unset in production; not in ios.yml):
 #   DUO_LAUNCH_GRACE_SKIP_FILE      written when fail-fast is skipped because the command already exited
 #   DUO_LAUNCH_KILL_COPIER_SECONDS  kill the log copier after this many seconds
+#   DUO_LAUNCH_COPIER_EXIT          after stdin EOF, the log copier exits with
+#                                   this 0-255 status (lost-log tests). Unset
+#                                   in production; not in ios.yml.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -283,6 +298,11 @@ perl -e '
   select $f; $| = 1;
   select STDOUT; $| = 1;
   while (<STDIN>) { print $f $_; print STDOUT $_; }
+  my $e = $ENV{DUO_LAUNCH_COPIER_EXIT};
+  if (defined $e && $e =~ /^[0-9]+$/ && $e <= 255) {
+    exit int($e);
+  }
+  exit 0;
 ' "$wlog" < "$work/out" &
 log_pid=$!
 # cmd_pid is the command itself (no wrapper subshell). Do not try to
@@ -340,15 +360,18 @@ fi
 if [[ -e "$work/failfast_stopped" ]]; then
   exit "$FAILFAST_STATUS"
 fi
-# Only the log_lost marker means we stopped a still-running command
-# because the copier died. A nonzero wait on the copier alone can be
-# 127 (already reaped after a natural EOF) and must not turn a green
-# run red. Keep an already-nonzero status; a green 0 becomes 1.
+# Fail closed on a lost log. Keep an already-nonzero command status;
+# a green 0 becomes 1.
 # log_lost: we killed a still-running command after the copier died.
-# copier_killed / wait status > 128: the copier was signalled (the test
-# hook, or an unexpected kill). 127 means already reaped after a clean
-# EOF and is not treated as lost.
-if [[ -e $work/log_lost || -e $work/copier_killed || $log_status -gt 128 ]]; then
+# copier_killed: the test hook signalled the copier.
+# Any wait status other than 0 or 127: the copier failed or was signalled.
+# 0 is a clean EOF. 127 is bash wait on an already-reaped child (see header).
+copier_lost=
+case $log_status in
+  0|127) ;;
+  *) copier_lost=1 ;;
+esac
+if [[ -e $work/log_lost || -e $work/copier_killed || -n $copier_lost ]]; then
   echo "::error::ui-launch-watchdog: command log was lost"
   if [[ $status -eq 0 ]]; then
     status=1
