@@ -188,4 +188,31 @@ final class LatinHostPoolsTests: XCTestCase {
             XCTAssertFalse(l.text.contains("AeroDJ"), l.text)
         }
     }
+
+    /// Orion's tighten pass on #754: the first-draft weak lines are gone, and language
+    /// switches happen at a clause or sentence boundary, not mid-clause.
+    func testTheFirstDraftWeakLinesAreGoneAndSwitchesStayAtClauseBoundaries() {
+        let lines = LatinHostCopy.backAnnounce + LatinHostCopy.stationID
+        for line in lines {
+            let t = line.text
+            XCTAssertFalse(t.contains("Qué bueno tenerlos"), t)
+            XCTAssertFalse(t.localizedCaseInsensitiveContains("ya saben"), t)
+            XCTAssertFalse(t.contains("Acabamos de escuchar"), t)
+            XCTAssertFalse(t.contains("Escucharon a"), t)
+            XCTAssertFalse(t.contains("Entonces,"), t)
+            XCTAssertFalse(t.contains("Mira,"), t)
+            XCTAssertFalse(t.contains("Ahí está"), t)
+            XCTAssertFalse(t.hasSuffix("you know.") || t.contains(", you know."), t)
+            // A mid-clause switch: a segment ends without .?! and is not a short
+            // discourse marker (no slots, no verb, at most three words).
+            for (a, b) in zip(line.segments, line.segments.dropFirst()) where a.language != b.language {
+                let ended = a.text.last.map { ".?!".contains($0) } ?? false
+                let words = a.text.split(whereSeparator: \.isWhitespace)
+                let verbs: Set<String> = ["was", "is", "are", "were", "estuvo", "está", "era", "fue", "es", "son"]
+                let hasVerb = words.contains { verbs.contains($0.lowercased().trimmingCharacters(in: .punctuationCharacters)) }
+                let opener = !a.text.contains("{") && words.count <= 3 && !hasVerb
+                XCTAssertTrue(ended || opener, "mid-clause switch: \(t)")
+            }
+        }
+    }
 }
