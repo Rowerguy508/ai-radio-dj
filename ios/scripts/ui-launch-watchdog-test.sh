@@ -183,6 +183,16 @@ case $mode in
     i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
     while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     exit 0 ;;
+  postkill)
+    # After the kill, leave Launch and stay alive. A live command past GRACE
+    # must still fail fast (pre-#758), not wait out the job timeout.
+    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
+    while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    [[ -e $KILLED ]] || exit 99
+    echo "    t =     4.00s         Setting up automation session"
+    i=0
+    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    exit 0 ;;
   stuck)
     # Stay in Launch until fail-fast kills us, but cap at FAKE_WAIT so a
     # leaked child cannot hold the test's command substitution for minutes.
@@ -298,6 +308,18 @@ run_wd term0 --state-file "$tmp/state-term0"
 DUO_LAUNCH_KILL_WAIT_SECONDS=0
 [[ $code -eq 124 ]] || fail "TERM trap exit 0 was $code, want 124"
 [[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "TERM trap exit 0 printed no FAILFAST"
+
+# 4c. After the kill the step leaves Launch, but the command stays alive
+# past GRACE. Pre-#758 fail-fasted on cmd_alive alone. The #758 grace check
+# skipped fail-fast once last_step was not Launch. A 4 s clock jump crosses
+# GRACE (3) on the next poll, before the step-change path can clear
+# killed_at, and stays under the 5 s stall slide.
+DUO_LAUNCH_CLOCK_JUMP_SECONDS=4
+run_wd postkill --state-file "$tmp/state-postkill"
+unset DUO_LAUNCH_CLOCK_JUMP_SECONDS
+[[ $code -eq 124 ]] || fail "post-kill hang after Launch exited $code, want 124"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "post-kill hang printed no FAILFAST"
+[[ $out == *'Setting up automation session'* ]] || fail "post-kill hang never left Launch"
 
 # 5. Hang again after the recovery was used (state already 1): no second kill, fail fast.
 echo 1 > "$tmp/state-used"
@@ -481,7 +503,9 @@ nest_elapsed=$(( $(date +%s) - nest_start ))
 set -e
 nest_pid=$(tr -d ' \n' < "$sleep_pidfile" 2>/dev/null || true)
 if [[ $nest_elapsed -ge 10 ]]; then
-  [[ -n $nest_pid ]] && kill -KILL "$nest_pid" 2>/dev/null || true
+  if [[ -n $nest_pid ]]; then
+    kill -KILL "$nest_pid" 2>/dev/null || true
+  fi
   fail "non-writing group member hung ${nest_elapsed}s"
 fi
 if [[ -z $nest_pid ]]; then

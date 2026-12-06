@@ -115,7 +115,7 @@ wlog="$work/output.log"
 monitor_pid=
 cmd_pid=
 log_pid=
-# shellcheck disable=SC2329 # invoked by the EXIT trap
+# shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 cleanup() {
   if [[ -n $monitor_pid ]]; then kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null; fi
   if [[ -n $log_pid ]]; then kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null; fi
@@ -286,26 +286,18 @@ monitor() {
       fi
     fi
     if [[ -n $killed_at ]] && (( tick - killed_at >= GRACE )); then
-      # Re-read the step. Tear Down (or anything after Launch) means the kill
-      # unblocked the test; do not fail-fast on a stale Launch line.
-      line=$(last_step)
-      case $line in
-        *[[:space:]]"Launch $BUNDLE_ID"|"")
-          if cmd_alive; then
-            fail_fast "launch still stuck $(( tick - killed_at )) s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
-          else
-            # Recovery ended and the leader is already gone. Reap the group.
-            skip_failfast
-            stop_command_tree
-          fi
-          ;;
-        *)
-          skip_failfast
-          if ! cmd_alive; then
-            stop_command_tree
-          fi
-          ;;
-      esac
+      # Fail fast whenever the command is still alive, whatever the step is
+      # now. Pre-#758 (83394871) decided this only from cmd_alive. Skipping
+      # when the step had left Launch left a live post-kill hang until the
+      # job timeout. A step change before grace still clears killed_at, so a
+      # launch that moved on inside the window is not a hang.
+      if cmd_alive; then
+        fail_fast "launch still stuck $(( tick - killed_at )) s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
+      else
+        # Recovery ended and the leader is already gone. Reap the group.
+        skip_failfast
+        stop_command_tree
+      fi
       return
     fi
     # Logs can no longer be updated; do not keep waiting for a hung writer.
