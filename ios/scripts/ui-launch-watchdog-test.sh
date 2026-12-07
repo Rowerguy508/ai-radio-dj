@@ -212,6 +212,13 @@ case $mode in
     if [[ -n ${FAKE_TERMINATE_HOLD:-} ]]; then
       : > "$FAKE_TERMINATE_HOLD"
     fi
+    # Short exit: prove a stall did not fail-fast once the step left Launch.
+    # The long sleep is the live hang (fail-fast while still on Launch is the
+    # stuck case; this one has already moved on).
+    if [[ -n ${FAKE_POSTKILL_EXIT_AFTER:-} ]]; then
+      sleep "$FAKE_POSTKILL_EXIT_AFTER"
+      exit 0
+    fi
     i=0
     while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     exit 0 ;;
@@ -243,6 +250,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
     FAKE_AFTER_KILL_SLEEP="${FAKE_AFTER_KILL_SLEEP:-}" \
+    FAKE_POSTKILL_EXIT_AFTER="${FAKE_POSTKILL_EXIT_AFTER:-}" \
     FAKE_SPAWN_DELAY="${FAKE_SPAWN_DELAY:-}" \
     FAKE_TERMINATE_HOLD="${FAKE_TERMINATE_HOLD:-}" \
     DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
@@ -300,6 +308,28 @@ unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
 [[ $out != *FAILFAST* ]] || fail "stalled recovery fail-fasted"
 [[ $out == *'AERODJ-LAUNCH-WATCHDOG: killed the app after'* ]] || fail "stalled recovery did not kill the app"
 
+# 3e. A stall shorter than the old "> 5 s" gate still must not become 124.
+# Run 47709044248 job 146270212470: hang elapsed 15 s (limit 2 s), then
+# fail-fast said "stuck 3 s" and the recovered command exited 124. GRACE
+# stays 3. The command stays in Launch for a fraction of a second after the
+# kill so it is still alive when the jump is observed; it then exits 65.
+# 3, 4, and 5 are the gaps the old gate did not slide. Repeated because a
+# single pass can miss a 1 s clock boundary.
+for stall_jump in 3 4 5; do
+  stall_n=0
+  while [[ $stall_n -lt 5 ]]; do
+    rm -f "$tmp/state-stall-short"
+    FAKE_AFTER_KILL_SLEEP=0.2
+    DUO_LAUNCH_CLOCK_JUMP_SECONDS=$stall_jump
+    run_wd hang --state-file "$tmp/state-stall-short"
+    unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
+    [[ $code -eq 65 ]] || fail "stall of ${stall_jump}s (pass $stall_n) exited $code, want 65"
+    [[ $out != *'::error::'* ]] || fail "stall of ${stall_jump}s (pass $stall_n) printed ::error::"
+    [[ $out != *FAILFAST* ]] || fail "stall of ${stall_jump}s (pass $stall_n) fail-fasted"
+    stall_n=$((stall_n + 1))
+  done
+done
+
 # 3b. The retry script classifies that log: only the killed test is rerun.
 ids=$("$RETRY" --decide "$tmp/hang.log") || fail "watchdog-killed launch was not retryable"
 [[ $ids == "$TEST_ID" ]] || fail "retry ids were: $ids"
@@ -343,20 +373,23 @@ DUO_LAUNCH_KILL_WAIT_SECONDS=0
 [[ $code -eq 124 ]] || fail "TERM trap exit 0 was $code, want 124"
 [[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "TERM trap exit 0 printed no FAILFAST"
 
-# 4c. After the kill the step leaves Launch, but the command stays alive
-# past GRACE. Pre-#758 fail-fasted on cmd_alive alone. The #758 grace check
-# skipped fail-fast once last_step was not Launch. A 4 s clock jump crosses
-# GRACE (3) on the next poll, before the step-change path can clear
-# killed_at, and stays under the 5 s stall slide. Terminate waits until the
-# new step is in the log, so the jump cannot fail-fast before that line.
+# 4c. The step leaves Launch, and a 4 s jump hits before that line is read.
+# That jump used to count as grace (it sat under the 5 s slide) and fail-fast
+# a still-live command. It is a stall: run 47709044248's recovered hang was
+# the same size ("stuck 3 s") and must stay 65. After the slide, the step
+# change clears killed_at, and the command's own exit is kept. A command
+# that never leaves Launch still fail-fasts (case 4). Terminate waits until
+# the post-kill step is logged so the jump cannot race the write.
 rm -f "$tmp/postkill-step"
 FAKE_TERMINATE_HOLD=$tmp/postkill-step
+FAKE_POSTKILL_EXIT_AFTER=0.5
 DUO_LAUNCH_CLOCK_JUMP_SECONDS=4
 run_wd postkill --state-file "$tmp/state-postkill"
-unset FAKE_TERMINATE_HOLD DUO_LAUNCH_CLOCK_JUMP_SECONDS
-[[ $code -eq 124 ]] || fail "post-kill hang after Launch exited $code, want 124"
-[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "post-kill hang printed no FAILFAST"
-[[ $out == *'Setting up automation session'* ]] || fail "post-kill hang never left Launch"
+unset FAKE_TERMINATE_HOLD FAKE_POSTKILL_EXIT_AFTER DUO_LAUNCH_CLOCK_JUMP_SECONDS
+[[ $code -eq 0 ]] || fail "post-kill stall after Launch exited $code, want 0 (the command's own status)"
+[[ $out != *FAILFAST* ]] || fail "post-kill stall fail-fasted"
+[[ $out != *'::error::'* ]] || fail "post-kill stall printed ::error::"
+[[ $out == *'Setting up automation session'* ]] || fail "post-kill stall never left Launch"
 
 # 5. Hang again after the recovery was used (state already 1): no second kill, fail fast.
 echo 1 > "$tmp/state-used"

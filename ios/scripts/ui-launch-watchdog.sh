@@ -36,10 +36,14 @@
 #      command was not scheduled either (run 47621115808, job 145992600560: the kill was
 #      reported at 2 s, the diag line was already back, and fail-fast still said "stuck
 #      17 s" and exited 124; run 47621141037, job 145992395288: recovered hang exited 124
-#      with "20 s"). Counting that jump expires the grace window before recovery can
-#      finish, so the command's own 65 is replaced by 124. The jump is removed from the
-#      grace clock. 124 remains the result when the launch is still stuck after a real
-#      grace and this process had to kill the command.
+#      with "20 s"; run 47709044248, job 146270212470: hang elapsed 15 s against a 2 s
+#      limit, then fail-fast said "stuck 3 s" and the recovered hang exited 124). A gap
+#      longer than one production poll is that jump, including 3–5 s, which the old
+#      "> 5 s" gate left on the clock. The test grace is 3 s, so those gaps expired it
+#      before the command could exit 65. The excess is removed. 124 remains the result
+#      when the launch is still stuck after a real grace and this process had to kill
+#      the command. A stall inside the post-decision KILL_WAIT sleep is not this path:
+#      the signal is sent only after grace has already expired on a live command.
 # It never changes the exit status of a command that was not stopped by the fail-fast, and it
 # never touches the app unless a launch has been stuck for the full bound.
 #
@@ -274,11 +278,14 @@ monitor() {
     gap=$(( tick - last_tick ))
     last_tick=$tick
     # gap is the time since the previous loop tick, including a stall inside
-    # the previous body. A poll is POLL seconds (2 in production, 0.1 here);
-    # anything past 5 s is a scheduling stall, not the launch staying stuck.
-    # Slide killed_at forward so the stall does not consume grace, but never
-    # past "now" (a slow diag/terminate already happened before killed_at).
-    if [[ -n $killed_at ]] && (( gap > 5 )); then
+    # the previous body (diag, terminate, or sleep). A production poll is 2 s
+    # and date +%s moves in whole seconds, so a gap of 2 is one scheduled
+    # poll. Anything longer was this process not scheduled — the command was
+    # not scheduled either — including a 3–5 s gap. The old gate only slid
+    # gaps above 5 s, and the test grace is 3 s, so a 3 s stall expired it
+    # (run 47709044248: "stuck 3 s", exit 124). Count one second of that gap
+    # and slide the rest, never past "now".
+    if [[ -n $killed_at ]] && (( gap > 2 )); then
       slide=$(( gap - 1 ))
       killed_at=$(( killed_at + slide ))
       if (( killed_at > tick )); then
