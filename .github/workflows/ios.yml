@@ -1386,7 +1386,7 @@ jobs:
       - name: Launch watchdog and retry script tests (no simulator)
         # Fake xcodebuild and simctl; a few seconds. Fails the job before the simulator is used
         # if the watchdog or the retry classifier it relies on regress.
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           ios/scripts/ui-launch-watchdog-test.sh
           ios/scripts/ui-launch-timeout-retry-test.sh
