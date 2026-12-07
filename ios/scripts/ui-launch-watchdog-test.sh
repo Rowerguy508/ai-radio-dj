@@ -314,6 +314,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     FAKE_TERMINATE_HOLD="${FAKE_TERMINATE_HOLD:-}" \
     FAKE_SIMCTL_DELAY="${FAKE_SIMCTL_DELAY:-}" \
     DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
+    SPAWN_PIDFILE="${SPAWN_PIDFILE:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -364,12 +365,19 @@ unset case_label FAKE_SIMCTL_DELAY
 # ~2s here, then 23s, 28s, and 36s on the Duo runner, against the 50s cap.
 # Each yield below adds one second to the injected clock until that bound,
 # then sleep 60 keeps the spawn from exiting on its own. The cap stays 50.
+# The pid is recorded before the clock moves: a bounded() that returns as
+# soon as the clock moves, without killing, still finishes under 50s and
+# still exits 65, and would leave this sleep running.
 cat > "$tmp/fake-simctl-block" << 'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$SIM_CALLS"
 case $1 in
   terminate) : > "$KILLED" ;;
   spawn)
+    # $$ survives exec, so this is the pid bounded() is supposed to kill.
+    if [[ -n ${SPAWN_PIDFILE:-} ]]; then
+      echo $$ > "$SPAWN_PIDFILE"
+    fi
     if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} && -f ${DUO_LAUNCH_FAKE_CLOCK} ]]; then
       start=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
       start=${start//[[:space:]]/}
@@ -386,7 +394,7 @@ case $1 in
         echo $((cur + 1)) > "$DUO_LAUNCH_FAKE_CLOCK"
       done
     fi
-    # Still running. bounded() kills this. If it does not, 60s misses the 50s cap.
+    # Still running. bounded() kills this. If it does not, the pid check fails.
     exec sleep 60
     ;;
 esac
@@ -394,15 +402,45 @@ exit 0
 EOF
 chmod +x "$tmp/fake-simctl-block"
 DUO_LAUNCH_SIMCTL=$tmp/fake-simctl-block
+rm -f "$tmp/spawn-pid"
+SPAWN_PIDFILE=$tmp/spawn-pid
 block_t0=$SECONDS
 case_label=bounded-spawn
 run_wd hang --state-file "$tmp/state-block"
-unset case_label
+unset case_label SPAWN_PIDFILE
 DUO_LAUNCH_SIMCTL=$tmp/fake-simctl
 # The sleep is 60s and the cap is 50s. A bounded() that lets the sleep
-# finish cannot pass. Exit stays 65.
+# finish cannot pass. Exit stays 65. The pid assertion is the other half:
+# the child has to be dead, not merely orphaned while the case returns.
 [[ $((SECONDS - block_t0)) -lt 50 ]] || fail "blocking spawn took $((SECONDS - block_t0))s"
 [[ $code -eq 65 ]] || fail "blocking spawn recovered hang exited $code, want 65"
+spawn_pid=$(tr -d '[:space:]' < "$tmp/spawn-pid" 2>/dev/null || true)
+case $spawn_pid in
+  ''|*[!0-9]*) fail "blocking spawn did not record its pid" ;;
+esac
+# kill -0 is false once the pid is reaped. On macOS it stays true for a
+# zombie whose parent has not waited yet, so Z counts as gone. Nothing
+# advances the fake clock after the watchdog exits; this poll is wall time,
+# at most 2s, so a live sleep cannot outlast it and a just-killed pid can
+# show up as Z or disappear.
+spawn_gone=0
+spawn_i=0
+while [[ $spawn_i -lt 200 ]]; do
+  if ! kill -0 "$spawn_pid" 2>/dev/null; then
+    spawn_gone=1
+    break
+  fi
+  spawn_st=$(ps -o stat= -p "$spawn_pid" 2>/dev/null || true)
+  case $spawn_st in
+    *Z*) spawn_gone=1; break ;;
+  esac
+  spawn_i=$((spawn_i + 1))
+  sleep 0.01
+done
+if [[ $spawn_gone -ne 1 ]]; then
+  kill -KILL "$spawn_pid" 2>/dev/null || true
+  fail "blocking spawn $spawn_pid still alive after bounded()"
+fi
 
 # 3a. A spawn slower than the old 1 s diag alarm must still print the line.
 # Run 47663868550: the alarm killed spawn, terminate still wrote KILLED, and
