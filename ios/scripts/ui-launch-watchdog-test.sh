@@ -375,9 +375,9 @@ run_wd hang --state-file "$tmp/state-block"
 unset case_label
 DUO_LAUNCH_SIMCTL=$tmp/fake-simctl
 # 200 yields is ~2s here and was 23s on the Duo runner (sleep 0.01 stretched).
-# The sleep is 60s, past this 40s cap, so a bounded() that lets the sleep
-# finish cannot pass. The recovered status stays 65.
-[[ $((SECONDS - block_t0)) -lt 40 ]] || fail "blocking spawn took $((SECONDS - block_t0))s"
+# The sleep is 60s and the cap is 28s: 28 covers that 23s, and a bounded()
+# that lets the 60s sleep finish cannot pass. Exit stays 65.
+[[ $((SECONDS - block_t0)) -lt 28 ]] || fail "blocking spawn took $((SECONDS - block_t0))s"
 [[ $code -eq 65 ]] || fail "blocking spawn recovered hang exited $code, want 65"
 
 # 3a. A spawn slower than the old 1 s diag alarm must still print the line.
