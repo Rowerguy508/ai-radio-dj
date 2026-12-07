@@ -99,7 +99,7 @@ real_ps=$(command -v ps)
 cat > "$tmp/bin/ps" << EOF
 #!/usr/bin/env bash
 if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} ]] && [[ \$* == *ax* ]]; then
-  sleep 30
+  sleep 120
 fi
 exec $real_ps "\$@"
 EOF
@@ -337,7 +337,9 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
 }
 
 # 1. Healthy run: output passes through, status 0, the simulator is never touched.
+healthy_t0=$SECONDS
 run_wd healthy
+healthy_elapsed=$((SECONDS - healthy_t0))
 [[ $code -eq 0 ]] || fail "healthy run exited $code"
 [[ $out == *"passed (1.700 seconds)"* ]] || fail "healthy output not passed through: $out"
 [[ ! -s $tmp/sim ]] || fail "healthy run touched the simulator: $(cat "$tmp/sim")"
@@ -346,13 +348,19 @@ run_wd healthy
 # stop_command_tree scans the process group with ps -ax after a normal exit.
 # A ps that does not return must not hold the step (Duo job 146812023333:
 # CASE healthy, then the 5 minute step timeout, awk still alive).
+# The stub sleeps 120s. On hosted macOS a plain healthy already took 48s
+# (job 146878436715) and the bounded blocking run took 22s, so an absolute
+# 8s cap fails a pass. Unbounded, this case waits out the 120s sleep and
+# lands well above the plain healthy just measured. A 40s margin covers
+# the 2s bound (parent and monitor) and stays under that sleep.
 DUO_LAUNCH_PS_BLOCK=1
 export DUO_LAUNCH_PS_BLOCK
 psblock_t0=$SECONDS
 run_wd healthy
 psblock_elapsed=$((SECONDS - psblock_t0))
 unset DUO_LAUNCH_PS_BLOCK
-[[ $psblock_elapsed -lt 8 ]] || fail "ps -ax block held healthy for ${psblock_elapsed}s"
+[[ $psblock_elapsed -lt $((healthy_elapsed + 40)) ]] \
+  || fail "ps -ax block held healthy for ${psblock_elapsed}s, plain healthy was ${healthy_elapsed}s"
 [[ $code -eq 0 ]] || fail "ps -ax block healthy exited $code, want 0"
 [[ $out == *"passed (1.700 seconds)"* ]] || fail "ps -ax block swallowed healthy output"
 
