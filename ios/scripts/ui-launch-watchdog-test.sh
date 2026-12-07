@@ -93,6 +93,17 @@ cat > "$tmp/bin/simctl" << EOF2
 exec "$tmp/fake-simctl" "\$@"
 EOF2
 chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
+# ps -ax from stop_command_tree must not be unbounded. A wrapper that
+# sleeps on -ax stands in for a wedged macOS ps (job 146812023333).
+real_ps=$(command -v ps)
+cat > "$tmp/bin/ps" << EOF
+#!/usr/bin/env bash
+if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} ]] && [[ \$* == *ax* ]]; then
+  sleep 30
+fi
+exec $real_ps "\$@"
+EOF
+chmod +x "$tmp/bin/ps"
 export PATH="$tmp/bin:$PATH"
 # Cap on fake-clock ticks a command will ack while staying in Launch.
 # Fail-fast is a handful of ticks; this only stops a leaked child.
@@ -310,6 +321,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
     DUO_LAUNCH_COPIER_EXIT="${DUO_LAUNCH_COPIER_EXIT:-}" \
+    DUO_LAUNCH_PS_BLOCK="${DUO_LAUNCH_PS_BLOCK:-}" \
     DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
     DUO_LAUNCH_FAKE_CLOCK_ACK="${DUO_LAUNCH_FAKE_CLOCK_ACK:-}" \
     FAKE_AFTER_KILL_SLEEP="${FAKE_AFTER_KILL_SLEEP:-}" \
@@ -330,6 +342,19 @@ run_wd healthy
 [[ $out == *"passed (1.700 seconds)"* ]] || fail "healthy output not passed through: $out"
 [[ ! -s $tmp/sim ]] || fail "healthy run touched the simulator: $(cat "$tmp/sim")"
 [[ $out != *WATCHDOG* ]] || fail "healthy run printed a watchdog line"
+
+# stop_command_tree scans the process group with ps -ax after a normal exit.
+# A ps that does not return must not hold the step (Duo job 146812023333:
+# CASE healthy, then the 5 minute step timeout, awk still alive).
+DUO_LAUNCH_PS_BLOCK=1
+export DUO_LAUNCH_PS_BLOCK
+psblock_t0=$SECONDS
+run_wd healthy
+psblock_elapsed=$((SECONDS - psblock_t0))
+unset DUO_LAUNCH_PS_BLOCK
+[[ $psblock_elapsed -lt 8 ]] || fail "ps -ax block held healthy for ${psblock_elapsed}s"
+[[ $code -eq 0 ]] || fail "ps -ax block healthy exited $code, want 0"
+[[ $out == *"passed (1.700 seconds)"* ]] || fail "ps -ax block swallowed healthy output"
 
 # 2. A quiet automation-session / idle wait longer than the bound is not a hang (last step is not Launch).
 run_wd quiet

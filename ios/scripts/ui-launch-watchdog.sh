@@ -289,7 +289,7 @@ cmd_alive() {
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     return 0
   fi
-  st=$(ps -o state= -p "$cmd_pid" 2>/dev/null) || return 1
+  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null) || return 1
   # Empty or whitespace-only: process is already gone. Do not treat that as alive.
   case $st in
     *[![:space:]]*) ;;
@@ -309,7 +309,7 @@ cmd_alive_real() {
     cmd_alive
     return $?
   fi
-  st=$(ps -o state= -p "$cmd_pid" 2>/dev/null || true)
+  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null || true)
   case $st in
     *Z*) return 1 ;;
     *[![:space:]]*) return 0 ;;
@@ -317,10 +317,37 @@ cmd_alive_real() {
   esac
 }
 
-# True when pgid still has a member that is not a zombie.
+# ps on a Duo Mac can sit for minutes inside a wedged simulator process
+# (job 146812023333: CASE healthy, then the 5 minute step timeout, awk
+# still alive). The child is killed from the parent: alarm-then-exec is
+# not enough, because a shell ps wrapper (and some execs) clear the alarm.
+ps_bounded() {
+  # The child is its own process group so a wedged ps, and anything it
+  # forks, dies with it. kill of the pid alone leaves a grandchild
+  # (a shell wrapper's sleep) and a command substitution waits it out.
+  perl -e '
+    my $pid = fork();
+    exit 127 unless defined $pid;
+    if ($pid == 0) { setpgrp(0, 0); exec @ARGV; exit 127; }
+    $SIG{ALRM} = sub { kill 9, -$pid; kill 9, $pid; exit 142; };
+    alarm 2;
+    waitpid($pid, 0);
+    my $st = $?;
+    if ($st & 127) { exit 142; }
+    exit($st >> 8);
+  ' ps "$@"
+}
+
+# True when pgid still has a member that is not a zombie. A ps that does
+# not return is treated as live so the caller still sends KILL.
 group_has_live() {
-  local g=$1
-  ps -axo state=,pgid= 2>/dev/null | awk -v g="$g" '$2==g && $1 !~ /Z/ { found=1 } END { exit found ? 0 : 1 }'
+  local g=$1 raw rc
+  raw=$(ps_bounded -axo state=,pgid= 2>/dev/null)
+  rc=$?
+  if (( rc > 128 )); then
+    return 0
+  fi
+  printf '%s\n' "$raw" | awk -v g="$g" '$2==g && $1 !~ /Z/ { found=1 } END { exit found ? 0 : 1 }'
 }
 
 # TERM, then KILL after KILL_WAIT, every live member of the command's group.
@@ -330,8 +357,8 @@ group_has_live() {
 stop_command_tree() {
   local pgid self_pgid
   [[ -n $cmd_pid ]] || return 0
-  self_pgid=$(ps -o pgid= -p $$ 2>/dev/null | awk '{print $1; exit}')
-  pgid=$(ps -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
+  self_pgid=$(ps_bounded -o pgid= -p $$ 2>/dev/null | awk '{print $1; exit}')
+  pgid=$(ps_bounded -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
   # setpgid(0,0) makes the group id the command's pid. After the leader
   # exits, ps has no row, but leftover members still use that pgid.
   if [[ -z $pgid ]]; then
