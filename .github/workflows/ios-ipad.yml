@@ -177,12 +177,12 @@ jobs:
             -only-testing:AeroDJStoreKitTests \
             -resultBundlePath "$RUNNER_TEMP/storekit-ipad.xcresult" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/storekit-ipad.log"
-      - name: StoreKit tests actually ran (at least 11 executed, skips excluded)
-        # Sentinel's N2: xcodebuild passes when -only-testing matches nothing. 11 is the current
+      - name: StoreKit tests actually ran (at least 17 executed, skips excluded)
+        # Sentinel's N2: xcodebuild passes when -only-testing matches nothing. 17 is the current
         # count in AeroDJStoreKitTests; raise it when tests are added, lower it only on purpose.
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          ios/scripts/check-xcresult-test-count.sh --bundle AeroDJStoreKitTests --min 11 \
+          ios/scripts/check-xcresult-test-count.sh --bundle AeroDJStoreKitTests --min 17 \
             --xcresult "$RUNNER_TEMP/storekit-ipad.xcresult" --log "$RUNNER_TEMP/storekit-ipad.log"
       - name: Report non-blocking newest-iOS failures
         if: ${{ !cancelled() && (steps.boot.outcome == 'failure' || steps.newest.outcome == 'failure') }}
