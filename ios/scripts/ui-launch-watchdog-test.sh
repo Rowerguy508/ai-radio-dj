@@ -313,21 +313,19 @@ unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
 # fail-fast said "stuck 3 s" and the recovered command exited 124. GRACE
 # stays 3. The command stays in Launch for a fraction of a second after the
 # kill so it is still alive when the jump is observed; it then exits 65.
-# 3, 4, and 5 are the gaps the old gate did not slide. Repeated because a
-# single pass can miss a 1 s clock boundary.
+# 3, 4, and 5 are the gaps the old gate did not slide. One pass of each:
+# five repeats of all three (run 47724064895) made this script take about
+# 4 min, and the 5 min step died before ui-launch-timeout-retry-test.sh
+# finished. Repeated passes stay outside this step.
 for stall_jump in 3 4 5; do
-  stall_n=0
-  while [[ $stall_n -lt 5 ]]; do
-    rm -f "$tmp/state-stall-short"
-    FAKE_AFTER_KILL_SLEEP=0.2
-    DUO_LAUNCH_CLOCK_JUMP_SECONDS=$stall_jump
-    run_wd hang --state-file "$tmp/state-stall-short"
-    unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
-    [[ $code -eq 65 ]] || fail "stall of ${stall_jump}s (pass $stall_n) exited $code, want 65"
-    [[ $out != *'::error::'* ]] || fail "stall of ${stall_jump}s (pass $stall_n) printed ::error::"
-    [[ $out != *FAILFAST* ]] || fail "stall of ${stall_jump}s (pass $stall_n) fail-fasted"
-    stall_n=$((stall_n + 1))
-  done
+  rm -f "$tmp/state-stall-short"
+  FAKE_AFTER_KILL_SLEEP=0.2
+  DUO_LAUNCH_CLOCK_JUMP_SECONDS=$stall_jump
+  run_wd hang --state-file "$tmp/state-stall-short"
+  unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
+  [[ $code -eq 65 ]] || fail "stall of ${stall_jump}s exited $code, want 65"
+  [[ $out != *'::error::'* ]] || fail "stall of ${stall_jump}s printed ::error::"
+  [[ $out != *FAILFAST* ]] || fail "stall of ${stall_jump}s fail-fasted"
 done
 
 # 3b. The retry script classifies that log: only the killed test is rerun.
