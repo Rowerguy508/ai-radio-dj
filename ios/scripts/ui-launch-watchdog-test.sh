@@ -107,7 +107,9 @@ case $1 in
     # step, so a grace check cannot run before that line exists.
     if [[ -n ${FAKE_TERMINATE_HOLD:-} ]]; then
       i=0
-      while [[ ! -e $FAKE_TERMINATE_HOLD && $i -lt 5000 ]]; do
+      # Same order as the watchdog's fake-clock yield cap. A missing file
+      # must not sit here for the rest of the 5 minute step.
+      while [[ ! -e $FAKE_TERMINATE_HOLD && $i -lt 200 ]]; do
         sleep 0.01
         i=$((i + 1))
       done
@@ -162,7 +164,7 @@ hold_until() {
       spins=0
     else
       spins=$((spins + 1))
-      [[ $spins -lt 5000 ]] || return 1
+      [[ $spins -lt 800 ]] || return 1
       sleep 0.01
     fi
   done
@@ -173,7 +175,7 @@ wait_killed() {
     cur=$(clock_get)
     echo "$cur" > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
     spins=$((spins + 1))
-    [[ $spins -lt 5000 ]] || return 1
+    [[ $spins -lt 800 ]] || return 1
     sleep 0.01
   done
   ack
@@ -265,13 +267,23 @@ chmod +x "$tmp/fake-xcodebuild"
 
 run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls in $tmp/sim
   local modes=$1; shift
+  local label t0
+  label=${case_label:-$modes}
+  if [[ -z ${case_label:-} && -n ${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-} ]]; then
+    label="$modes jump=${DUO_LAUNCH_CLOCK_JUMP_SECONDS}"
+  fi
+  # stderr, one write, so a later step timeout still shows which case was running.
+  printf 'CASE %s\n' "$label" >&2
+  t0=$SECONDS
   : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
   set +e
   # Pass every override and fake path explicitly: env only forwards exported
   # values, and a VAR=value prefix on this function is not reliable on the
   # hosted runner's bash 3.2. Omitting HANG/GRACE/SIMCTL here would fall back
   # to production 120/30 and real xcrun simctl (no KILLED file, fail-fast 124).
-  out=$(env PATH="$PATH" MODES="$modes" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
+  # alarm survives exec. 15s is the per-case wall bound: a stuck fake-clock
+  # wait fails this case instead of eating the 5 minute step.
+  out=$(perl -e 'alarm 15; exec @ARGV' env PATH="$PATH" MODES="$modes" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
     DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
     DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
     DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -290,6 +302,10 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
+  printf 'CASE %s done %ss exit %s\n' "$label" "$((SECONDS - t0))" "$code" >&2
+  if [[ $code -eq 142 ]]; then
+    fail "$label hit the 15s case bound"
+  fi
 }
 
 # 1. Healthy run: output passes through, status 0, the simulator is never touched.
@@ -316,6 +332,29 @@ run_wd hang --state-file "$tmp/state"
 [[ $(cat "$tmp/state") -eq 1 ]] || fail "recovery was not counted in the state file"
 [[ $out != *'::error::'* ]] || fail "recovered hang printed ::error::"
 printf '%s\n' "$out" > "$tmp/hang.log"
+
+# 3f. simctl spawn that never exits. bounded() runs on the monitor, so the
+# fake clock does not move while it waits, and a macOS zombie still answers
+# kill -0. The wait has to end on its own (run 47777726925 job 146490189847
+# sat here until the 5 minute step timeout, with no FAIL line).
+cat > "$tmp/fake-simctl-block" << 'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$SIM_CALLS"
+case $1 in
+  terminate) : > "$KILLED" ;;
+  spawn) exec sleep 30 ;;
+esac
+exit 0
+EOF
+chmod +x "$tmp/fake-simctl-block"
+DUO_LAUNCH_SIMCTL=$tmp/fake-simctl-block
+block_t0=$SECONDS
+case_label=bounded-spawn
+run_wd hang --state-file "$tmp/state-block"
+unset case_label
+DUO_LAUNCH_SIMCTL=$tmp/fake-simctl
+[[ $((SECONDS - block_t0)) -lt 12 ]] || fail "blocking spawn took $((SECONDS - block_t0))s, want under 12"
+[[ $code -eq 65 ]] || fail "blocking spawn recovered hang exited $code, want 65"
 
 # 3a. A spawn slower than the old 1 s diag alarm must still print the line.
 # Run 47663868550: the alarm killed spawn, terminate still wrote KILLED, and
@@ -564,8 +603,10 @@ set -e
 
 # Killed log copier + a command that still exits 0: fail closed (logs lost).
 # Production DUO_LAUNCH_KILL_COPIER_SECONDS is unset.
+printf 'CASE copier-exit-0\n' >&2
+cop0_t0=$SECONDS
 set +e
-cop0=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+cop0=$(perl -e 'alarm 15; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -579,6 +620,8 @@ cop0=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   "$WATCHDOG" --udid FAKE-UDID -- sh -c 'echo hello; while :; do :; done')
 cop0_code=$?
 set -e
+printf 'CASE copier-exit-0 done %ss exit %s\n' "$((SECONDS - cop0_t0))" "$cop0_code" >&2
+[[ $cop0_code -ne 142 ]] || fail "killed copier + exit 0 hit the 15s case bound"
 [[ $cop0_code -ne 0 ]] || fail "killed copier + exit 0 exited $cop0_code, want non-zero"
 [[ $cop0 == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "killed copier + exit 0 printed no ::error::"
 
@@ -587,8 +630,10 @@ set -e
 # (the hosted runner can start the step with SIG_IGN; trap - PIPE is then
 # a no-op). The watchdog must kill the command itself. Bound the invocation
 # so a hang cannot stall the suite.
+printf 'CASE infinite-writer\n' >&2
+inf_t0=$SECONDS
 set +e
-inf=$(perl -e 'alarm 30; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+inf=$(perl -e 'alarm 15; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -602,6 +647,8 @@ inf=$(perl -e 'alarm 30; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SEC
   "$WATCHDOG" --udid FAKE-UDID -- sh -c 'while :; do echo line; done')
 inf_code=$?
 set -e
+printf 'CASE infinite-writer done %ss exit %s\n' "$((SECONDS - inf_t0))" "$inf_code" >&2
+[[ $inf_code -ne 142 ]] || fail "infinite writer hit the 15s case bound"
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 [[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 
@@ -612,8 +659,10 @@ set -e
 # already false (copier gone, or recovery already ended).
 sleep_pidfile=$tmp/sleep300.pid
 rm -f "$sleep_pidfile"
+printf 'CASE nested-sleep\n' >&2
+nest_t0=$SECONDS
 set +e
-nest=$(perl -e 'alarm 30; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+nest=$(perl -e 'alarm 15; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -627,6 +676,8 @@ nest=$(perl -e 'alarm 30; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SE
   "$WATCHDOG" --udid FAKE-UDID -- sh -c 'sleep 300 & echo $! > "$1"; exec yes' sh "$sleep_pidfile")
 nest_code=$?
 set -e
+printf 'CASE nested-sleep done %ss exit %s\n' "$((SECONDS - nest_t0))" "$nest_code" >&2
+[[ $nest_code -ne 142 ]] || fail "nested sleep hit the 15s case bound"
 nest_pid=$(tr -d ' \n' < "$sleep_pidfile" 2>/dev/null || true)
 if [[ -z $nest_pid ]]; then
   fail "non-writing group member never started"

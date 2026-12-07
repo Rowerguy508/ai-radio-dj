@@ -213,9 +213,21 @@ pace() {
     sleep 0.01
     return
   fi
+  local spins=0
   while cmd_alive; do
     a=$(cat "$DUO_LAUNCH_FAKE_CLOCK_ACK" 2>/dev/null || echo 0)
+    case $a in
+      ''|*[!0-9]*) a=0 ;;
+    esac
     [[ $a -ge $t ]] && return 0
+    # The command acks within a few yields. A missing ack must not sit
+    # here until the Duo step's 5 minute timeout (run 47777726925, job
+    # 146490189847: no FAIL line, then an orphan bash).
+    spins=$((spins + 1))
+    if (( spins >= 200 )); then
+      echo "::error::ui-launch-watchdog: fake clock ack did not reach $t" >&2
+      return 0
+    fi
     sleep 0.01
   done
 }
@@ -312,17 +324,40 @@ stop_lost_logger() {
 }
 
 # A bounded command, best effort: perl's alarm ends it, as around the warm-up simctl terminate.
+# The fake clock cannot use that alarm: the monitor is inside this function, so
+# pace() is not advancing the clock. Waiting for the clock would never end.
+# macOS bash 3.2 also leaves an exited child as a zombie for which kill -0
+# still succeeds (the same trap cmd_alive already avoids). That combination
+# hung the Duo step until its 5 minute timeout with no FAIL line (run
+# 47777726925, job 146490189847).
 bounded() {
   local seconds=$1
   shift
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    local start nowv pid
+    local start nowv pid spins st
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    case $start in
+      ''|*[!0-9]*) start=0 ;;
+    esac
     "$@" &
     pid=$!
+    spins=0
     while kill -0 "$pid" 2>/dev/null; do
-      nowv=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
-      if (( nowv - start >= seconds )); then
+      st=$(ps -o state= -p "$pid" 2>/dev/null || true)
+      case $st in
+        *Z*) break ;;
+        *[![:space:]]*) ;;
+        *) break ;;
+      esac
+      nowv=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+      case $nowv in
+        ''|*[!0-9]*) nowv=$start ;;
+      esac
+      spins=$((spins + 1))
+      # 200 yields is a few seconds. A live child that never exits (and
+      # cannot move this clock) is killed here instead of spinning until
+      # the step timeout. A child that already exited breaks above.
+      if (( nowv - start >= seconds || spins >= 200 )); then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         return 142
@@ -531,9 +566,20 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
   (
     if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
       start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+      case $start in
+        ''|*[!0-9]*) start=0 ;;
+      esac
+      spins=0
       while :; do
-        cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+        cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+        case $cur in
+          ''|*[!0-9]*) cur=$start ;;
+        esac
         [[ $(( cur - start )) -ge $DUO_LAUNCH_KILL_COPIER_SECONDS ]] && break
+        # The monitor is what advances the clock. If it never does, still
+        # kill the copier. An open-ended wait here is the step timeout.
+        spins=$((spins + 1))
+        [[ $spins -ge 200 ]] && break
         sleep 0.01
       done
     else
@@ -552,7 +598,7 @@ if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     # Yield until the monitor records the skip. The cap is a deadlock
     # backstop, not a grace measurement.
-    while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt 5000 ]]; do
+    while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt 200 ]]; do
       sleep 0.01
       waited=$((waited + 1))
     done
@@ -568,9 +614,20 @@ fi
 # leader has already died (the loop never runs in that case). A natural
 # EOF is not a lost log; the killed-copier hook is. If the leader is gone
 # and the copier is still blocked, group members are holding the fifo.
+reap_spins=0
 while cmd_alive; do
   if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
     break
+  fi
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    reap_spins=$((reap_spins + 1))
+    # 10s. A fake-clock case that is still in this loop is stuck; production
+    # (no fake clock) keeps waiting for the real command.
+    if (( reap_spins >= 100 )); then
+      echo "::error::ui-launch-watchdog: fake-clock command still alive after 10s" >&2
+      stop_command_tree
+      exit 2
+    fi
   fi
   sleep 0.1
 done
