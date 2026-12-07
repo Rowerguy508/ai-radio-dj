@@ -544,13 +544,20 @@ monitor() {
 # makes cmd_pid the command itself under bash 3.2, not a process-substitution
 # wrapper. Open the reader first so the command's open-for-write does not hang.
 mkfifo "$work/out"
-perl -e '
-  my $log = $ARGV[0];
-  open(my $f, ">", $log) or exit 1;
-  select $f; $| = 1;
-  select STDOUT; $| = 1;
-  while (<STDIN>) { print $f $_; print STDOUT $_; }
-' "$wlog" < "$work/out" &
+# The subshell is what blocks in open(fifo). Doing that open in the parent
+# (macOS bash 3.2 applies a background redirection before fork) never reaches
+# the writer, so the command never acks the fake clock and the step sits
+# until its timeout. iOS run 47788972279 job 146529119829: healthy was still
+# alive when a 15s alarm killed it.
+(
+  perl -e '
+    my $log = $ARGV[0];
+    open(my $f, ">", $log) or exit 1;
+    select $f; $| = 1;
+    select STDOUT; $| = 1;
+    while (<STDIN>) { print $f $_; print STDOUT $_; }
+  ' "$wlog" < "$work/out"
+) &
 log_pid=$!
 # cmd_pid is the command itself: perl setpgid/setpgrp then exec, so the
 # pid does not change and the new group id is that pid. Do not try to
