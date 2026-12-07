@@ -260,6 +260,13 @@ wait_kill() {
 cmd_alive() {
   local st
   [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  # ps on a booted Duo runner is seconds per call. Polling it on every fake-clock
+  # tick made healthy and quiet take ~100s each (job 146539351353) and the
+  # 5 minute step died on the next case. kill -0 is the poll. The grace
+  # decision uses cmd_alive_real, and the parent reap uses the job table.
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    return 0
+  fi
   st=$(ps -o state= -p "$cmd_pid" 2>/dev/null) || return 1
   # Empty or whitespace-only: process is already gone. Do not treat that as alive.
   case $st in
@@ -270,6 +277,22 @@ cmd_alive() {
     *Z*) return 1 ;;
   esac
   return 0
+}
+
+# Grace / fail-fast only. One ps, not a poll. A zombie must not become 124.
+cmd_alive_real() {
+  local st
+  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    cmd_alive
+    return $?
+  fi
+  st=$(ps -o state= -p "$cmd_pid" 2>/dev/null || true)
+  case $st in
+    *Z*) return 1 ;;
+    *[![:space:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # True when pgid still has a member that is not a zombie.
@@ -334,7 +357,7 @@ bounded() {
   local seconds=$1
   shift
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    local start nowv pid spins st
+    local start nowv pid spins
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
     case $start in
       ''|*[!0-9]*) start=0 ;;
@@ -343,20 +366,16 @@ bounded() {
     pid=$!
     spins=0
     while kill -0 "$pid" 2>/dev/null; do
-      st=$(ps -o state= -p "$pid" 2>/dev/null || true)
-      case $st in
-        *Z*) break ;;
-        *[![:space:]]*) ;;
-        *) break ;;
-      esac
       nowv=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
       case $nowv in
         ''|*[!0-9]*) nowv=$start ;;
       esac
       spins=$((spins + 1))
-      # 200 yields is a few seconds. A live child that never exits (and
-      # cannot move this clock) is killed here instead of spinning until
-      # the step timeout. A child that already exited breaks above.
+      # No ps in this loop: on the Duo runner that is seconds per call.
+      # kill -0 stays true for a macOS zombie, so a finished child is
+      # reaped after 200 yields (~2s) instead of on the first look.
+      # A child that is still running then is killed. 200 yields is above
+      # the 1.2s simctl delay in the test and below the step timeout.
       if (( nowv - start >= seconds || spins >= 200 )); then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
@@ -447,7 +466,7 @@ monitor() {
       # when the step had left Launch left a live post-kill hang until the
       # job timeout. A step change before grace still clears killed_at, so a
       # launch that moved on inside the window is not a hang.
-      if cmd_alive; then
+      if cmd_alive_real; then
         fail_fast "launch still stuck $(( tick - killed_at )) s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
       else
         # Recovery ended and the leader is already gone. Reap the group.
@@ -621,22 +640,41 @@ fi
 # leader has already died (the loop never runs in that case). A natural
 # EOF is not a lost log; the killed-copier hook is. If the leader is gone
 # and the copier is still blocked, group members are holding the fifo.
+# Job-table check. ps is not used. "Done" is an exited command, including a
+# macOS zombie that still answers kill -0. The monitor is a subshell and
+# cannot see this table; only the parent reaps.
+fake_cmd_gone() {
+  local line
+  line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+  case $line in
+    *Running*|*Suspended*) return 1 ;;
+    *Done*|*Exit*|*Killed*|*Terminated*) return 0 ;;
+  esac
+  kill -0 "$cmd_pid" 2>/dev/null || return 0
+  return 1
+}
+
 reap_spins=0
-while cmd_alive; do
-  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
-    break
-  fi
+while true; do
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    if fake_cmd_gone; then
+      break
+    fi
     reap_spins=$((reap_spins + 1))
-    # 10s. A fake-clock case that is still in this loop is stuck; production
+    # 15s. A fake-clock command still running here is stuck. Production
     # (no fake clock) keeps waiting for the real command.
-    if (( reap_spins >= 100 )); then
-      echo "::error::ui-launch-watchdog: fake-clock command still alive after 10s" >&2
+    if (( reap_spins >= 300 )); then
+      echo "::error::ui-launch-watchdog: fake-clock command still alive after 15s" >&2
       stop_command_tree
       exit 2
     fi
+  elif ! cmd_alive; then
+    break
   fi
-  sleep 0.1
+  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+    break
+  fi
+  sleep 0.05
 done
 if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
   if [[ -e $work/copier_killed ]] || cmd_alive; then

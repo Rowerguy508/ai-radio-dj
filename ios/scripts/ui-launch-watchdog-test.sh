@@ -98,10 +98,11 @@ export FAKE_WAIT
 
 cat > "$tmp/fake-simctl" << 'EOF2'
 #!/usr/bin/env bash
-# Longer than the old 1s SIMCTL_BOUND. perl's alarm used to kill this
-# process before terminate wrote KILLED, the launch stayed on Launch, and
-# fail-fast returned 124 instead of 65. The production cap is 60s.
-sleep 1.2
+# FAKE_SIMCTL_DELAY is the 1.2s stall repro. Unset, simctl returns at once.
+# A 1s bound used to SIGALRM this process before KILLED was written.
+if [[ -n ${FAKE_SIMCTL_DELAY:-} ]]; then
+  sleep "$FAKE_SIMCTL_DELAY"
+fi
 # Handles every simctl subcommand the watchdog invokes:
 #   spawn <udid> launchctl list  — launchctl diag line
 #   terminate <udid> <bundle>    — recovery (writes KILLED)
@@ -311,6 +312,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     FAKE_POSTKILL_EXIT_AFTER="${FAKE_POSTKILL_EXIT_AFTER:-}" \
     FAKE_SPAWN_DELAY="${FAKE_SPAWN_DELAY:-}" \
     FAKE_TERMINATE_HOLD="${FAKE_TERMINATE_HOLD:-}" \
+    FAKE_SIMCTL_DELAY="${FAKE_SIMCTL_DELAY:-}" \
     DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
@@ -342,6 +344,15 @@ run_wd hang --state-file "$tmp/state"
 [[ $(cat "$tmp/state") -eq 1 ]] || fail "recovery was not counted in the state file"
 [[ $out != *'::error::'* ]] || fail "recovered hang printed ::error::"
 printf '%s\n' "$out" > "$tmp/hang.log"
+
+# 1.2s is longer than the old 1s simctl alarm. The bound is the production
+# 60s cap, and the fake clock never arms perl's alarm. Same expected 65.
+FAKE_SIMCTL_DELAY=1.2
+case_label=simctl-delay
+run_wd hang --state-file "$tmp/state-delay"
+unset case_label FAKE_SIMCTL_DELAY
+[[ $code -eq 65 ]] || fail "1.2s simctl delay exited $code, want 65"
+[[ $out != *'::error::'* && $out != *FAILFAST* ]] || fail "1.2s simctl delay fail-fasted"
 
 # 3f. simctl spawn that never exits. bounded() runs on the monitor, so the
 # fake clock does not move while it waits, and a macOS zombie still answers
