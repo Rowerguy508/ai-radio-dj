@@ -61,3 +61,42 @@ jobs:
             echo "- ref: \`${TARGET_REF}\` at \`${sha}\`"
             echo "- Result: https://github.com/${GH_REPO}/actions/workflows/ios.yml?query=event%3Aworkflow_dispatch+branch%3A${TARGET_REF//\//%2F}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Same GitHub-hosted runner as the Duo UI job in ios.yml (runs-on: xcode-27).
+  # One pass of the launch scripts can miss a stall around the 1s boundary, so
+  # repeat both on one machine and fail at the first bad iteration. Fakes only:
+  # neither script boots a simulator. No new trigger; this runs when the
+  # schedule or the existing workflow_dispatch above starts this workflow.
+  # 30 min covers 10 passes of a script whose single Duo step is capped at 5,
+  # and still stops a stuck pass. -Atlas
+  watchdog-stress:
+    name: Launch watchdog stress (10x, no simulator)
+    if: github.repository == 'Rowerguy508/ai-radio-dj'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Repeat launch watchdog and retry script tests
+        run: |
+          set -euo pipefail
+          run_iter() {
+            local script="$1"
+            local i="$2"
+            local log
+            log="${RUNNER_TEMP}/stress-$(basename "$script")-${i}.log"
+            echo "iteration ${i}: ${script}"
+            if ! "$script" >"$log" 2>&1; then
+              echo "iteration ${i} failed: ${script}"
+              echo "iteration ${i} FAIL lines:"
+              grep -F 'FAIL:' "$log" || true
+              echo "---- iteration ${i} log (last 120 lines) ----"
+              tail -n 120 "$log"
+              exit 1
+            fi
+          }
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            run_iter ios/scripts/ui-launch-watchdog-test.sh "$i"
+            run_iter ios/scripts/ui-launch-timeout-retry-test.sh "$i"
+          done

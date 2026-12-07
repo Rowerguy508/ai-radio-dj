@@ -354,16 +354,41 @@ unset case_label FAKE_SIMCTL_DELAY
 [[ $code -eq 65 ]] || fail "1.2s simctl delay exited $code, want 65"
 [[ $out != *'::error::'* && $out != *FAILFAST* ]] || fail "1.2s simctl delay fail-fasted"
 
-# 3f. simctl spawn that never exits. bounded() runs on the monitor, so the
-# fake clock does not move while it waits, and a macOS zombie still answers
+# 3f. simctl spawn that never exits. bounded() runs on the monitor, so
+# pace() is not moving the injected clock, and a macOS zombie still answers
 # kill -0. The wait has to end on its own (run 47777726925 job 146490189847
 # sat here until the 5 minute step timeout, with no FAIL line).
+# bounded() already kills when that clock has moved by its bound (the same
+# number perl's alarm uses) or after 200 wall-clock yields. A plain
+# `sleep 60` never moves the clock, so only the yields ended the wait:
+# ~2s here, then 23s, 28s, and 36s on the Duo runner, against the 50s cap.
+# Each yield below adds one second to the injected clock until that bound,
+# then sleep 60 keeps the spawn from exiting on its own. The cap stays 50.
 cat > "$tmp/fake-simctl-block" << 'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$SIM_CALLS"
 case $1 in
   terminate) : > "$KILLED" ;;
-  spawn) exec sleep 60 ;;
+  spawn)
+    if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} && -f ${DUO_LAUNCH_FAKE_CLOCK} ]]; then
+      start=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+      start=${start//[[:space:]]/}
+      case $start in ''|*[!0-9]*) start=0 ;; esac
+      bound=${DUO_LAUNCH_DIAG_SECONDS:-20}
+      case $bound in ''|*[!0-9]*) bound=20 ;; esac
+      while :; do
+        cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+        cur=${cur//[[:space:]]/}
+        case $cur in ''|*[!0-9]*) cur=$start ;; esac
+        if (( cur - start >= bound )); then
+          break
+        fi
+        echo $((cur + 1)) > "$DUO_LAUNCH_FAKE_CLOCK"
+      done
+    fi
+    # Still running. bounded() kills this. If it does not, 60s misses the 50s cap.
+    exec sleep 60
+    ;;
 esac
 exit 0
 EOF
@@ -374,9 +399,8 @@ case_label=bounded-spawn
 run_wd hang --state-file "$tmp/state-block"
 unset case_label
 DUO_LAUNCH_SIMCTL=$tmp/fake-simctl
-# 200 yields is ~2s here and was 23s, then 28s, on the Duo runner.
-# The sleep is 60s and the cap is 50s: 50 covers that stretch, and a
-# bounded() that lets the 60s sleep finish cannot pass. Exit stays 65.
+# The sleep is 60s and the cap is 50s. A bounded() that lets the sleep
+# finish cannot pass. Exit stays 65.
 [[ $((SECONDS - block_t0)) -lt 50 ]] || fail "blocking spawn took $((SECONDS - block_t0))s"
 [[ $code -eq 65 ]] || fail "blocking spawn recovered hang exited $code, want 65"
 
