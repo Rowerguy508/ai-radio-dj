@@ -34,23 +34,19 @@ tmp=$(mktemp -d)
 trap 'if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true; fi; rm -rf "$tmp"' EXIT
 
 # Fast variables: production defaults stay 120 / 30 / 1 / 2 / 20 / 60 / 3.
-# The hosted macOS run of these tests took ~3 min (run 47407427869: 184 s) and
-# sometimes hit the 5 min step timeout, because the diag/simctl/kill-wait
-# bounds were hardcoded and the fake hangs used multi-second sleeps. The
-# overrides keep every case; they only shrink the waits.
-# HANG 2, not 1: now() is date +%s, so HANG=1 can expire on the next poll
-# after Launch appears (the same or next wall-clock second). The quiet case
-# only leaves Launch after 0.2 s, and a line-buffered log makes Launch
-# visible immediately, so the watchdog can terminate a healthy quiet run
-# (1 of 20 stress loops under bash 3.2). 2 s cannot expire in the same
-# second and is still tiny next to the production 120 s.
+# Time comes from DUO_LAUNCH_FAKE_CLOCK, not date +%s. Each poll adds 1,
+# so HANG 2 is two ticks and GRACE 3 is three ticks, with no wall-clock
+# rounding. A stall is DUO_LAUNCH_CLOCK_JUMP_SECONDS added once to that file.
+# The command acks each tick (DUO_LAUNCH_FAKE_CLOCK_ACK) before the watchdog
+# takes the next one, so a slow runner cannot expire grace early or late.
 export DUO_LAUNCH_HANG_SECONDS=2
-# GRACE 3, not 1: now() is date +%s, so GRACE=1 can expire in the same
-# wall-clock second as the kill and fail-fast (exit 124) before the fake
-# recovery finishes. 3 s is still tiny next to the production 30 s.
 export DUO_LAUNCH_KILL_GRACE_SECONDS=3
 export DUO_LAUNCH_MAX_RECOVERIES=1
 export DUO_LAUNCH_POLL_SECONDS=0.1
+echo 1000000 > "$tmp/clock"
+echo 1000000 > "$tmp/clock.ack"
+export DUO_LAUNCH_FAKE_CLOCK="$tmp/clock"
+export DUO_LAUNCH_FAKE_CLOCK_ACK="$tmp/clock.ack"
 # DIAG stays 20, the production default. 1 s SIGALRM'd simctl spawn on a
 # slow runner before the fake wrote the launchctl line (iOS run 47663868550,
 # Duo UI job 146127380177: recovered hang still exited 65, the diag line was
@@ -92,10 +88,9 @@ exec "$tmp/fake-simctl" "\$@"
 EOF2
 chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
 export PATH="$tmp/bin:$PATH"
-# Fake hang/stuck loops must outlast one recover or fail-fast cycle
-# (HANG + diagnostic + simctl bound + GRACE + kill-wait) plus a margin
-# for date +%s rounding and a slow runner, not a fixed 5–10 s cap.
-FAKE_WAIT=$((DUO_LAUNCH_HANG_SECONDS + DUO_LAUNCH_DIAG_SECONDS + DUO_LAUNCH_SIMCTL_BOUND_SECONDS + DUO_LAUNCH_KILL_GRACE_SECONDS + DUO_LAUNCH_KILL_WAIT_SECONDS + 5))
+# Cap on fake-clock ticks a command will ack while staying in Launch.
+# Fail-fast is a handful of ticks; this only stops a leaked child.
+FAKE_WAIT=$((DUO_LAUNCH_HANG_SECONDS + DUO_LAUNCH_KILL_GRACE_SECONDS + 20))
 export FAKE_WAIT
 
 cat > "$tmp/fake-simctl" << 'EOF2'
@@ -112,17 +107,19 @@ case $1 in
     # step, so a grace check cannot run before that line exists.
     if [[ -n ${FAKE_TERMINATE_HOLD:-} ]]; then
       i=0
-      while [[ ! -e $FAKE_TERMINATE_HOLD && $i -lt 400 ]]; do
-        sleep 0.05
+      while [[ ! -e $FAKE_TERMINATE_HOLD && $i -lt 5000 ]]; do
+        sleep 0.01
         i=$((i + 1))
       done
     fi
     ;;
   spawn)
     # Same line whether called as fake-simctl or `xcrun simctl spawn … launchctl`.
-    # FAKE_SPAWN_DELAY holds the line back so a too-small diag alarm is visible.
-    if [[ -n ${FAKE_SPAWN_DELAY:-} && ${FAKE_SPAWN_DELAY} != 0 ]]; then
-      sleep "$FAKE_SPAWN_DELAY"
+    # FAKE_SPAWN_DELAY moves the fake clock forward so a too-small diag bound
+    # is visible without sleeping.
+    if [[ -n ${FAKE_SPAWN_DELAY:-} && ${FAKE_SPAWN_DELAY} != 0 && -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+      cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+      echo $(( cur + FAKE_SPAWN_DELAY )) > "$DUO_LAUNCH_FAKE_CLOCK"
     fi
     echo "UIKitApplication:com.aerodj.app[0x1c2d][rb-legacy]	4321	-"
     ;;
@@ -142,6 +139,46 @@ echo x >> "$COUNT"
 n=$(( $(wc -l < "$COUNT") ))
 mode=$(echo "$MODES" | cut -d, -f"$n")
 T='AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement'
+
+# Ack the fake clock so the watchdog can take the next tick. hold_until
+# returns when N distinct clock values have been seen and leaves the last
+# one unacked, so the caller can print a step line before the watchdog
+# reads the log. Nothing here sleeps for a simulated second.
+clock_get() { cat "$DUO_LAUNCH_FAKE_CLOCK"; }
+ack() { clock_get > "$DUO_LAUNCH_FAKE_CLOCK_ACK"; }
+hold_until() {
+  local n=$1 seen cur count=0 spins=0
+  seen=$(clock_get)
+  echo "$seen" > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
+  while [[ $count -lt $n ]]; do
+    cur=$(clock_get)
+    if [[ $cur != "$seen" ]]; then
+      seen=$cur
+      count=$((count + 1))
+      if [[ $count -ge $n ]]; then
+        return 0
+      fi
+      echo "$seen" > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
+      spins=0
+    else
+      spins=$((spins + 1))
+      [[ $spins -lt 5000 ]] || return 1
+      sleep 0.01
+    fi
+  done
+}
+wait_killed() {
+  local cur spins=0
+  while [[ ! -e $KILLED ]]; do
+    cur=$(clock_get)
+    echo "$cur" > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
+    spins=$((spins + 1))
+    [[ $spins -lt 5000 ]] || return 1
+    sleep 0.01
+  done
+  ack
+}
+
 echo "$$" > "$PIDFILE"
 echo "Test Suite 'ArrangementPaneTests' started at 2026-12-04 17:30:53.540."
 echo "Test Case '-[$T]' started."
@@ -152,30 +189,30 @@ echo "    t =     0.19s     Launch com.aerodj.app"
 echo "2026-12-04 17:30:57.889 xcodebuild[11880:39997] [MT] IDELaunchParametersSnapshot: no debugger version"
 case $mode in
   healthy)
-    sleep 0.2
+    hold_until 1 || exit 99
     echo "    t =     1.40s         Setting up automation session"
     echo "    t =     1.60s Tear Down"
     echo "Test Case '-[$T]' passed (1.700 seconds)."
+    ack
     exit 0 ;;
   quiet)
-    # Launch is brief, then the automation session sits quietly longer than the
-    # bound (the real "Wait for com.aerodj.app to idle" is quiet for about 60 s).
-    # Longer than HANG: no watchdog action.
-    sleep 0.2
+    # One tick on Launch (under HANG), then a non-Launch step that stays
+    # quiet for longer than HANG. The watchdog must not treat that as a hang.
+    hold_until 1 || exit 99
     echo "    t =     1.40s         Setting up automation session"
-    sleep 1.2
+    ack
+    hold_until $(( ${DUO_LAUNCH_HANG_SECONDS:-2} + 1 )) || exit 99
     echo "    t =     4.50s         Wait for com.aerodj.app to idle"
     echo "Test Case '-[$T]' passed (4.700 seconds)."
+    ack
     exit 0 ;;
   hang|hangx|hangz)
-    # Poll tightly for the terminate marker; give up after FAKE_WAIT s.
-    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
-    while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
-    [[ -e $KILLED ]] || exit 99
-    # Stall repro: stay in Launch after the kill long enough that a wall-clock
-    # jump larger than GRACE would fail-fast before this command exits 65.
+    wait_killed || exit 99
+    # Stay in Launch across the post-kill stall tick and one normal poll,
+    # then exit 65. The stall is a clock jump, not a real sleep.
     if [[ -n ${FAKE_AFTER_KILL_SLEEP:-} && ${FAKE_AFTER_KILL_SLEEP} != 0 ]]; then
-      sleep "$FAKE_AFTER_KILL_SLEEP"
+      hold_until 2 || exit 99
+      ack
     fi
     # hangz: exit 65 while last_step is still Launch so the grace skip path
     # can run (a Tear Down line would clear killed_at first).
@@ -183,7 +220,6 @@ case $mode in
       exit 65
     fi
     if [[ $mode == hangx ]]; then
-      # An error text none of the retry script's launch patterns know: only the watchdog marker makes it retryable.
       echo "/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[$T] : Application 'com.aerodj.app' is not running (state 1)"
     else
       echo "/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[$T] : Application 'com.aerodj.app' does not have a process ID"
@@ -194,39 +230,34 @@ case $mode in
     echo "Failing tests:"
     echo "	ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement()"
     echo "** TEST EXECUTE FAILED **"
+    ack
     exit 65 ;;
   term0)
     # Stay in Launch. Catch TERM and exit 0 so a fail-fast kill must not
     # be reported as a green run (status 0 is not > 128).
     trap 'exit 0' TERM
-    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
-    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    hold_until "${FAKE_WAIT:-30}" || exit 99
     exit 0 ;;
   postkill)
-    # After the kill, leave Launch and stay alive. A live command past GRACE
-    # must still fail fast (pre-#758), not wait out the job timeout.
-    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
-    while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
-    [[ -e $KILLED ]] || exit 99
+    # After the kill, leave Launch. A stall must not fail-fast once the
+    # step has moved on; the command's own exit is kept.
+    wait_killed || exit 99
     echo "    t =     4.00s         Setting up automation session"
     if [[ -n ${FAKE_TERMINATE_HOLD:-} ]]; then
       : > "$FAKE_TERMINATE_HOLD"
     fi
-    # Short exit: prove a stall did not fail-fast once the step left Launch.
-    # The long sleep is the live hang (fail-fast while still on Launch is the
-    # stuck case; this one has already moved on).
+    ack
     if [[ -n ${FAKE_POSTKILL_EXIT_AFTER:-} ]]; then
-      sleep "$FAKE_POSTKILL_EXIT_AFTER"
+      hold_until 1 || exit 99
+      ack
       exit 0
     fi
-    i=0
-    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    hold_until "${FAKE_WAIT:-30}" || exit 99
     exit 0 ;;
   stuck)
-    # Stay in Launch until fail-fast kills us, but cap at FAKE_WAIT so a
-    # leaked child cannot hold the test's command substitution for minutes.
-    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
-    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    # Stay in Launch until fail-fast kills us. FAKE_WAIT caps the ticks
+    # so a leaked child cannot spin forever.
+    hold_until "${FAKE_WAIT:-30}" || exit 99
     exit 0 ;;
 esac
 EOF2
@@ -249,6 +280,8 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+    DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+    DUO_LAUNCH_FAKE_CLOCK_ACK="${DUO_LAUNCH_FAKE_CLOCK_ACK:-}" \
     FAKE_AFTER_KILL_SLEEP="${FAKE_AFTER_KILL_SLEEP:-}" \
     FAKE_POSTKILL_EXIT_AFTER="${FAKE_POSTKILL_EXIT_AFTER:-}" \
     FAKE_SPAWN_DELAY="${FAKE_SPAWN_DELAY:-}" \
@@ -449,6 +482,8 @@ e2e=$(env MODES="hang,healthy" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK="${DUO_LAUNCH_FAKE_CLOCK_ACK:-}" \
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e_code=$?
 set -e
@@ -470,6 +505,8 @@ e2e2=$(env MODES="hang,stuck" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls"
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK="${DUO_LAUNCH_FAKE_CLOCK_ACK:-}" \
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state2" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e2_code=$?
 set -e
@@ -495,6 +532,8 @@ k0=$(env DUO_LAUNCH_GRACE_SKIP_FILE="$tmp/grace_skip" PATH="$PATH" MODES=hangz C
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK="${DUO_LAUNCH_FAKE_CLOCK_ACK:-}" \
   "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-k0" -- "$tmp/fake-xcodebuild" -scheme X)
 k0_code=$?
 set -e
@@ -517,7 +556,9 @@ cop0=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
-  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'echo hello; sleep 3; exit 0')
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'echo hello; while :; do :; done')
 cop0_code=$?
 set -e
 [[ $cop0_code -ne 0 ]] || fail "killed copier + exit 0 exited $cop0_code, want non-zero"
@@ -529,8 +570,7 @@ set -e
 # a no-op). The watchdog must kill the command itself. Bound the invocation
 # so a hang cannot stall the suite.
 set +e
-inf_start=$(date +%s)
-inf=$(perl -e 'alarm 10; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+inf=$(perl -e 'alarm 30; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -539,11 +579,11 @@ inf=$(perl -e 'alarm 10; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SEC
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
   "$WATCHDOG" --udid FAKE-UDID -- sh -c 'while :; do echo line; done')
 inf_code=$?
-inf_elapsed=$(( $(date +%s) - inf_start ))
 set -e
-[[ $inf_elapsed -lt 8 ]] || fail "infinite writer hung ${inf_elapsed}s after the copier died"
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 [[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 
@@ -555,8 +595,7 @@ set -e
 sleep_pidfile=$tmp/sleep300.pid
 rm -f "$sleep_pidfile"
 set +e
-nest_start=$(date +%s)
-nest=$(perl -e 'alarm 12; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+nest=$(perl -e 'alarm 30; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -565,17 +604,12 @@ nest=$(perl -e 'alarm 12; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SE
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
   DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
   "$WATCHDOG" --udid FAKE-UDID -- sh -c 'sleep 300 & echo $! > "$1"; exec yes' sh "$sleep_pidfile")
 nest_code=$?
-nest_elapsed=$(( $(date +%s) - nest_start ))
 set -e
 nest_pid=$(tr -d ' \n' < "$sleep_pidfile" 2>/dev/null || true)
-if [[ $nest_elapsed -ge 10 ]]; then
-  if [[ -n $nest_pid ]]; then
-    kill -KILL "$nest_pid" 2>/dev/null || true
-  fi
-  fail "non-writing group member hung ${nest_elapsed}s"
-fi
 if [[ -z $nest_pid ]]; then
   fail "non-writing group member never started"
 fi

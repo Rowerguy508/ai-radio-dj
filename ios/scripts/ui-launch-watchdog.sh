@@ -79,6 +79,13 @@
 #   DUO_LAUNCH_GRACE_SKIP_FILE      written when fail-fast is skipped because the command already exited
 #   DUO_LAUNCH_KILL_COPIER_SECONDS  kill the log copier after this many seconds
 #   DUO_LAUNCH_CLOCK_JUMP_SECONDS   add this many seconds to now() after killed_at is recorded
+#   DUO_LAUNCH_FAKE_CLOCK           test-only file of the integer clock. Unset in production,
+#                                   which keeps date +%s and real sleeps. When set, each poll
+#                                   advances that file by 1 and a stall is one added jump.
+#   DUO_LAUNCH_FAKE_CLOCK_ACK       test-only. The command writes the clock value it has seen.
+#                                   A poll does not start the next tick until this catches up
+#                                   or the command has exited, so the result does not depend on
+#                                   how slow the runner is to schedule either process.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -129,18 +136,86 @@ trap cleanup EXIT
 trap 'if [[ -n $cmd_pid ]]; then stop_command_tree; fi; exit 143' INT TERM
 
 # Test hook (unset in production): after killed_at is recorded, now() adds
-# DUO_LAUNCH_CLOCK_JUMP_SECONDS once the clock_jump file exists. A real stall
-# moves date +%s the same way and does not step backwards afterwards.
-now() {
-  local t
-  t=$(date +%s)
+# DUO_LAUNCH_CLOCK_JUMP_SECONDS. A real stall moves the clock forward and
+# does not step backwards. The fake clock writes the jump into its file
+# once. date +%s adds it on every later read, so the first gap is the jump
+# and later gaps are real seconds again.
+jump_seconds() {
+  local add=0
   if [[ -n ${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-} && -f ${work}/clock_jump ]]; then
     case $DUO_LAUNCH_CLOCK_JUMP_SECONDS in
       ''|*[!0-9]*) ;;
-      *) t=$(( t + DUO_LAUNCH_CLOCK_JUMP_SECONDS )) ;;
+      *) add=$DUO_LAUNCH_CLOCK_JUMP_SECONDS ;;
     esac
   fi
+  echo "$add"
+}
+
+now() {
+  local t add
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    t=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    if [[ ! -f ${work}/clock_jump_applied ]]; then
+      add=$(jump_seconds)
+      if (( add > 0 )); then
+        t=$(( t + add ))
+        echo "$t" > "$DUO_LAUNCH_FAKE_CLOCK"
+        : > "${work}/clock_jump_applied"
+      fi
+    fi
+    echo "$t"
+    return
+  fi
+  t=$(date +%s)
+  add=$(jump_seconds)
+  if (( add > 0 )); then
+    t=$(( t + add ))
+  fi
   echo "$t"
+}
+
+# One poll. Production sleeps POLL seconds. The fake clock advances one
+# integer second, then waits until the command has observed that value.
+pace() {
+  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    sleep "$POLL"
+    return
+  fi
+  local t a
+  t=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+  t=$(( t + 1 ))
+  echo "$t" > "$DUO_LAUNCH_FAKE_CLOCK"
+  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK_ACK:-} ]]; then
+    # No handshake (copier-death cases). Yield once so the copier killer,
+    # which watches this same file, is scheduled. The tick is still 1.
+    sleep 0.01
+    return
+  fi
+  while cmd_alive; do
+    a=$(cat "$DUO_LAUNCH_FAKE_CLOCK_ACK" 2>/dev/null || echo 0)
+    [[ $a -ge $t ]] && return 0
+    sleep 0.01
+  done
+}
+
+# After TERM, production waits KILL_WAIT real seconds. The fake clock moves
+# that many seconds and yields until the command has exited or is clearly
+# still alive (a trap that exits 0 runs; a process that ignores TERM does not).
+wait_kill() {
+  local i t
+  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    sleep "$KILL_WAIT"
+    return
+  fi
+  if (( KILL_WAIT > 0 )); then
+    t=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    echo $(( t + KILL_WAIT )) > "$DUO_LAUNCH_FAKE_CLOCK"
+  fi
+  i=0
+  while cmd_alive && (( i < 200 )); do
+    sleep 0.01
+    i=$(( i + 1 ))
+  done
 }
 
 # True only if cmd_pid is a live, non-zombie process. On macOS, kill -0 succeeds
@@ -187,7 +262,7 @@ stop_command_tree() {
     ''|0|"$self_pgid")
       if cmd_alive; then
         kill -TERM "$cmd_pid" 2>/dev/null || true
-        sleep "$KILL_WAIT"
+        wait_kill
         if cmd_alive; then
           kill -KILL "$cmd_pid" 2>/dev/null || true
         fi
@@ -197,7 +272,7 @@ stop_command_tree() {
   esac
   kill -TERM -- "-$pgid" 2>/dev/null || true
   if group_has_live "$pgid"; then
-    sleep "$KILL_WAIT"
+    wait_kill
     kill -KILL -- "-$pgid" 2>/dev/null || true
   fi
 }
@@ -218,6 +293,23 @@ stop_lost_logger() {
 bounded() {
   local seconds=$1
   shift
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    local start nowv pid
+    start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    "$@" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      nowv=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+      if (( nowv - start >= seconds )); then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        return 142
+      fi
+      sleep 0.01
+    done
+    wait "$pid"
+    return $?
+  fi
   perl -e 'alarm shift; exec @ARGV' "$seconds" "$@"
 }
 
@@ -333,10 +425,10 @@ monitor() {
         stop_command_tree
         return
       fi
-      sleep "$POLL"
+      pace
       continue
     fi
-    sleep "$POLL"
+    pace
     line=$(last_step)
     [[ -n $line ]] || continue
     if [[ $line != "$key" ]]; then
@@ -412,8 +504,22 @@ monitor &
 monitor_pid=$!
 
 # Test hook only: kill the log copier after N seconds (unset in production).
+# The fake clock waits until the monitor has advanced N ticks, not wall time.
 if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS} != 0 ]]; then
-  ( sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"; : > "$work/copier_killed"; kill -KILL "$log_pid" 2>/dev/null ) &
+  (
+    if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+      start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+      while :; do
+        cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+        [[ $(( cur - start )) -ge $DUO_LAUNCH_KILL_COPIER_SECONDS ]] && break
+        sleep 0.01
+      done
+    else
+      sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"
+    fi
+    : > "$work/copier_killed"
+    kill -KILL "$log_pid" 2>/dev/null
+  ) &
 fi
 
 # Test hook only (DUO_LAUNCH_GRACE_SKIP_FILE): do not reap until the monitor
@@ -421,11 +527,20 @@ fi
 # sleep race (parent reaps before grace) would miss that path.
 if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
   waited=0
-  bound=$((GRACE + HANG + 10))
-  while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt $bound ]]; do
-    sleep 1
-    waited=$((waited + 1))
-  done
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    # Yield until the monitor records the skip. The cap is a deadlock
+    # backstop, not a grace measurement.
+    while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt 5000 ]]; do
+      sleep 0.01
+      waited=$((waited + 1))
+    done
+  else
+    bound=$((GRACE + HANG + 10))
+    while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt $bound ]]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+  fi
 fi
 # Reap the command. If the copier is gone, stop the group even when the
 # leader has already died (the loop never runs in that case). A natural
