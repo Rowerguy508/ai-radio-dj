@@ -274,47 +274,52 @@ wait_kill() {
   done
 }
 
+# 0 if ps shows a non-zombie state, or ps did not return (rc>128).
+# 1 if the state is Z, empty, or ps failed with a normal error.
+# A wedged ps is not proof the command died: same rule as group_has_live.
+# Callers that poll still end. pace and wait_kill cap their spins. The
+# parent reap loop breaks when kill -0 fails or the copier exits, and each
+# ps here is already capped at 2s. The monitor reaches fail-fast / KILL
+# on a live command instead of treating a stuck ps as "already exited".
+ps_state_alive() {
+  local st rc
+  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
+  rc=$?
+  if (( rc > 128 )); then
+    return 0
+  fi
+  case $st in
+    *Z*) return 1 ;;
+    *[![:space:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # True only if cmd_pid is a live, non-zombie process. On macOS, kill -0 succeeds
 # for a zombie until the parent reaps it; treating that as "still running" made
 # fail-fast turn a recovered 65 into 124. An empty ps state (process already
 # gone, or ps could not see it) is not alive either: a missing state used to
 # fall through to "alive" and the same 124.
 cmd_alive() {
-  local st
   [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
   # ps on a booted Duo runner is seconds per call. Polling it on every fake-clock
   # tick made healthy and quiet take ~100s each (job 146539351353) and the
   # 5 minute step died on the next case. kill -0 is the poll. The grace
-  # decision uses cmd_alive_real, and the parent reap uses the job table.
+  # decision and the lost-log decision use cmd_alive_real, and the parent
+  # reap uses the job table.
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     return 0
   fi
-  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null) || return 1
-  # Empty or whitespace-only: process is already gone. Do not treat that as alive.
-  case $st in
-    *[![:space:]]*) ;;
-    *) return 1 ;;
-  esac
-  case $st in
-    *Z*) return 1 ;;
-  esac
-  return 0
+  ps_state_alive
+  return $?
 }
 
-# Grace / fail-fast only. One ps, not a poll. A zombie must not become 124.
+# One ps, not a poll. A zombie must not become 124, and must not turn a
+# natural copier EOF into "command log was lost". A timed-out ps is alive.
 cmd_alive_real() {
-  local st
   [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
-  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    cmd_alive
-    return $?
-  fi
-  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null || true)
-  case $st in
-    *Z*) return 1 ;;
-    *[![:space:]]*) return 0 ;;
-    *) return 1 ;;
-  esac
+  ps_state_alive
+  return $?
 }
 
 # ps on a Duo Mac can sit for minutes inside a wedged simulator process
@@ -406,7 +411,7 @@ bounded() {
   local seconds=$1
   shift
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    local start nowv pid spins
+    local start nowv pid spins line
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
     case $start in
       ''|*[!0-9]*) start=0 ;;
@@ -415,16 +420,26 @@ bounded() {
     pid=$!
     spins=0
     while kill -0 "$pid" 2>/dev/null; do
+      # macOS kill -0 stays true for a zombie. The jobs table already says
+      # Done. Reap that immediately. Waiting out 200 sleep 0.01 yields made
+      # the first hang 142s and simctl-delay 66s on hosted run 47907844191
+      # (each yield was scheduled late). A child that is still Running is
+      # not reaped here.
+      line=$(jobs -l 2>/dev/null | awk -v p="$pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+      case $line in
+        *Done*|*Exit*|*Killed*|*Terminated*)
+          wait "$pid" 2>/dev/null
+          return $?
+          ;;
+      esac
       nowv=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
       case $nowv in
         ''|*[!0-9]*) nowv=$start ;;
       esac
       spins=$((spins + 1))
       # No ps in this loop: on the Duo runner that is seconds per call.
-      # kill -0 stays true for a macOS zombie, so a finished child is
-      # reaped after 200 yields (~2s) instead of on the first look.
-      # A child that is still running then is killed. 200 yields is above
-      # the 1.2s simctl delay in the test and below the step timeout.
+      # A child that is still running is killed when the injected clock
+      # has moved by the bound, or after 200 yields. The cap stays 200.
       if (( nowv - start >= seconds || spins >= 200 )); then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
@@ -535,7 +550,11 @@ monitor() {
         # (SIGPIPE, or `sleep 300 & exec yes`). A natural EOF with no
         # survivors is stop_command_tree's no-op; the killed-copier hook
         # still marks the log lost.
-        if [[ -e $work/copier_killed ]] || cmd_alive; then
+        # cmd_alive_real, not cmd_alive. Under the fake clock cmd_alive is
+        # kill -0 only, and macOS kill -0 succeeds on an unreaped zombie,
+        # so a natural EOF before the reap was "command log was lost".
+        # ps state Z is gone. The monitor cannot see the parent's jobs table.
+        if [[ -e $work/copier_killed ]] || cmd_alive_real; then
           stop_lost_logger
         else
           stop_command_tree
@@ -732,7 +751,9 @@ while true; do
   sleep 0.05
 done
 if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
-  if [[ -e $work/copier_killed ]] || cmd_alive; then
+  # Same zombie rule as the monitor. The parent could use the jobs table
+  # here; cmd_alive_real (ps state Z) matches the monitor, which cannot.
+  if [[ -e $work/copier_killed ]] || cmd_alive_real; then
     stop_lost_logger
   else
     stop_command_tree
