@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # A launch-timeout log may be retried. An assertion failure may not,
 # including when a launch timeout is in the same log.
+# No wall clock: fixtures and a fake xcodebuild that exits immediately.
+# Nothing in this file sleeps or reads the time.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
