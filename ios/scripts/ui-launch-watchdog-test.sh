@@ -47,12 +47,15 @@ echo 1000000 > "$tmp/clock"
 echo 1000000 > "$tmp/clock.ack"
 export DUO_LAUNCH_FAKE_CLOCK="$tmp/clock"
 export DUO_LAUNCH_FAKE_CLOCK_ACK="$tmp/clock.ack"
-# DIAG stays 20, the production default. 1 s SIGALRM'd simctl spawn on a
-# slow runner before the fake wrote the launchctl line (iOS run 47663868550,
-# Duo UI job 146127380177: recovered hang still exited 65, the diag line was
-# absent). A fast spawn still returns immediately; the bound is only a cap.
+# DIAG stays 20 and SIMCTL_BOUND stays 60, the production defaults (#759).
+# A 1s SIGALRM around simctl spawn dropped the launchctl line (iOS run
+# 47663868550, Duo UI job 146127380177). The same 1s bound on terminate
+# kills the fake during a 1.2s stall, before KILLED, so the launch stays
+# on Launch and fail-fast returns 124 instead of 65. The fake clock does
+# not take perl's alarm; every simctl run below keeps that clock set so
+# the alarm cannot arm. The value passed in is still the production cap.
 export DUO_LAUNCH_DIAG_SECONDS=20
-export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=1
+export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60
 export DUO_LAUNCH_KILL_WAIT_SECONDS=0
 # Default: the override points at the same fake the PATH wrappers exec.
 # DUO_LAUNCH_TEST_PATH_FAKE_ONLY=1 leaves the override unset so the watchdog
@@ -95,6 +98,10 @@ export FAKE_WAIT
 
 cat > "$tmp/fake-simctl" << 'EOF2'
 #!/usr/bin/env bash
+# Longer than the old 1s SIMCTL_BOUND. perl's alarm used to kill this
+# process before terminate wrote KILLED, the launch stayed on Launch, and
+# fail-fast returned 124 instead of 65. The production cap is 60s.
+sleep 1.2
 # Handles every simctl subcommand the watchdog invokes:
 #   spawn <udid> launchctl list  — launchctl diag line
 #   terminate <udid> <bundle>    — recovery (writes KILLED)
@@ -265,9 +272,17 @@ esac
 EOF2
 chmod +x "$tmp/fake-xcodebuild"
 
+# bounded() reaches `perl -e 'alarm ...; exec'` only when the fake clock is
+# unset. A simctl run without it would arm a real alarm around the fake.
+require_fake_clock() {
+  [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} && -f $DUO_LAUNCH_FAKE_CLOCK ]] \
+    || fail "fake clock unset; bounded would arm a real alarm around simctl"
+}
+
 run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls in $tmp/sim
   local modes=$1; shift
   local label t0
+  require_fake_clock
   label=${case_label:-$modes}
   if [[ -z ${case_label:-} && -n ${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-} ]]; then
     label="$modes jump=${DUO_LAUNCH_CLOCK_JUMP_SECONDS}"
@@ -528,6 +543,7 @@ set -e
 
 # 7. End to end through the retry script: the stuck launch is killed, only that test is rerun
 #    once (-only-testing), and the job ends green. State file shared by both runs.
+require_fake_clock
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state"
 set +e
 e2e=$(env MODES="hang,healthy" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -551,6 +567,7 @@ grep -qx -- "-only-testing:$TEST_ID" "$tmp/calls" || fail "rerun was not narrowe
 [[ $e2e == *'::warning::Retrying UI tests after a simulator launch hang'* || $e2e == *'::warning::Retrying UI tests after'* ]] || fail "no retry warning: $e2e"
 
 # 7b. End to end, the hang repeats in the rerun: second hang fails fast, exit 124, not retried again.
+require_fake_clock
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state2"
 set +e
 e2e2=$(env MODES="hang,stuck" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -578,6 +595,7 @@ set -e
 # the skip-file handshake (not a sleep race) so the monitor actually reaches
 # the fail-fast / cmd_alive skip and records it. Keep 65, not 124.
 # Production DUO_LAUNCH_GRACE_SKIP_FILE is unset (no wait).
+require_fake_clock
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/grace_skip"
 set +e
 k0=$(env DUO_LAUNCH_GRACE_SKIP_FILE="$tmp/grace_skip" PATH="$PATH" MODES=hangz COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -603,6 +621,7 @@ set -e
 
 # Killed log copier + a command that still exits 0: fail closed (logs lost).
 # Production DUO_LAUNCH_KILL_COPIER_SECONDS is unset.
+require_fake_clock
 printf 'CASE copier-exit-0\n' >&2
 cop0_t0=$SECONDS
 set +e
@@ -630,6 +649,7 @@ printf 'CASE copier-exit-0 done %ss exit %s\n' "$((SECONDS - cop0_t0))" "$cop0_c
 # (the hosted runner can start the step with SIG_IGN; trap - PIPE is then
 # a no-op). The watchdog must kill the command itself. Bound the invocation
 # so a hang cannot stall the suite.
+require_fake_clock
 printf 'CASE infinite-writer\n' >&2
 inf_t0=$SECONDS
 set +e
@@ -659,6 +679,7 @@ printf 'CASE infinite-writer done %ss exit %s\n' "$((SECONDS - inf_t0))" "$inf_c
 # already false (copier gone, or recovery already ended).
 sleep_pidfile=$tmp/sleep300.pid
 rm -f "$sleep_pidfile"
+require_fake_clock
 printf 'CASE nested-sleep\n' >&2
 nest_t0=$SECONDS
 set +e
