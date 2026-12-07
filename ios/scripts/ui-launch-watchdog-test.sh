@@ -469,6 +469,24 @@ DUO_LAUNCH_HANG_SECONDS=abc "$WATCHDOG" --udid U -- true >/dev/null 2>&1; bad=$?
 set -e
 [[ $bad -eq 2 && $nousage -eq 2 ]] || fail "usage errors exited $bad / $nousage"
 
+# 6b. A fake clock that is missing, empty, or not a whole number exits 2
+# before any arithmetic on the file. The valid clock used above stays put.
+set +e
+clock_bad=$(env DUO_LAUNCH_FAKE_CLOCK="$tmp/clock-missing" "$WATCHDOG" --udid U -- true 2>&1); clock_missing=$?
+: > "$tmp/clock-empty"
+clock_bad_empty=$(env DUO_LAUNCH_FAKE_CLOCK="$tmp/clock-empty" "$WATCHDOG" --udid U -- true 2>&1); clock_empty=$?
+echo '12 seconds' > "$tmp/clock-words"
+clock_bad_nan=$(env DUO_LAUNCH_FAKE_CLOCK="$tmp/clock-words" "$WATCHDOG" --udid U -- true 2>&1); clock_nan=$?
+set -e
+[[ $clock_missing -eq 2 ]] || fail "missing fake clock exited $clock_missing: $clock_bad"
+[[ $clock_bad == *'file is missing'* ]] || fail "missing fake clock did not say so: $clock_bad"
+[[ $clock_empty -eq 2 ]] || fail "empty fake clock exited $clock_empty: $clock_bad_empty"
+[[ $clock_bad_empty == *'file is empty'* ]] || fail "empty fake clock did not say so: $clock_bad_empty"
+[[ $clock_nan -eq 2 ]] || fail "non-numeric fake clock exited $clock_nan: $clock_bad_nan"
+[[ $clock_bad_nan == *'not a whole number'* ]] || fail "non-numeric fake clock did not say so: $clock_bad_nan"
+[[ $clock_bad != *'syntax error'* && $clock_bad_empty != *'syntax error'* && $clock_bad_nan != *'syntax error'* ]] \
+  || fail "bad fake clock reached arithmetic"
+
 # 7. End to end through the retry script: the stuck launch is killed, only that test is rerun
 #    once (-only-testing), and the job ends green. State file shared by both runs.
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state"

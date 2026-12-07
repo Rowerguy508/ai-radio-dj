@@ -119,6 +119,28 @@ done
 for v in HANG GRACE MAX_RECOVERIES DIAG SIMCTL_BOUND KILL_WAIT; do
   case ${!v} in ''|*[!0-9]*) echo "::error::ui-launch-watchdog: $v must be a whole number, got '${!v}'" >&2; exit 2 ;; esac
 done
+# Test hook only. A set path that is missing, empty, or not a whole number
+# must exit 2 here, in the main shell, before any $(( )) on its contents.
+if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+  fake_raw=''
+  if [[ ! -f $DUO_LAUNCH_FAKE_CLOCK ]]; then
+    echo "::error::ui-launch-watchdog: DUO_LAUNCH_FAKE_CLOCK file is missing ($DUO_LAUNCH_FAKE_CLOCK)" >&2
+    exit 2
+  fi
+  fake_raw=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || true)
+  fake_raw=${fake_raw//[[:space:]]/}
+  if [[ -z $fake_raw ]]; then
+    echo "::error::ui-launch-watchdog: DUO_LAUNCH_FAKE_CLOCK file is empty" >&2
+    exit 2
+  fi
+  case $fake_raw in
+    *[!0-9]*)
+      echo "::error::ui-launch-watchdog: DUO_LAUNCH_FAKE_CLOCK file is not a whole number" >&2
+      exit 2
+      ;;
+  esac
+  unset fake_raw
+fi
 
 work=$(mktemp -d)
 wlog="$work/output.log"
