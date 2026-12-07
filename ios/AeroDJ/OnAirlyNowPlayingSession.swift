@@ -188,6 +188,17 @@ final class OnAirlyNowPlayingSession {
         #endif
     }
 
+    /// #714: CarPlay connected. On the session path the car reads this session, and nothing else
+    /// tells it that an artwork load which failed while the car was away should be asked for again.
+    /// A no-op unless that load failed (`SessionArtworkReconciler`); never touches the MediaPlayer APIs.
+    func carPlayDidConnect() {
+        #if canImport(NowPlaying)
+        guard #available(iOS 27.0, *), started, OnAirlyNowPlaying.usesSession,
+              let pub = publisher as? OnAirlyMediaPublisher else { return }
+        if pub.model.reconcileArtworkAfterCarPlayConnect() { log.notice("artwork re-requested after CarPlay connect") }
+        #endif
+    }
+
     #if canImport(NowPlaying)
     @available(iOS 27.0, *)
     private func requestPrimary(_ pub: OnAirlyMediaPublisher, system: Bool) async {
@@ -229,24 +240,50 @@ final class OnAirlyMediaModel: MediaSessionRepresentable {
     private(set) var card: OnAirlyNowPlayingCard?
     private(set) var elapsed: TimeInterval?
     private(set) var elapsedStamp: Date?
+    /// #714: moves only when a CarPlay connect re-asks for failed artwork.
+    private(set) var artworkEpoch = 0
+    @ObservationIgnored private var reconciler = SessionArtworkReconciler()
 
     func update(card: OnAirlyNowPlayingCard, elapsed: TimeInterval?) {
         if self.card != card { self.card = card }
+        reconciler.cardArtworkChanged(to: card.artworkURL)
         self.elapsed = elapsed
         elapsedStamp = elapsed == nil ? nil : Date()
     }
 
     var content: (any MediaContentRepresentable)? {
         guard let card else { return nil }
+        // #714: reading `artworkEpoch` makes this re-evaluate when a CarPlay connect moves the key.
+        _ = artworkEpoch
         let artwork = card.artworkURL.map { url in
-            Artwork(id: url.absoluteString) { _ in
-                let (data, _) = try await URLSession.shared.data(from: url)
-                return try ArtworkRepresentation(data: data)
+            Artwork(id: reconciler.artworkID(for: url)) { [weak self] _ in
+                do {
+                    let (data, _) = try await URLSession.shared.data(from: url)
+                    let representation = try ArtworkRepresentation(data: data)
+                    await self?.artworkLoadSucceeded(url)
+                    return representation
+                } catch {
+                    await self?.artworkLoadFailed(url)
+                    throw error
+                }
             }
         }
         return GenericContent(id: card.contentID, title: card.title, subtitle: card.subtitle, type: .audio,
                               duration: card.duration.map { MediaDuration.finite($0) } ?? .continuous,
                               artwork: artwork)
+    }
+
+    /// #714: bookkeeping only; never published, so it does not invalidate `content` by itself.
+    func artworkLoadFailed(_ url: URL) { reconciler.loadFailed(url) }
+    func artworkLoadSucceeded(_ url: URL) { reconciler.loadSucceeded(url) }
+
+    /// #714: a CarPlay scene connected. Re-asks for the current artwork only if its last load failed
+    /// (`SessionArtworkReconciler`); otherwise nothing changes. True when the key moved.
+    @discardableResult
+    func reconcileArtworkAfterCarPlayConnect() -> Bool {
+        guard reconciler.carPlayDidConnect() else { return false }
+        artworkEpoch = reconciler.epoch
+        return true
     }
 
     var playbackSnapshot: MediaPlaybackSnapshot? {

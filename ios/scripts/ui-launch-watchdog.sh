@@ -25,10 +25,43 @@
 #      test once, after rebooting the simulator.
 #   2. Fail fast: when the launch is still stuck DUO_LAUNCH_KILL_GRACE_SECONDS after the kill, or
 #      when a launch hangs again after the recoveries are used up, print ::error::, shut the
-#      simulator down (so XCTest's connection dies), stop xcodebuild and exit 124. The marker
-#      AERODJ-LAUNCH-WATCHDOG-FAILFAST tells the retry script not to rerun.
+#      simulator down (so XCTest's connection dies), and stop a still-running xcodebuild. Exit
+#      124 only when fail-fast actually stopped a live command (the waited status is a
+#      signal death, > 128). If the command has already exited on its own (recovery
+#      unblocked launch() and xcodebuild returned 65, or shutdown caused it to exit), that
+#      status is preserved and fail-fast is not applied. A zombie (macOS kill -0 still
+#      succeeds) is treated as already exited. The AERODJ-LAUNCH-WATCHDOG-FAILFAST marker
+#      tells the retry script not to rerun.
+#      A stall on the hosted runner is not grace. date +%s jumps across a gap where the
+#      command was not scheduled either (run 47621115808, job 145992600560: the kill was
+#      reported at 2 s, the diag line was already back, and fail-fast still said "stuck
+#      17 s" and exited 124; run 47621141037, job 145992395288: recovered hang exited 124
+#      with "20 s"; run 47709044248, job 146270212470: hang elapsed 15 s against a 2 s
+#      limit, then fail-fast said "stuck 3 s" and the recovered hang exited 124). A gap
+#      longer than one production poll is that jump, including 3–5 s, which the old
+#      "> 5 s" gate left on the clock. The test grace is 3 s, so those gaps expired it
+#      before the command could exit 65. The excess is removed. 124 remains the result
+#      when the launch is still stuck after a real grace and this process had to kill
+#      the command. A stall inside the post-decision KILL_WAIT sleep is not this path:
+#      the signal is sent only after grace has already expired on a live command.
 # It never changes the exit status of a command that was not stopped by the fail-fast, and it
 # never touches the app unless a launch has been stuck for the full bound.
+#
+# This script does not rely on SIGPIPE to stop a writer. POSIX shells cannot
+# un-ignore a signal that was ignored when they started, so `trap - PIPE`
+# is a no-op on a runner that inherited SIG_IGN (hosted job 145909444942:
+# the infinite-writer test hung for the full 10 s alarm). When the log
+# copier dies and no recover is in flight, the command is sent TERM, then
+# KILL after a short bound, and the run fails closed (an ::error:: line;
+# an already-nonzero status is kept; a green 0 becomes 1). A dummy reader
+# is opened on the log fifo so a writer cannot block forever in open().
+# The command runs in its own process group (perl setpgid/setpgrp, then
+# exec, so cmd_pid stays the command). When the copier is gone or a
+# recovery ends, that group is signalled even if the leader has already
+# died: a non-writing member such as `sleep 300 &` is reparented, pkill -P
+# cannot see it, and it keeps the log fifo open. The kill never targets
+# pgid 0 or the watchdog's own group. bash 3.2 may have no job control,
+# so this does not use set -m.
 #
 #   ui-launch-watchdog.sh --udid UDID [--state-file FILE] -- command...
 #
@@ -37,8 +70,22 @@
 #   DUO_LAUNCH_KILL_GRACE_SECONDS   30   wait this long after the kill before failing fast
 #   DUO_LAUNCH_MAX_RECOVERIES       1    app kills allowed per job (the "retry once")
 #   DUO_LAUNCH_POLL_SECONDS         2    how often the output is checked
+#   DUO_LAUNCH_DIAG_SECONDS         20   bound on the launchctl list diagnostic
+#   DUO_LAUNCH_SIMCTL_BOUND_SECONDS 60   bound on simctl terminate / shutdown
+#   DUO_LAUNCH_KILL_WAIT_SECONDS    3    wait after SIGTERM before SIGKILL on fail-fast
 #   DUO_LAUNCH_BUNDLE_ID            com.aerodj.app
 #   DUO_LAUNCH_SIMCTL               "xcrun simctl" (tests substitute a fake)
+# Test hooks (unset in production; not in ios.yml):
+#   DUO_LAUNCH_GRACE_SKIP_FILE      written when fail-fast is skipped because the command already exited
+#   DUO_LAUNCH_KILL_COPIER_SECONDS  kill the log copier after this many seconds
+#   DUO_LAUNCH_CLOCK_JUMP_SECONDS   add this many seconds to now() after killed_at is recorded
+#   DUO_LAUNCH_FAKE_CLOCK           test-only file of the integer clock. Unset in production,
+#                                   which keeps date +%s and real sleeps. When set, each poll
+#                                   advances that file by 1 and a stall is one added jump.
+#   DUO_LAUNCH_FAKE_CLOCK_ACK       test-only. The command writes the clock value it has seen.
+#                                   A poll does not start the next tick until this catches up
+#                                   or the command has exited, so the result does not depend on
+#                                   how slow the runner is to schedule either process.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -46,6 +93,9 @@ HANG=${DUO_LAUNCH_HANG_SECONDS:-120}
 GRACE=${DUO_LAUNCH_KILL_GRACE_SECONDS:-30}
 MAX_RECOVERIES=${DUO_LAUNCH_MAX_RECOVERIES:-1}
 POLL=${DUO_LAUNCH_POLL_SECONDS:-2}
+DIAG=${DUO_LAUNCH_DIAG_SECONDS:-20}
+SIMCTL_BOUND=${DUO_LAUNCH_SIMCTL_BOUND_SECONDS:-60}
+KILL_WAIT=${DUO_LAUNCH_KILL_WAIT_SECONDS:-3}
 BUNDLE_ID=${DUO_LAUNCH_BUNDLE_ID:-com.aerodj.app}
 read -r -a SIMCTL <<< "${DUO_LAUNCH_SIMCTL:-xcrun simctl}"
 FAILFAST_STATUS=124
@@ -66,29 +116,276 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n $udid && $# -gt 0 ]] || usage
-for v in HANG GRACE MAX_RECOVERIES; do
+for v in HANG GRACE MAX_RECOVERIES DIAG SIMCTL_BOUND KILL_WAIT; do
   case ${!v} in ''|*[!0-9]*) echo "::error::ui-launch-watchdog: $v must be a whole number, got '${!v}'" >&2; exit 2 ;; esac
 done
+# Test hook only. A set path that is missing, empty, or not a whole number
+# must exit 2 here, in the main shell, before any $(( )) on its contents.
+if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+  fake_raw=''
+  if [[ ! -f $DUO_LAUNCH_FAKE_CLOCK ]]; then
+    echo "::error::ui-launch-watchdog: DUO_LAUNCH_FAKE_CLOCK file is missing ($DUO_LAUNCH_FAKE_CLOCK)" >&2
+    exit 2
+  fi
+  fake_raw=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || true)
+  fake_raw=${fake_raw//[[:space:]]/}
+  if [[ -z $fake_raw ]]; then
+    echo "::error::ui-launch-watchdog: DUO_LAUNCH_FAKE_CLOCK file is empty" >&2
+    exit 2
+  fi
+  case $fake_raw in
+    *[!0-9]*)
+      echo "::error::ui-launch-watchdog: DUO_LAUNCH_FAKE_CLOCK file is not a whole number" >&2
+      exit 2
+      ;;
+  esac
+  unset fake_raw
+fi
 
 work=$(mktemp -d)
 wlog="$work/output.log"
 : > "$wlog"
 monitor_pid=
 cmd_pid=
-# shellcheck disable=SC2329 # invoked by the EXIT trap
+log_pid=
+# shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 cleanup() {
   if [[ -n $monitor_pid ]]; then kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null; fi
+  if [[ -n $log_pid ]]; then kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
-trap 'if [[ -n $cmd_pid ]]; then kill -TERM "$cmd_pid" 2>/dev/null; fi; exit 143' INT TERM
+trap 'if [[ -n $cmd_pid ]]; then stop_command_tree; fi; exit 143' INT TERM
 
-now() { date +%s; }
+# Test hook (unset in production): after killed_at is recorded, now() adds
+# DUO_LAUNCH_CLOCK_JUMP_SECONDS. A real stall moves the clock forward and
+# does not step backwards. The fake clock writes the jump into its file
+# once. date +%s adds it on every later read, so the first gap is the jump
+# and later gaps are real seconds again.
+jump_seconds() {
+  local add=0
+  if [[ -n ${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-} && -f ${work}/clock_jump ]]; then
+    case $DUO_LAUNCH_CLOCK_JUMP_SECONDS in
+      ''|*[!0-9]*) ;;
+      *) add=$DUO_LAUNCH_CLOCK_JUMP_SECONDS ;;
+    esac
+  fi
+  echo "$add"
+}
+
+now() {
+  local t add
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    t=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    if [[ ! -f ${work}/clock_jump_applied ]]; then
+      add=$(jump_seconds)
+      if (( add > 0 )); then
+        t=$(( t + add ))
+        echo "$t" > "$DUO_LAUNCH_FAKE_CLOCK"
+        : > "${work}/clock_jump_applied"
+      fi
+    fi
+    echo "$t"
+    return
+  fi
+  t=$(date +%s)
+  add=$(jump_seconds)
+  if (( add > 0 )); then
+    t=$(( t + add ))
+  fi
+  echo "$t"
+}
+
+# One poll. Production sleeps POLL seconds. The fake clock advances one
+# integer second, then waits until the command has observed that value.
+pace() {
+  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    sleep "$POLL"
+    return
+  fi
+  local t a
+  t=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+  t=$(( t + 1 ))
+  echo "$t" > "$DUO_LAUNCH_FAKE_CLOCK"
+  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK_ACK:-} ]]; then
+    # No handshake (copier-death cases). Yield once so the copier killer,
+    # which watches this same file, is scheduled. The tick is still 1.
+    sleep 0.01
+    return
+  fi
+  local spins=0
+  while cmd_alive; do
+    a=$(cat "$DUO_LAUNCH_FAKE_CLOCK_ACK" 2>/dev/null || echo 0)
+    case $a in
+      ''|*[!0-9]*) a=0 ;;
+    esac
+    [[ $a -ge $t ]] && return 0
+    # The command acks within a few yields. A missing ack must not sit
+    # here until the Duo step's 5 minute timeout (run 47777726925, job
+    # 146490189847: no FAIL line, then an orphan bash).
+    spins=$((spins + 1))
+    if (( spins >= 200 )); then
+      echo "::error::ui-launch-watchdog: fake clock ack did not reach $t" >&2
+      return 0
+    fi
+    sleep 0.01
+  done
+}
+
+# After TERM, production waits KILL_WAIT real seconds. The fake clock moves
+# that many seconds and yields until the command has exited or is clearly
+# still alive (a trap that exits 0 runs; a process that ignores TERM does not).
+wait_kill() {
+  local i t
+  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    sleep "$KILL_WAIT"
+    return
+  fi
+  if (( KILL_WAIT > 0 )); then
+    t=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    echo $(( t + KILL_WAIT )) > "$DUO_LAUNCH_FAKE_CLOCK"
+  fi
+  i=0
+  while cmd_alive && (( i < 200 )); do
+    sleep 0.01
+    i=$(( i + 1 ))
+  done
+}
+
+# True only if cmd_pid is a live, non-zombie process. On macOS, kill -0 succeeds
+# for a zombie until the parent reaps it; treating that as "still running" made
+# fail-fast turn a recovered 65 into 124. An empty ps state (process already
+# gone, or ps could not see it) is not alive either: a missing state used to
+# fall through to "alive" and the same 124.
+cmd_alive() {
+  local st
+  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  # ps on a booted Duo runner is seconds per call. Polling it on every fake-clock
+  # tick made healthy and quiet take ~100s each (job 146539351353) and the
+  # 5 minute step died on the next case. kill -0 is the poll. The grace
+  # decision uses cmd_alive_real, and the parent reap uses the job table.
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    return 0
+  fi
+  st=$(ps -o state= -p "$cmd_pid" 2>/dev/null) || return 1
+  # Empty or whitespace-only: process is already gone. Do not treat that as alive.
+  case $st in
+    *[![:space:]]*) ;;
+    *) return 1 ;;
+  esac
+  case $st in
+    *Z*) return 1 ;;
+  esac
+  return 0
+}
+
+# Grace / fail-fast only. One ps, not a poll. A zombie must not become 124.
+cmd_alive_real() {
+  local st
+  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    cmd_alive
+    return $?
+  fi
+  st=$(ps -o state= -p "$cmd_pid" 2>/dev/null || true)
+  case $st in
+    *Z*) return 1 ;;
+    *[![:space:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# True when pgid still has a member that is not a zombie.
+group_has_live() {
+  local g=$1
+  ps -axo state=,pgid= 2>/dev/null | awk -v g="$g" '$2==g && $1 !~ /Z/ { found=1 } END { exit found ? 0 : 1 }'
+}
+
+# TERM, then KILL after KILL_WAIT, every live member of the command's group.
+# Called when the copier is gone or a recovery ends, including after the
+# leader has exited: `sleep 300 &` outlives `exec yes` and holds the fifo.
+# Never signals pgid 0 or the watchdog's own group.
+stop_command_tree() {
+  local pgid self_pgid
+  [[ -n $cmd_pid ]] || return 0
+  self_pgid=$(ps -o pgid= -p $$ 2>/dev/null | awk '{print $1; exit}')
+  pgid=$(ps -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
+  # setpgid(0,0) makes the group id the command's pid. After the leader
+  # exits, ps has no row, but leftover members still use that pgid.
+  if [[ -z $pgid ]]; then
+    pgid=$cmd_pid
+  fi
+  case $pgid in
+    ''|0|"$self_pgid")
+      if cmd_alive; then
+        kill -TERM "$cmd_pid" 2>/dev/null || true
+        wait_kill
+        if cmd_alive; then
+          kill -KILL "$cmd_pid" 2>/dev/null || true
+        fi
+      fi
+      return 0
+      ;;
+  esac
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  if group_has_live "$pgid"; then
+    wait_kill
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+  fi
+}
+
+# The log copier is gone and no recover is in flight: stop the command
+# ourselves. SIGPIPE cannot be trusted (it may still be ignored). The
+# group is signalled even when the leader has already died.
+stop_lost_logger() {
+  : > "$work/log_lost"
+  # Unblock anyone stuck in open() on the fifo now that there is no reader.
+  if [[ -p $work/out ]]; then
+    perl -e 'alarm 2; sysopen(F, $ARGV[0], 0) or exit 0; sleep 2' "$work/out" &
+  fi
+  stop_command_tree
+}
 
 # A bounded command, best effort: perl's alarm ends it, as around the warm-up simctl terminate.
+# The fake clock cannot use that alarm: the monitor is inside this function, so
+# pace() is not advancing the clock. Waiting for the clock would never end.
+# macOS bash 3.2 also leaves an exited child as a zombie for which kill -0
+# still succeeds (the same trap cmd_alive already avoids). That combination
+# hung the Duo step until its 5 minute timeout with no FAIL line (run
+# 47777726925, job 146490189847).
 bounded() {
   local seconds=$1
   shift
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    local start nowv pid spins
+    start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    case $start in
+      ''|*[!0-9]*) start=0 ;;
+    esac
+    "$@" &
+    pid=$!
+    spins=0
+    while kill -0 "$pid" 2>/dev/null; do
+      nowv=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+      case $nowv in
+        ''|*[!0-9]*) nowv=$start ;;
+      esac
+      spins=$((spins + 1))
+      # No ps in this loop: on the Duo runner that is seconds per call.
+      # kill -0 stays true for a macOS zombie, so a finished child is
+      # reaped after 200 yields (~2s) instead of on the first look.
+      # A child that is still running then is killed. 200 yields is above
+      # the 1.2s simctl delay in the test and below the step timeout.
+      if (( nowv - start >= seconds || spins >= 200 )); then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        return 142
+      fi
+      sleep 0.01
+    done
+    wait "$pid"
+    return $?
+  fi
   perl -e 'alarm shift; exec @ARGV' "$seconds" "$@"
 }
 
@@ -104,9 +401,11 @@ current_test() {
     | sed -e "s/^.*Test Case '-\[//" -e "s/\]' started.*$//"
 }
 
-# Last recorded step line with its byte offset, e.g. "48213:    t =     0.19s     Launch com.aerodj.app".
+# Last recorded step line, e.g. "    t =     0.19s     Launch com.aerodj.app".
+# perl, not GNU grep -b (byte offsets): the line text is enough to see whether
+# the launch has moved on, and perl is already required for bounded().
 last_step() {
-  grep -b -E '(^|[[:space:]])t = +[0-9]+\.[0-9]+s ' "$wlog" 2>/dev/null | tail -n 1 | tr -d '\r'
+  perl -ne 'if (/(?:^|\s)t = +\d+\.\d+s /) { $l = $_; $l =~ s/\r//g; } END { print $l if defined $l }' "$wlog" 2>/dev/null
 }
 
 fail_fast() {
@@ -114,21 +413,98 @@ fail_fast() {
   echo "::error::Duo UI launch watchdog: ${why}. Failing fast instead of waiting for the test allowance (test: ${test:-unknown}). The simulator is shut down and xcodebuild stopped; see the log above for the last recorded step."
   echo "AERODJ-LAUNCH-WATCHDOG-FAILFAST: ${why}"
   : > "$work/failfast"
-  bounded 60 "${SIMCTL[@]}" shutdown "$udid" >/dev/null 2>&1 || true
-  if [[ -n $cmd_pid ]]; then
-    pkill -TERM -P "$cmd_pid" 2>/dev/null
-    kill -TERM "$cmd_pid" 2>/dev/null
-    sleep 3
-    pkill -KILL -P "$cmd_pid" 2>/dev/null
-    kill -KILL "$cmd_pid" 2>/dev/null
+  bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" shutdown "$udid" >/dev/null 2>&1 || true
+  # Only record a stop if the command is still running. A recovered xcodebuild
+  # may already have exited 65 (launch() unblocked) while the grace timer also
+  # fired; killing a dead pid must not turn that 65 into 124.
+  if cmd_alive; then
+    : > "$work/failfast_stopped"
+  fi
+  # Group kill, including after the leader has exited, so a reparented
+  # member cannot keep the log fifo open. failfast_stopped is set only
+  # when the leader was still alive, so a recovered 65 stays 65.
+  stop_command_tree
+}
+
+skip_failfast() {
+  echo "AERODJ-LAUNCH-WATCHDOG: skip fail-fast, command already exited"
+  if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
+    : > "$DUO_LAUNCH_GRACE_SKIP_FILE"
   fi
 }
 
 monitor() {
   local key='' since test used elapsed line killed_at=''
+  local last_tick tick gap slide
   since=$(now)
-  while kill -0 "$cmd_pid" 2>/dev/null; do
-    sleep "$POLL"
+  last_tick=$since
+  # Stay in the loop through the grace window even after the command has
+  # exited (or become a zombie), so the fail-fast / skip decision actually
+  # runs instead of ending the loop at !cmd_alive.
+  while :; do
+    tick=$(now)
+    gap=$(( tick - last_tick ))
+    last_tick=$tick
+    # gap is the time since the previous loop tick, including a stall inside
+    # the previous body (diag, terminate, or sleep). A production poll is 2 s
+    # and date +%s moves in whole seconds, so a gap of 2 is one scheduled
+    # poll. Anything longer was this process not scheduled — the command was
+    # not scheduled either — including a 3–5 s gap. The old gate only slid
+    # gaps above 5 s, and the test grace is 3 s, so a 3 s stall expired it
+    # (run 47709044248: "stuck 3 s", exit 124). Count one second of that gap
+    # and slide the rest, never past "now".
+    if [[ -n $killed_at ]] && (( gap > 2 )); then
+      slide=$(( gap - 1 ))
+      killed_at=$(( killed_at + slide ))
+      if (( killed_at > tick )); then
+        killed_at=$tick
+      fi
+    fi
+    if [[ -n $killed_at ]] && (( tick - killed_at >= GRACE )); then
+      # Fail fast whenever the command is still alive, whatever the step is
+      # now. Pre-#758 (83394871) decided this only from cmd_alive. Skipping
+      # when the step had left Launch left a live post-kill hang until the
+      # job timeout. A step change before grace still clears killed_at, so a
+      # launch that moved on inside the window is not a hang.
+      if cmd_alive_real; then
+        fail_fast "launch still stuck $(( tick - killed_at )) s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
+      else
+        # Recovery ended and the leader is already gone. Reap the group.
+        skip_failfast
+        stop_command_tree
+      fi
+      return
+    fi
+    # Logs can no longer be updated; do not keep waiting for a hung writer.
+    # If a recover is already in flight, stay until grace is decided (the
+    # copier often exits on EOF as soon as the recovered command does).
+    if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+      if [[ -n $killed_at ]]; then
+        : # recover in flight: stay until grace is decided
+      else
+        # Copier is gone. Reap the group even when the leader already died
+        # (SIGPIPE, or `sleep 300 & exec yes`). A natural EOF with no
+        # survivors is stop_command_tree's no-op; the killed-copier hook
+        # still marks the log lost.
+        if [[ -e $work/copier_killed ]] || cmd_alive; then
+          stop_lost_logger
+        else
+          stop_command_tree
+        fi
+        return
+      fi
+    fi
+    if ! cmd_alive; then
+      # No recovery in flight: we are done. After a recover, wait out grace.
+      if [[ -z $killed_at ]]; then
+        # Leader exited. Group members can still hold the fifo.
+        stop_command_tree
+        return
+      fi
+      pace
+      continue
+    fi
+    pace
     line=$(last_step)
     [[ -n $line ]] || continue
     if [[ $line != "$key" ]]; then
@@ -146,37 +522,201 @@ monitor() {
     elapsed=$(( $(now) - since ))
     test=$(current_test)
     if [[ -n $killed_at ]]; then
-      if (( $(now) - killed_at >= GRACE )); then
-        fail_fast "launch still stuck $elapsed s after the app was killed (recovery used: $(recoveries_used) of $MAX_RECOVERIES)" "$test"
-        return
-      fi
       continue
     fi
     (( elapsed >= HANG )) || continue
     used=$(recoveries_used)
     if (( used >= MAX_RECOVERIES )); then
-      fail_fast "launch stuck $elapsed s (limit $HANG s) and the $used allowed recovery was already used" "$test"
+      if cmd_alive; then
+        fail_fast "launch stuck $elapsed s (limit $HANG s) and the $used allowed recovery was already used" "$test"
+      else
+        stop_command_tree
+      fi
       return
     fi
     if [[ -n $state_file ]]; then echo $((used + 1)) > "$state_file"; fi
     echo "::warning::Duo UI launch watchdog: launch of $BUNDLE_ID stuck $elapsed s (limit $HANG s) in ${test:-unknown}; killing the app on the Duo (recovery $((used + 1)) of $MAX_RECOVERIES). The failed test is rerun once by ui-launch-timeout-retry.sh."
     echo "AERODJ-LAUNCH-WATCHDOG: killed the app after $elapsed s stuck in Launch (${test:-unknown})"
-    bounded 20 "${SIMCTL[@]}" spawn "$udid" launchctl list 2>&1 | grep -i "${BUNDLE_ID##*.}" | sed -e 's/^/AERODJ-LAUNCH-WATCHDOG diag launchctl: /' || true
-    bounded 60 "${SIMCTL[@]}" terminate "$udid" "$BUNDLE_ID" >/dev/null 2>&1 || true
+    # Capture spawn output first, then echo prefixed lines. A grep|sed pipe
+    # can fully buffer when the watchdog's stdout is a pipe (the tests'
+    # command substitution) and be killed by the EXIT trap when the recovered
+    # command exits 65 first, dropping the diag line (hosted job 145898104199).
+    bounded "$DIAG" "${SIMCTL[@]}" spawn "$udid" launchctl list >"$work/launchctl.raw" 2>&1 || true
+    grep -i "${BUNDLE_ID##*.}" "$work/launchctl.raw" >"$work/launchctl.hit" 2>/dev/null || true
+    while IFS= read -r line || [[ -n $line ]]; do
+      echo "AERODJ-LAUNCH-WATCHDOG diag launchctl: $line"
+    done < "$work/launchctl.hit"
+    bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" terminate "$udid" "$BUNDLE_ID" >/dev/null 2>&1 || true
     killed_at=$(now)
+    # Test hook only: the next now() jumps forward, as a stalled runner's
+    # date +%s does. Touched after killed_at so the grace clock itself is real.
+    if [[ -n ${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-} ]]; then
+      : > "$work/clock_jump"
+    fi
   done
 }
 
-"$@" > >(tee "$wlog") 2>&1 &
+# Line-buffer the command's output into the monitor log and stdout. `tee`
+# may fully buffer when stdout is a pipe (the tests' command substitution,
+# or a piped CI log), so last_step would still show Launch after a recovered
+# command had already printed Tear Down and exited 65. A named pipe also
+# makes cmd_pid the command itself under bash 3.2, not a process-substitution
+# wrapper. Open the reader first so the command's open-for-write does not hang.
+mkfifo "$work/out"
+# The subshell is what blocks in open(fifo). Doing that open in the parent
+# (macOS bash 3.2 applies a background redirection before fork) never reaches
+# the writer, so the command never acks the fake clock and the step sits
+# until its timeout. iOS run 47788972279 job 146529119829: healthy was still
+# alive when a 15s alarm killed it.
+(
+  perl -e '
+    my $log = $ARGV[0];
+    open(my $f, ">", $log) or exit 1;
+    select $f; $| = 1;
+    select STDOUT; $| = 1;
+    while (<STDIN>) { print $f $_; print STDOUT $_; }
+  ' "$wlog" < "$work/out"
+) &
+log_pid=$!
+# cmd_pid is the command itself: perl setpgid/setpgrp then exec, so the
+# pid does not change and the new group id is that pid. Do not try to
+# restore SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
+perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$@" > "$work/out" 2>&1 &
 cmd_pid=$!
 monitor &
 monitor_pid=$!
 
-wait "$cmd_pid"
+# Test hook only: kill the log copier after N seconds (unset in production).
+# The fake clock waits until the monitor has advanced N ticks, not wall time.
+if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS} != 0 ]]; then
+  (
+    if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+      start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+      case $start in
+        ''|*[!0-9]*) start=0 ;;
+      esac
+      spins=0
+      while :; do
+        cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+        case $cur in
+          ''|*[!0-9]*) cur=$start ;;
+        esac
+        [[ $(( cur - start )) -ge $DUO_LAUNCH_KILL_COPIER_SECONDS ]] && break
+        # The monitor is what advances the clock. If it never does, still
+        # kill the copier. An open-ended wait here is the step timeout.
+        spins=$((spins + 1))
+        [[ $spins -ge 200 ]] && break
+        sleep 0.01
+      done
+    else
+      sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"
+    fi
+    : > "$work/copier_killed"
+    kill -KILL "$log_pid" 2>/dev/null
+  ) &
+fi
+
+# Test hook only (DUO_LAUNCH_GRACE_SKIP_FILE): do not reap until the monitor
+# has recorded the fail-fast skip (command already exited at grace). A
+# sleep race (parent reaps before grace) would miss that path.
+if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
+  waited=0
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    # Yield until the monitor records the skip. The cap is a deadlock
+    # backstop, not a grace measurement.
+    while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt 200 ]]; do
+      sleep 0.01
+      waited=$((waited + 1))
+    done
+  else
+    bound=$((GRACE + HANG + 10))
+    while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt $bound ]]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+  fi
+fi
+# Reap the command. If the copier is gone, stop the group even when the
+# leader has already died (the loop never runs in that case). A natural
+# EOF is not a lost log; the killed-copier hook is. If the leader is gone
+# and the copier is still blocked, group members are holding the fifo.
+# Job-table check. ps is not used. "Done" is an exited command, including a
+# macOS zombie that still answers kill -0. The monitor is a subshell and
+# cannot see this table; only the parent reaps.
+fake_cmd_gone() {
+  local line
+  line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+  case $line in
+    *Running*|*Suspended*) return 1 ;;
+    *Done*|*Exit*|*Killed*|*Terminated*) return 0 ;;
+  esac
+  kill -0 "$cmd_pid" 2>/dev/null || return 0
+  return 1
+}
+
+reap_spins=0
+while true; do
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    if fake_cmd_gone; then
+      break
+    fi
+    reap_spins=$((reap_spins + 1))
+    # 15s. A fake-clock command still running here is stuck. Production
+    # (no fake clock) keeps waiting for the real command.
+    if (( reap_spins >= 300 )); then
+      echo "::error::ui-launch-watchdog: fake-clock command still alive after 15s" >&2
+      stop_command_tree
+      exit 2
+    fi
+  elif ! cmd_alive; then
+    break
+  fi
+  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+    break
+  fi
+  sleep 0.05
+done
+if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+  if [[ -e $work/copier_killed ]] || cmd_alive; then
+    stop_lost_logger
+  else
+    stop_command_tree
+  fi
+elif ! cmd_alive; then
+  stop_command_tree
+fi
+wait "$cmd_pid" 2>/dev/null
 status=$?
-# Let the output tee finish before the monitor and the temp dir go away.
-sleep 0.2
-if [[ -e "$work/failfast" ]]; then
+# Reap the log copier so stdout and wlog are complete before we decide the
+# status and the EXIT trap removes the temp dir.
+log_status=0
+if [[ -n $log_pid ]]; then
+  wait "$log_pid" 2>/dev/null
+  log_status=$?
+  log_pid=
+fi
+# Fail-fast must not hide a command that already finished on its own.
+# Recovery unblocks launch() and xcodebuild exits 65; a grace-timer race
+# that only writes the failfast marker after that exit must not turn 65
+# into 124 (run 47568851818, job 145826810865; runs 47621115808 and
+# 47621141037). A signal death (> 128) means we stopped it. Exit 0 after
+# fail-fast is the same stop: the command trapped TERM and exited 0, which
+# must not go green. A real 65 or any other nonzero status is kept.
+if [[ -e "$work/failfast_stopped" ]] && (( status > 128 || status == 0 )); then
   exit "$FAILFAST_STATUS"
+fi
+# Only the log_lost marker means we stopped a still-running command
+# because the copier died. A nonzero wait on the copier alone can be
+# 127 (already reaped after a natural EOF) and must not turn a green
+# run red. Keep an already-nonzero status; a green 0 becomes 1.
+# log_lost: we killed a still-running command after the copier died.
+# copier_killed / wait status > 128: the copier was signalled (the test
+# hook, or an unexpected kill). 127 means already reaped after a clean
+# EOF and is not treated as lost.
+if [[ -e $work/log_lost || -e $work/copier_killed || $log_status -gt 128 ]]; then
+  echo "::error::ui-launch-watchdog: command log was lost"
+  if [[ $status -eq 0 ]]; then
+    status=1
+  fi
 fi
 exit "$status"

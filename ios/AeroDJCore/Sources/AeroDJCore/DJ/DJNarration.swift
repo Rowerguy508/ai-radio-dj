@@ -320,6 +320,8 @@ public struct DJScriptWriter: Sendable {
     public var stationName: String
     /// The phrase bank. Swapping it changes the words, never the engine. Set with `setTone`.
     public private(set) var tone: EditorialTone
+    /// `tone`'s personality (nil for a bank that is none of them), stamped on every cue for bundled-clip lookup.
+    private var presenterTone: DJPersonality?
     /// Talk/silence rolls only, so phrasing changes never move where breaks fall.
     private var rng: SeededGenerator
     /// Chooses the break shape.
@@ -394,6 +396,7 @@ public struct DJScriptWriter: Sendable {
         self.cadence = cadence
         self.stationName = stationName
         self.tone = tone
+        self.presenterTone = tone.personality
         self.shapes = shapes
         // Its own stream, so turning shapes on never moves where breaks fall (`rng`).
         self.shapePicker = shapes.map { DJBreakShapePicker(config: $0, seed: seed &+ 0x5851_F42D_4C95_7F2D) }
@@ -427,6 +430,7 @@ public struct DJScriptWriter: Sendable {
     public mutating func setTone(_ newTone: EditorialTone) {
         guard newTone != tone else { return }
         tone = newTone
+        presenterTone = newTone.personality
         combined = TemplatePool(shapes?.combinedLines(for: newTone) ?? [])
         timeCheckPools = Self.makeTimeCheckPools(shapes, newTone)
         openerStation = TemplatePool(newTone.opener.station)
@@ -873,6 +877,9 @@ public struct DJScriptWriter: Sendable {
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener) },
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener, firstWordRule: false) },
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener, firstWordRule: false, hereWindow: 2) },
+                // #680: a capped catchphrase outranks the long exact-repeat window. A small bank
+                // can't fill both, so keep the cap and only avoid the last two breaks' lines.
+                { recent.capRejects($0, sameBreak: sameBreak) || recent.repeats($0, text: text($0), sameBreak: sameBreak, window: 2) },
                 { recent.repeats($0, text: text($0), sameBreak: sameBreak) },
             ]
             if !optional {
@@ -883,9 +890,9 @@ public struct DJScriptWriter: Sendable {
             }
             if optional {
                 // No fallback for optional lines: a pick must clear tier 3.
-                guard pool.templates.contains(where: { text($0) != nil && !tiers[3]($0) }) else { return false }
+                guard pool.templates.contains(where: { text($0) != nil && !tiers[4]($0) }) else { return false }
             }
-            guard let picked = pool.next(filling: values, avoiding: tiers, using: &phrasing) else { return false }
+            guard let picked = pool.next(filling: values, avoiding: tiers, strictTiers: 4, lru: recent.leastRecentFallback(), using: &phrasing) else { return false }
             lines.append(Line(template: picked.template, text: picked.text, attribution: attribution, optional: optional, pool: poolKey))
             return true
         }
@@ -1125,17 +1132,20 @@ public struct DJScriptWriter: Sendable {
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener) },
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener, firstWordRule: false) },
                 { recent.rejects($0, text: text($0), sameBreak: sameBreak, isOpener: isOpener, firstWordRule: false, hereWindow: 2) },
+                // #680: a capped catchphrase outranks the long exact-repeat window. A small bank
+                // can't fill both, so keep the cap and only avoid the last two breaks' lines.
+                { recent.capRejects($0, sameBreak: sameBreak) || recent.repeats($0, text: text($0), sameBreak: sameBreak, window: 2) },
                 { recent.repeats($0, text: text($0), sameBreak: sameBreak) },
             ]
             if optional {
-                guard pool.templates.contains(where: { text($0) != nil && !tiers[3]($0) }) else { return nil }
+                guard pool.templates.contains(where: { text($0) != nil && !tiers[4]($0) }) else { return nil }
             } else {
                 tiers += [
                     { recent.repeats($0, text: text($0), sameBreak: sameBreak, window: 2) },
                     { recent.repeats($0, text: text($0), sameBreak: sameBreak, window: 0) },
                 ]
             }
-            return pool.next(filling: values, avoiding: tiers, using: &phrasing)
+            return pool.next(filling: values, avoiding: tiers, strictTiers: 4, lru: recent.leastRecentFallback(), using: &phrasing)
         }
 
         // 1. Welcome: the day-part greeting, then the real station name, as one cue. The typed
@@ -1482,6 +1492,6 @@ public struct DJScriptWriter: Sendable {
         let seconds = DefaultBriefingPlanner.estimatedSpokenSeconds(for: text)
         return NarrationCue(id: UUID(), order: order, group: -1, kind: .transition, text: text,
                             estimatedSeconds: seconds, maxSeconds: max(8, seconds * 2), sourceItemID: nil,
-                            source: nil, provenance: provenance)
+                            source: nil, provenance: provenance, presenterTone: presenterTone)
     }
 }

@@ -2144,6 +2144,112 @@ final class CreatedStationSupersession217Tests: XCTestCase {
         XCTAssertFalse(intro.begins.contains(firstID.uuidString), "the superseded tap must never narrate")
     }
 
+    // #217: user Pause cancels a pending created-station start the same way
+    // StationQueuePlayer wires music.onUserPaused to cancelCreatedStationStart()
+    // (CreatedStationStarter.cancelPending()). The queue is not replaced. Once
+    // the late build finishes, nothing starts and no intro begins.
+    func testUserPauseCancelsPendingCreatedStationStartWithNoLateStartOrIntro() async throws {
+        let catalog = QueueFakeCatalog()
+        await catalog.holdAllCalls()
+        let model = await makeStation(active: .default)
+        let feed = makeFeed(catalog)
+        feed.follow(model)
+        let player = FakePlayer()
+        let intro = FakeIntro()
+        var aired = 0
+        let starter = makeStarter(feed, intro: intro, aired: { aired += 1 })
+        let createdID = UUID()
+
+        let waitingTap = Task {
+            await starter.open(
+                .userTap, recipeID: createdID, introFacts: self.introFacts(id: createdID, name: "Created"),
+                authorize: {},
+                apply: {
+                    await model.applyRecipe(StationRecipe(name: "Created", configuration: self.createdConfig))
+                    return true
+                },
+                active: { model.active },
+                nothingQueued: { player.nothingQueued },
+                playingStation: { player.playingStation },
+                queueEpoch: { player.epoch },
+                transport: { player.transport },
+                start: { player.play($0, station: StationQueueKey(model.active)) })
+        }
+
+        for _ in 0..<500 {
+            if await catalog.isHolding { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let isHolding = await catalog.isHolding
+        XCTAssertTrue(isHolding, "the created tap is waiting on the catalog build")
+
+        // Pause: only cancelPending, as onUserPaused does. queueEpoch stays the same.
+        player.transport = .paused
+        starter.cancelPending()
+        XCTAssertNil(starter.currentRecipeID, "Pause clears the pending created station")
+
+        await catalog.release()
+        let outcome = await waitingTap.value
+        XCTAssertEqual(outcome, .notStarted(.superseded))
+        XCTAssertEqual(player.starts, [], "a paused pending start must not start late")
+        try await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertFalse(intro.begins.contains(createdID.uuidString), "no intro for the created station")
+        XCTAssertEqual(intro.begins, [])
+        XCTAssertEqual(aired, 0)
+    }
+
+    // #217: an external queue replace (a song tap) cancels a pending created-station start
+    // the same way StationQueuePlayer.onQueueReplaced does for a non-own start: the
+    // queue epoch bumps, then cancelPending(). The created tap is held inside
+    // authorize(), where an epoch bump alone is not enough (open re-reads the epoch
+    // after apply returns). The late apply must not start or intro the created station.
+    func testExternalQueueReplaceCancelsPendingCreatedStationStartWithNoLateStartOrIntro() async throws {
+        let model = await makeStation(active: .default)
+        let feed = makeFeed(QueueFakeCatalog())
+        feed.follow(model)
+        let player = FakePlayer()
+        let intro = FakeIntro()
+        var aired = 0
+        let starter = makeStarter(feed, intro: intro, aired: { aired += 1 })
+        let createdID = UUID()
+        let gate = ApplyGate()
+
+        let waitingTap = Task {
+            await starter.open(
+                .userTap, recipeID: createdID, introFacts: self.introFacts(id: createdID, name: "Created"),
+                authorize: { await gate.wait() },
+                apply: {
+                    await model.applyRecipe(StationRecipe(name: "Created", configuration: self.createdConfig))
+                    return true
+                },
+                active: { model.active },
+                nothingQueued: { player.nothingQueued },
+                playingStation: { player.playingStation },
+                queueEpoch: { player.epoch },
+                transport: { player.transport },
+                start: { player.play($0, station: StationQueueKey(model.active)) })
+        }
+
+        for _ in 0..<500 where !gate.entered { await Task.yield() }
+        XCTAssertTrue(gate.entered, "the created tap is inside authorize()")
+
+        // External replace, as onQueueReplaced reports a song tap: bump the epoch,
+        // cancelPending, the new queue is not a station queue.
+        player.play(["song-tap"], station: nil)
+        starter.cancelPending()
+        feed.queueStarted(for: model.committedDisplayed, songCount: 1)
+        XCTAssertNil(starter.currentRecipeID, "an external replace clears the pending created station")
+
+        gate.release()
+        let outcome = await waitingTap.value
+        XCTAssertEqual(outcome, .notStarted(.superseded))
+        XCTAssertEqual(player.starts, [["song-tap"]], "the created station must not start late")
+        try await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertFalse(intro.begins.contains(createdID.uuidString), "no intro for the created station")
+        XCTAssertEqual(intro.begins, [])
+        XCTAssertEqual(aired, 0)
+    }
+
     // #217: app-layer wiring check ensuring user Pause and external queue replacements cancel
     // any in-flight station start.
     func testAppWiringCancelsPendingStationStartOnPauseAndExternalQueueReplace() throws {

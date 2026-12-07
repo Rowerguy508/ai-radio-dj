@@ -542,6 +542,12 @@ public struct EditorialTone: Equatable, Sendable {
         }
     }
 
+    /// The personality whose own bank this is, or nil for any other bank (a hosted Latin tone, a
+    /// test bank). `DJScriptWriter` stamps it on every cue it writes (`NarrationCue.presenterTone`).
+    public var personality: DJPersonality? {
+        DJPersonality.allCases.first { Self.forPersonality($0) == self }
+    }
+
     /// Every line in every pool (for scans in tests).
     public var allLines: [String] {
         backAnnounce + closing + artistFocus + stationID + continuation + briefingLead + briefingOutro

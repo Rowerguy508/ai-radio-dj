@@ -38,6 +38,14 @@ public final class DJBreakSession {
     private var plannedWith: DJCadence?
     /// The DJ personality the current plan was written in (its tone picks the copy bank).
     private var plannedPersonality: DJPersonality?
+    /// #196 (-Fry): the device's Spanish voice inventory (#197). Empty, the default and today's
+    /// only value, keeps every station's host English, so the tone is the personality's alone.
+    private let spanishVoiceStyles: Set<SpanishVoiceStyle>
+
+    /// The station's copy bank: its personality, hosted by its resolved host language (#196).
+    private func stationTone() -> EditorialTone {
+        .forStation(station.active, spanishVoiceStyles: spanishVoiceStyles)
+    }
     /// #445 (-Atlas): the time of day (`DayPart`) the last plan was written in, and the one each
     /// planned break was written in. A break written in another day part than the clock's now
     /// (greeting, atmosphere, opener setup) is re-planned before it prepares and dropped at its
@@ -124,6 +132,9 @@ public final class DJBreakSession {
     private var openerTimeOmissions: [Int: DJOpenerTimeCheckOmission] = [:]
     /// Planning-time ordinary-break cap report for the current queue, shifted to queue indices (#329).
     private var plannedCapReport = OrdinaryBreakCapReport()
+    /// #200 (-Echo): planning-time briefing fact-line skip counts for the current queue, shifted
+    /// to queue indices the same way as `plannedCapReport`.
+    private var plannedBriefingFactSkips: [Int: FactCueCounts] = [:]
     /// Render-time outcomes taken at `naturalBoundary`, merged via `DJSessionPlan.capReport(afterBreaks:)` (#329).
     /// Only what that report reads (Sentinel's B1 on #603): never the prepared break, its cue text or its audio.
     private var breakOutcomes: [Int: DJBreakCapOutcome] = [:]
@@ -212,8 +223,10 @@ public final class DJBreakSession {
                 personalUpdates: PersonalUpdateLedger = PersonalUpdateLedger(),
                 calendar: Calendar = .autoupdatingCurrent, clockStyle: DJClockStyle? = nil,
                 extraLineSource: (any DJBreakExtraLineSource)? = nil,
-                lineMemory: any SpokenLineMemoryStoring = InMemorySpokenLineMemoryStore()) {
+                lineMemory: any SpokenLineMemoryStoring = InMemorySpokenLineMemoryStore(),
+                spanishVoiceStyles: Set<SpanishVoiceStyle> = []) {
         self.preparer = preparer
+        self.spanishVoiceStyles = spanishVoiceStyles
         self.now = now
         self.calendar = calendar
         self.clockStyle = clockStyle ?? DJClockStyle(locale: calendar.locale ?? .autoupdatingCurrent)
@@ -226,7 +239,8 @@ public final class DJBreakSession {
         // The station's DJ personality picks the copy bank (lane 4, docs/dj-persona.md). Only the
         // words change: no new data, request or provider (-Fry, agreed with Echo).
         self.writer = DJScriptWriter(cadence: station.active.cadence(base: base), seed: seed,
-                                     tone: .forPersonality(station.active.personality), shapes: .natural,
+                                     tone: .forStation(station.active, spanishVoiceStyles: spanishVoiceStyles),
+                                     shapes: .natural,
                                      lineMemory: lineMemory)
         // #401 (-Fry): the writer's optional extra line per natural break (Echo's
         // `FactExtraLineSource`: weather and local news). Nil, the default, plans exactly as before.
@@ -522,6 +536,7 @@ public final class DJBreakSession {
         breaks = [:]
         preparedDayParts = [:]
         plannedCapReport = OrdinaryBreakCapReport()
+        plannedBriefingFactSkips = [:]
         breakOutcomes = [:]
         // Same key the feed gives a new queue (`queueStarted(for: committedDisplayed)`). A save
         // since the reservation makes it uncertain, which fails closed (intros dropped).
@@ -915,6 +930,10 @@ public final class DJBreakSession {
         return plan.capReport(afterBreaks: breakOutcomes)
     }
 
+    /// #200 (-Echo): planning-time briefing fact-line skip counts for the current queue.
+    /// Copied from each `DJSessionPlan.briefingFactSkips`, shifted by the plan's queue offset.
+    public var briefingFactSkips: [Int: FactCueCounts] { plannedBriefingFactSkips }
+
     /// DJ talk-over (-Fry): whether boundary `k`'s break is rendered, without taking it. The
     /// talk-over takes the break early (through `naturalBoundary`, so every consent re-check
     /// still runs) only when this is true; otherwise the boundary hands it out as today.
@@ -1022,6 +1041,7 @@ public final class DJBreakSession {
         breakDayParts = [:]
         preparedDayParts = [:]
         plannedCapReport = OrdinaryBreakCapReport()
+        plannedBriefingFactSkips = [:]
         breakOutcomes = [:]
         playing = nil
         onAir = nil
@@ -1227,6 +1247,7 @@ public final class DJBreakSession {
         // #445: so does a new time of day (morning to afternoon), read from the clock now.
         guard station.active.cadence(base: base) != plannedWith
                 || station.active.personality != plannedPersonality
+                || stationTone() != writer.tone
                 || plannedDayPart.map({ $0 != currentDayPart() }) == true else { return }
         replan(from: k + 1, keepingThrough: k)
     }
@@ -1263,7 +1284,7 @@ public final class DJBreakSession {
         plannedWith = cadence
         writer.cadence = cadence
         plannedPersonality = station.active.personality
-        writer.setTone(.forPersonality(station.active.personality))
+        writer.setTone(stationTone())
         // Lane 2: breaks past `kept` are planned away before airing; forget them first.
         writer.forgetPlannedBreaks(breaks.filter { $0.key > kept }.map(\.value))
         breaks = breaks.filter { $0.key <= kept }
@@ -1274,6 +1295,7 @@ public final class DJBreakSession {
         plannedCapReport.skippedOverCap.removeAll { $0 > kept }
         plannedCapReport.droppedTimeChecks = plannedCapReport.droppedTimeChecks.filter { $0.key <= kept }
         plannedCapReport.omittedOpenerTimeChecks = plannedCapReport.omittedOpenerTimeChecks.filter { $0.key <= kept }
+        plannedBriefingFactSkips = plannedBriefingFactSkips.filter { $0.key <= kept }
         breakOutcomes = breakOutcomes.filter { $0.key <= kept }
         guard first < tracks.count - 1 else { return }
         let lastBreak = breaks.keys.max()
@@ -1314,6 +1336,9 @@ public final class DJBreakSession {
             if let reason = plan.ordinaryCapReport.omittedOpenerTimeChecks[b.afterTrack] {
                 openerTimeOmissions[k] = reason
                 plannedCapReport.omittedOpenerTimeChecks[k] = reason
+            }
+            if let skips = plan.briefingFactSkips[b.afterTrack] {
+                plannedBriefingFactSkips[k] = skips
             }
         }
         for skipped in plan.ordinaryCapReport.skippedOverCap {

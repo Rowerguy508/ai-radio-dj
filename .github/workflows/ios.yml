@@ -15,16 +15,25 @@ on:
         description: "Capture the iOS 27 system vertical bars shots on an iPad iOS 27.2 simulator (#652)"
         type: boolean
         default: false
+      # Full run on the dispatched ref: every job the PR run has, with no path skipping. Started
+      # nightly by ios-nightly.yml on integration/device-duo (it cannot be a `schedule` here: a
+      # schedule only fires from the default branch's file and would check out main). -Atlas
+      full_run:
+        description: "Run the whole iOS workflow on the chosen ref, with no path skipping (nightly integration check)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   pull-requests: read # paths-filter lists PR files via the API
 
 # A new push to a PR branch cancels that branch's stale run. Pushes to main
-# are not cancelled mid-run. workflow_dispatch (the system bars capture) and schedule
-# (none here) keep their own group via github.ref and are not cancelled.
+# are not cancelled mid-run. workflow_dispatch (the system bars capture) keeps its own group via
+# github.ref and is not cancelled. A full_run dispatch (nightly integration check) has its own
+# group, which no PR or push run shares, and is never cancelled: a second dispatch queues behind
+# it instead of cancelling it. -Atlas
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (inputs.full_run == true && format('full-{0}', github.ref)) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # macOS jobs: the owner's self-hosted Mac (labels self-hosted, macOS, aerodj) runs only
@@ -38,22 +47,65 @@ concurrency:
 # SKTestSession Code=3 is fixed (#383 / #384). -Orion
 jobs:
   changes:
-    # Not on a dispatch: it would diff the dispatched ref against the default branch and
+    # Not on a plain dispatch: it would diff the dispatched ref against the default branch and
     # start every macOS job. The capture job does not need it. -Fry
-    if: github.event_name != 'workflow_dispatch'
+    # A full_run dispatch does run it, but skips the path filter (there is no PR diff) and forces
+    # every output to true, so every job runs. -Atlas
+    if: github.event_name != 'workflow_dispatch' || inputs.full_run == true
     runs-on: ubuntu-latest
     outputs:
-      ios: ${{ steps.filter.outputs.ios }}
-      core: ${{ steps.filter.outputs.core }}
+      ios: ${{ steps.filter.outputs.ios || steps.force.outputs.ios }}
+      core: ${{ steps.filter.outputs.core || steps.force.outputs.core }}
+      app: ${{ steps.filter.outputs.app || steps.force.outputs.app }}
     steps:
       - uses: actions/checkout@v4
+      - name: Full run - no path filter, run everything
+        id: force
+        if: github.event_name == 'workflow_dispatch' && inputs.full_run == true
+        run: |
+          {
+            echo "ios=true"
+            echo "core=true"
+            echo "app=true"
+          } >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@v3
         id: filter
+        if: github.event_name != 'workflow_dispatch'
         with:
           filters: |
             ios:
               - 'ios/**'
               - '.github/workflows/ios.yml'
+            # app = ios minus ios/AeroDJCore/**, except the consent and user-copy
+            # sources listed below (Sentinel, #736): an AeroDJCore-only PR (Sources, Tests,
+            # Package.swift under ios/AeroDJCore/) leaves it false and skips ONLY the Studio
+            # UI tests and screenshots and the unsigned device build. The Release archive
+            # stays on the ios filter (Orion: 4.9 min, and #551 showed Release-only breaks
+            # do happen). It still runs the simulator build, Duo UI, runtime-mode, the
+            # Release archive and both core-test jobs, because Core changes reach runtime
+            # behaviour. Anything else under ios/ (app targets, Studio, project.yml,
+            # scripts, Config, the top-level ios/ files) or an edit to this workflow makes
+            # it true, so a mixed PR runs everything as before.
+            # Integration's pull_request run (PR #58, head integration/device-duo, base main)
+            # diffs against main, so it always has app=true and still runs Studio and the
+            # device build. -Atlas
+            app:
+              - 'ios/*'
+              - 'ios/!(AeroDJCore)/**'
+              # picomatch's !(AeroDJCore) is a prefix lookahead: it misses a sibling dir that
+              # merely starts with AeroDJCore (say ios/AeroDJCoreUI/). This catches it.
+              - 'ios/AeroDJCore?*/**'
+              - '.github/workflows/ios.yml'
+              # Consent and user-facing copy in AeroDJCore. A Core-only edit of these
+              # must set app=true so Studio screenshots still run. -Sentinel
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Voice/CloudVoiceConsent.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Interludes/LocalArea.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Interludes/LocalFactsWiring.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/DJ/LatinHost.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/PlaybackFailureCopy.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/SearchFailureCopy.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/StudioScreenPresentation.swift'
+              - 'ios/AeroDJCore/Sources/AeroDJCore/Studio/GenreProviding.swift'
             # AeroDJCore tests also read these docs (repoFile in CloudVoiceAllLinesTests and
             # friends), so a copy edit must run both core-test jobs. #509 skipped them and
             # broke integration (X1). Only the two core jobs use this output. -Sentinel
@@ -125,6 +177,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Route and preflight scripts (fake gh, fake Xcode tools)
         run: bash ios/scripts/ci-mini-route-test.sh
+      # Pure bash + stdlib python3 on ubuntu-latest: a full_run dispatch (nightly) must run every
+      # job, whatever the path-filter outputs (#736 `app`, `ios`, `core`). -Atlas
+      - name: full_run overrides every path-filter skip (job table check)
+        run: bash ios/scripts/ios-full-run-test.sh
 
   core-tests:
     name: AeroDJCore tests
@@ -204,6 +260,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: TestFlight voice gate refuses a default device-speech upload
         run: bash ios/scripts/check-testflight-voice-dispatch-test.sh
+      - name: App path-filter self-check (Core copy vs Core tests)
+        run: bash ios/scripts/ios-app-path-filter-test.sh
       - name: Build tests
         run: swift build --build-tests
         working-directory: ios/AeroDJCore
@@ -362,17 +420,17 @@ jobs:
             -derivedDataPath "$DERIVED_DATA" \
             -resultBundlePath "$RUNNER_TEMP/sim-tests.xcresult" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/sim-tests.log"
-      - name: StoreKit tests actually ran (at least 11 executed, skips excluded)
+      - name: StoreKit tests actually ran (at least 17 executed, skips excluded)
         # Sentinel's N2 (#391): a scheme change or a target that silently drops out would otherwise
-        # pass with 0 StoreKit tests. 11 is the current count in AeroDJStoreKitTests. -Fry
+        # pass with 0 StoreKit tests. 17 is the current count in AeroDJStoreKitTests. -Fry
         run: |
-          ios/scripts/check-xcresult-test-count.sh --bundle AeroDJStoreKitTests --min 11 \
+          ios/scripts/check-xcresult-test-count.sh --bundle AeroDJStoreKitTests --min 17 \
             --xcresult "$RUNNER_TEMP/sim-tests.xcresult" --log "$RUNNER_TEMP/sim-tests.log"
 
   device-build:
     name: iOS device build (unsigned)
     needs: [changes, mini-route]
-    if: needs.changes.outputs.ios == 'true'
+    if: needs.changes.outputs.app == 'true'
     runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
     env:
       XCODEGEN_VERSION: 2.46.0
@@ -765,7 +823,7 @@ jobs:
   studio-screenshots:
     name: Studio UI tests and screenshots (closed + open)
     needs: [changes, mini-route]
-    if: needs.changes.outputs.ios == 'true'
+    if: needs.changes.outputs.app == 'true'
     # Mini when AERODJ_SELF_HOSTED=1 (all-mini) or AERODJ_MINI_STUDIO=1 (this job only),
     # and only on a same-repo pull_request. Otherwise macos-latest.
     runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
@@ -1126,10 +1184,9 @@ jobs:
   # "iPhone Duo" on iOS 27.2). The same label archived successfully on run
   # 45102693288 (runner group "GitHub Actions"). This job fails closed if that
   # Xcode, simulator SDK, or device is missing. It does not substitute another
-  # image, SDK, or device. It uses continue-on-error: true while the hosted
-  # image is unproven (runner-images#15334), so the result shows on every run
-  # without blocking merges.
-  # Branch protection is not changed here, so the check is not required.
+  # image, SDK, or device. continue-on-error stays: whether a Duo failure
+  # gates merges is the owner's decision, not this change. The hosted image
+  # is still unproven (runner-images#15334).
   # Scheme AeroDJStudioUI is the existing AeroDJUITests suite, run once.
   # A phone-idiom simulator still skips the tests that skip on iPhone today
   # (TentPoseTests, StationsLayoutTests needsPad). runner-images#15334 (simulator
@@ -1141,7 +1198,7 @@ jobs:
     if: needs.changes.outputs.ios == 'true'
     runs-on: xcode-27
     timeout-minutes: 150
-    # Non-required while the hosted image is unproven (runner-images#15334); the result still shows on every run.
+    # Non-required while the hosted image is unproven (runner-images#15334).
     continue-on-error: true
     env:
       XCODEGEN_VERSION: 2.46.0
