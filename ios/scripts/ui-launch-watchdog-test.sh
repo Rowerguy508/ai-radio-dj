@@ -29,11 +29,12 @@ fail() {
   dump_captured c65 "${c65:-}"
   dump_captured gccop "${gccop:-}"
   dump_captured gcff "${gcff:-}"
+  dump_captured nest "${nest:-}"
   exit 1
 }
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true; fi; rm -rf "$tmp"' EXIT
 
 # Fast variables: production defaults stay 120 / 30 / 1 / 2 / 20 / 60 / 3.
 # The hosted macOS run of these tests took ~3 min (run 47407427869: 184 s) and
@@ -53,7 +54,11 @@ export DUO_LAUNCH_HANG_SECONDS=2
 export DUO_LAUNCH_KILL_GRACE_SECONDS=3
 export DUO_LAUNCH_MAX_RECOVERIES=1
 export DUO_LAUNCH_POLL_SECONDS=0.1
-export DUO_LAUNCH_DIAG_SECONDS=1
+# DIAG stays 20, the production default. 1 s SIGALRM'd simctl spawn on a
+# slow runner before the fake wrote the launchctl line (iOS run 47663868550,
+# Duo UI job 146127380177: recovered hang still exited 65, the diag line was
+# absent). A fast spawn still returns immediately; the bound is only a cap.
+export DUO_LAUNCH_DIAG_SECONDS=20
 export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=1
 export DUO_LAUNCH_KILL_WAIT_SECONDS=0
 # Default: the override points at the same fake the PATH wrappers exec.
@@ -104,9 +109,24 @@ cat > "$tmp/fake-simctl" << 'EOF2'
 #   shutdown <udid>              — fail-fast (no-op here)
 echo "$*" >> "$SIM_CALLS"
 case $1 in
-  terminate) if [[ ${FAKE_UNBLOCK:-1} == 1 ]]; then : > "$KILLED"; fi ;;
+  terminate)
+    if [[ ${FAKE_UNBLOCK:-1} == 1 ]]; then : > "$KILLED"; fi
+    # Optional: do not return until the command has recorded the post-kill
+    # step, so a grace check cannot run before that line exists.
+    if [[ -n ${FAKE_TERMINATE_HOLD:-} ]]; then
+      i=0
+      while [[ ! -e $FAKE_TERMINATE_HOLD && $i -lt 400 ]]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+    ;;
   spawn)
     # Same line whether called as fake-simctl or `xcrun simctl spawn … launchctl`.
+    # FAKE_SPAWN_DELAY holds the line back so a too-small diag alarm is visible.
+    if [[ -n ${FAKE_SPAWN_DELAY:-} && ${FAKE_SPAWN_DELAY} != 0 ]]; then
+      sleep "$FAKE_SPAWN_DELAY"
+    fi
     echo "UIKitApplication:com.aerodj.app[0x1c2d][rb-legacy]	4321	-"
     ;;
   shutdown) ;;
@@ -155,6 +175,11 @@ case $mode in
     i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
     while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
     [[ -e $KILLED ]] || exit 99
+    # Stall repro: stay in Launch after the kill long enough that a wall-clock
+    # jump larger than GRACE would fail-fast before this command exits 65.
+    if [[ -n ${FAKE_AFTER_KILL_SLEEP:-} && ${FAKE_AFTER_KILL_SLEEP} != 0 ]]; then
+      sleep "$FAKE_AFTER_KILL_SLEEP"
+    fi
     # hangz: exit 65 while last_step is still Launch so the grace skip path
     # can run (a Tear Down line would clear killed_at first).
     if [[ $mode == hangz ]]; then
@@ -173,6 +198,33 @@ case $mode in
     echo "	ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement()"
     echo "** TEST EXECUTE FAILED **"
     exit 65 ;;
+  term0)
+    # Stay in Launch. Catch TERM and exit 0 so a fail-fast kill must not
+    # be reported as a green run (status 0 is not > 128).
+    trap 'exit 0' TERM
+    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
+    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    exit 0 ;;
+  postkill)
+    # After the kill, leave Launch and stay alive. A live command past GRACE
+    # must still fail fast (pre-#758), not wait out the job timeout.
+    i=0; limit=$(( ${FAKE_WAIT:-15} * 20 ))
+    while [[ ! -e $KILLED && $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    [[ -e $KILLED ]] || exit 99
+    echo "    t =     4.00s         Setting up automation session"
+    if [[ -n ${FAKE_TERMINATE_HOLD:-} ]]; then
+      : > "$FAKE_TERMINATE_HOLD"
+    fi
+    # Short exit: prove a stall did not fail-fast once the step left Launch.
+    # The long sleep is the live hang (fail-fast while still on Launch is the
+    # stuck case; this one has already moved on).
+    if [[ -n ${FAKE_POSTKILL_EXIT_AFTER:-} ]]; then
+      sleep "$FAKE_POSTKILL_EXIT_AFTER"
+      exit 0
+    fi
+    i=0
+    while [[ $i -lt $limit ]]; do sleep 0.05; i=$((i + 1)); done
+    exit 0 ;;
   stuck)
     # Stay in Launch until fail-fast kills us, but cap at FAKE_WAIT so a
     # leaked child cannot hold the test's command substitution for minutes.
@@ -201,6 +253,11 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
     DUO_LAUNCH_COPIER_EXIT="${DUO_LAUNCH_COPIER_EXIT:-}" \
+    FAKE_AFTER_KILL_SLEEP="${FAKE_AFTER_KILL_SLEEP:-}" \
+    FAKE_POSTKILL_EXIT_AFTER="${FAKE_POSTKILL_EXIT_AFTER:-}" \
+    FAKE_SPAWN_DELAY="${FAKE_SPAWN_DELAY:-}" \
+    FAKE_TERMINATE_HOLD="${FAKE_TERMINATE_HOLD:-}" \
+    DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -230,6 +287,50 @@ run_wd hang --state-file "$tmp/state"
 [[ $(cat "$tmp/state") -eq 1 ]] || fail "recovery was not counted in the state file"
 [[ $out != *'::error::'* ]] || fail "recovered hang printed ::error::"
 printf '%s\n' "$out" > "$tmp/hang.log"
+
+# 3a. A spawn slower than the old 1 s diag alarm must still print the line.
+# Run 47663868550: the alarm killed spawn, terminate still wrote KILLED, and
+# the recovered command exited 65 with no diag line. 2 s is inside the 20 s cap.
+FAKE_SPAWN_DELAY=2
+run_wd hang --state-file "$tmp/state-slowspawn"
+unset FAKE_SPAWN_DELAY
+[[ $code -eq 65 ]] || fail "slow spawn recovered hang exited $code, want 65"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG diag launchctl: UIKitApplication:com.aerodj.app'* ]] || fail "slow spawn dropped the launchctl diag line: $out"
+[[ $out != *'::error::'* ]] || fail "slow spawn printed ::error::"
+
+# 3d. A wall-clock jump longer than GRACE, while the recovered command is still
+# in Launch, must not become fail-fast 124. Run 47621115808 job 145992600560:
+# kill reported at 2 s, diag line already present, fail-fast said "stuck 17 s"
+# and the step saw exit 124. The jump is the runner's stall (date +%s moves,
+# the command does not get to exit 65). GRACE stays 3; the stall is not grace.
+FAKE_AFTER_KILL_SLEEP=1
+DUO_LAUNCH_CLOCK_JUMP_SECONDS=15
+run_wd hang --state-file "$tmp/state-stall"
+unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
+[[ $code -eq 65 ]] || fail "stalled recovery exited $code, want 65 (the command's own status)"
+[[ $out != *'::error::'* ]] || fail "stalled recovery printed ::error::"
+[[ $out != *FAILFAST* ]] || fail "stalled recovery fail-fasted"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG: killed the app after'* ]] || fail "stalled recovery did not kill the app"
+
+# 3e. A stall shorter than the old "> 5 s" gate still must not become 124.
+# Run 47709044248 job 146270212470: hang elapsed 15 s (limit 2 s), then
+# fail-fast said "stuck 3 s" and the recovered command exited 124. GRACE
+# stays 3. The command stays in Launch for a fraction of a second after the
+# kill so it is still alive when the jump is observed; it then exits 65.
+# 3, 4, and 5 are the gaps the old gate did not slide. One pass of each:
+# five repeats of all three (run 47724064895) made this script take about
+# 4 min, and the 5 min step died before ui-launch-timeout-retry-test.sh
+# finished. Repeated passes stay outside this step.
+for stall_jump in 3 4 5; do
+  rm -f "$tmp/state-stall-short"
+  FAKE_AFTER_KILL_SLEEP=0.2
+  DUO_LAUNCH_CLOCK_JUMP_SECONDS=$stall_jump
+  run_wd hang --state-file "$tmp/state-stall-short"
+  unset FAKE_AFTER_KILL_SLEEP DUO_LAUNCH_CLOCK_JUMP_SECONDS
+  [[ $code -eq 65 ]] || fail "stall of ${stall_jump}s exited $code, want 65"
+  [[ $out != *'::error::'* ]] || fail "stall of ${stall_jump}s printed ::error::"
+  [[ $out != *FAILFAST* ]] || fail "stall of ${stall_jump}s fail-fasted"
+done
 
 # 3b. The retry script classifies that log: only the killed test is rerun.
 ids=$("$RETRY" --decide "$tmp/hang.log") || fail "watchdog-killed launch was not retryable"
@@ -263,6 +364,34 @@ grep -q '^shutdown FAKE-UDID' "$tmp/sim" || fail "simulator was not shut down"
 ! kill -0 "$(cat "$tmp/pid")" 2>/dev/null || fail "fake xcodebuild is still running"
 printf '%s\n' "$out" > "$tmp/stuck.log"
 if "$RETRY" --decide "$tmp/stuck.log" >/dev/null; then fail "fail-fast log was retryable"; fi
+
+# 4b. Fail-fast TERM that the command traps, then exits 0, must still be 124.
+# KILL_WAIT is 1 here, not 0, so the trap's exit 0 is the waited status
+# (a 0-second wait SIGKILLs first and the status is already > 128).
+echo 1 > "$tmp/state-term0"
+DUO_LAUNCH_KILL_WAIT_SECONDS=1
+run_wd term0 --state-file "$tmp/state-term0"
+DUO_LAUNCH_KILL_WAIT_SECONDS=0
+[[ $code -eq 124 ]] || fail "TERM trap exit 0 was $code, want 124"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "TERM trap exit 0 printed no FAILFAST"
+
+# 4c. The step leaves Launch, and a 4 s jump hits before that line is read.
+# That jump used to count as grace (it sat under the 5 s slide) and fail-fast
+# a still-live command. It is a stall: run 47709044248's recovered hang was
+# the same size ("stuck 3 s") and must stay 65. After the slide, the step
+# change clears killed_at, and the command's own exit is kept. A command
+# that never leaves Launch still fail-fasts (case 4). Terminate waits until
+# the post-kill step is logged so the jump cannot race the write.
+rm -f "$tmp/postkill-step"
+FAKE_TERMINATE_HOLD=$tmp/postkill-step
+FAKE_POSTKILL_EXIT_AFTER=0.5
+DUO_LAUNCH_CLOCK_JUMP_SECONDS=4
+run_wd postkill --state-file "$tmp/state-postkill"
+unset FAKE_TERMINATE_HOLD FAKE_POSTKILL_EXIT_AFTER DUO_LAUNCH_CLOCK_JUMP_SECONDS
+[[ $code -eq 0 ]] || fail "post-kill stall after Launch exited $code, want 0 (the command's own status)"
+[[ $out != *FAILFAST* ]] || fail "post-kill stall fail-fasted"
+[[ $out != *'::error::'* ]] || fail "post-kill stall printed ::error::"
+[[ $out == *'Setting up automation session'* ]] || fail "post-kill stall never left Launch"
 
 # 5. Hang again after the recovery was used (state already 1): no second kill, fail fast.
 echo 1 > "$tmp/state-used"
@@ -469,6 +598,50 @@ set -e
   || fail "copier exit 1 + command 65 printed no ::error::"
 [[ $c65 == *keep-65* ]] || fail "copier exit 1 + command 65 swallowed output"
 
+# A non-writing member of the command group must not survive the leader.
+# `sleep 300 & exec yes` (#758): yes is the leader (SIGPIPE or the group
+# kill), sleep is reparented once the leader is gone, and pkill -P cannot
+# see it. It holds the log fifo unless stop_command_tree runs when
+# cmd_alive is already false (copier gone, or recovery already ended).
+sleep_pidfile=$tmp/sleep300.pid
+rm -f "$sleep_pidfile"
+set +e
+nest_start=$(date +%s)
+nest=$(perl -e 'alarm 12; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'sleep 300 & echo $! > "$1"; exec yes' sh "$sleep_pidfile")
+nest_code=$?
+nest_elapsed=$(( $(date +%s) - nest_start ))
+set -e
+nest_pid=$(tr -d ' \n' < "$sleep_pidfile" 2>/dev/null || true)
+if [[ $nest_elapsed -ge 10 ]]; then
+  if [[ -n $nest_pid ]]; then
+    kill -KILL "$nest_pid" 2>/dev/null || true
+  fi
+  fail "non-writing group member hung ${nest_elapsed}s"
+fi
+if [[ -z $nest_pid ]]; then
+  fail "non-writing group member never started"
+fi
+if kill -0 "$nest_pid" 2>/dev/null; then
+  case $(ps -o state= -p "$nest_pid" 2>/dev/null) in
+    *Z*) ;;
+    *)
+      kill -KILL "$nest_pid" 2>/dev/null || true
+      fail "non-writing group member $nest_pid still running after the watchdog returned"
+      ;;
+  esac
+fi
+[[ $nest_code -ne 0 ]] || fail "non-writing group member run exited 0, want non-zero"
+[[ $nest == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "non-writing group member printed no ::error::"
+
 # A leftover grandchild (e.g. xctest) that ignores TERM and keeps writing
 # must not survive copier-death or fail-fast (Nova's #752 nit on 3199f5c7).
 # `pkill -P` would miss it once it is reparented; the process-group kill
@@ -498,10 +671,20 @@ assert_gc_gone() {
     fail "$label: grandchild $pid still running after the watchdog returned"
   fi
 }
-trap 'for f in "$tmp/gc-cop.pid" "$tmp/gc-ff.pid"; do
-  [[ -s $f ]] && kill -KILL "$(tr -d " \n" < "$f")" 2>/dev/null || true
-done
-rm -rf "$tmp"' EXIT
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+cleanup_leftovers() {
+  local f
+  for f in "$tmp/gc-cop.pid" "$tmp/gc-ff.pid"; do
+    if [[ -s $f ]]; then
+      kill -KILL "$(tr -d " \n" < "$f")" 2>/dev/null || true
+    fi
+  done
+  if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then
+    kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup_leftovers EXIT
 
 cat > "$tmp/gc-writer.sh" << 'EOF'
 #!/usr/bin/env bash
