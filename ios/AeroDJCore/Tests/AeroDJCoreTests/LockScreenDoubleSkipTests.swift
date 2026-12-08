@@ -544,6 +544,35 @@ final class LockScreenDoubleSkipTests: XCTestCase {
         XCTAssertEqual(show.surfaces, 0)
     }
 
+    /// Every reload is cut and then throws, and each new target still has a recovery budget.
+    /// `takeCutRecoveryAdvance` queues its own follow-up, but `takeFollowUp` seals the chain, so
+    /// that is the cap: the opening Next, one cut-recovery advance, that advance's one same-song
+    /// retry, then a single surface. The throws past that must not run.
+    func testEveryCutReloadThatThrowsAdvancesOnceThenSurfaces() async {
+        let coordinator = SkipCoordinator()
+        var jobs: [SkipJob] = []
+        var surfaced: [SkipTerminalFailure] = []
+        var results: [SkipLoadResult] = [.playing]
+        for target in 0..<8 {
+            results.append(.failed(.couldNotStart, target: target))
+        }
+        XCTAssertEqual(coordinator.requestAdvance(), .begin)
+        await coordinator.runChain(surface: { surfaced.append($0) }) { job in
+            jobs.append(job)
+            if jobs.count > 8 {
+                coordinator.invalidate(.userPause)
+                return .cancelled
+            }
+            _ = coordinator.noteLoadCut(target: jobs.count - 1)
+            return results.removeFirst()
+        }
+        XCTAssertEqual(jobs, [.advance, .reload, .advance, .reload])
+        XCTAssertEqual(jobs.filter { $0 == .advance }.count, 2)
+        XCTAssertEqual(surfaced, [.couldNotStart])
+        XCTAssertFalse(coordinator.isInFlight)
+        XCTAssertEqual(results.count, 5, "the throws past the seal did not run")
+    }
+
     /// How the recovery spends its one budget after the folded cut.
     private enum SpentRecovery: String {
         case anotherCutWhilePlayAwaits
