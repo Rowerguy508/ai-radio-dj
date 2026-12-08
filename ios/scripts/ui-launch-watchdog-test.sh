@@ -98,13 +98,15 @@ chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
 real_ps=$(command -v ps)
 cat > "$tmp/bin/ps" << EOF
 #!/usr/bin/env bash
+if [[ -n \${DUO_LAUNCH_PS_SLOW:-} ]]; then
+  sleep 2.2
+fi
 if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} ]] && [[ \$* == *ax* ]]; then
   sleep 120
 fi
 # state= is cmd_alive / cmd_alive_real. Sleeping stands in for a wedged ps:
 # ps_bounded kills it (rc 142, >128). Reporting Z stands in for an unreaped
-# macOS zombie (kill -0 still true). -ax is left to the real ps unless the
-# block above matched.
+# macOS zombie (kill -0 still true).
 if [[ -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} ]] && [[ \$* == *state* ]]; then
   sleep 120
 fi
@@ -359,6 +361,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
     DUO_LAUNCH_COPIER_EXIT="${DUO_LAUNCH_COPIER_EXIT:-}" \
     DUO_LAUNCH_PS_BLOCK="${DUO_LAUNCH_PS_BLOCK:-}" \
+    DUO_LAUNCH_PS_SLOW="${DUO_LAUNCH_PS_SLOW:-}" \
     DUO_LAUNCH_PS_STATE_BLOCK="${DUO_LAUNCH_PS_STATE_BLOCK:-}" \
     DUO_LAUNCH_PS_ZOMBIE="${DUO_LAUNCH_PS_ZOMBIE:-}" \
     DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
@@ -369,6 +372,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     FAKE_TERMINATE_HOLD="${FAKE_TERMINATE_HOLD:-}" \
     FAKE_SIMCTL_DELAY="${FAKE_SIMCTL_DELAY:-}" \
     DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
+    SPAWN_PIDFILE="${SPAWN_PIDFILE:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
   code=$?
   set -e
@@ -445,6 +449,29 @@ printf 'CASE ps-state-block-alive done %ss exit %s\n' "$((SECONDS - psa_t0))" "$
 [[ $psa_code -eq 124 ]] || fail "timed-out ps treated as dead by cmd_alive: exited $psa_code, want 124"
 [[ $psa == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "timed-out ps treated as dead by cmd_alive: no FAILFAST"
 
+# A ps that loses the 2s race is not a dead command. cmd_alive used to
+# treat that alarm as "gone", stop_command_tree sent TERM, and the step
+# exited 143 before xcodebuild printed (job 147067352686). No fake clock:
+# that is the production poll. The pre-fix script exits 143 here.
+printf 'CASE ps-slow\n' >&2
+pslow_t0=$SECONDS
+set +e
+env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_SLOW=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 >/dev/null
+pslow_code=$?
+set -e
+printf 'CASE ps-slow done %ss exit %s\n' "$((SECONDS - pslow_t0))" "$pslow_code" >&2
+[[ $pslow_code -eq 0 ]] || fail "slow ps exited $pslow_code, want 0 (143 means the command was TERMed)"
+
 # 2. A quiet automation-session / idle wait longer than the bound is not a hang (last step is not Launch).
 run_wd quiet
 [[ $code -eq 0 ]] || fail "quiet run exited $code"
@@ -476,31 +503,92 @@ unset case_label FAKE_SIMCTL_DELAY
 [[ $code -eq 65 ]] || fail "1.2s simctl delay exited $code, want 65"
 [[ $out != *'::error::'* && $out != *FAILFAST* ]] || fail "1.2s simctl delay fail-fasted"
 
-# 3f. simctl spawn that never exits. bounded() runs on the monitor, so the
-# fake clock does not move while it waits, and a macOS zombie still answers
+# 3f. simctl spawn that never exits. bounded() runs on the monitor, so
+# pace() is not moving the injected clock, and a macOS zombie still answers
 # kill -0. The wait has to end on its own (run 47777726925 job 146490189847
 # sat here until the 5 minute step timeout, with no FAIL line).
+# bounded() already kills when that clock has moved by its bound (the same
+# number perl's alarm uses) or after 200 wall-clock yields. A plain
+# `sleep 60` never moves the clock, so only the yields ended the wait:
+# ~2s here, then 23s, 28s, and 36s on the Duo runner, against the 50s cap.
+# Each yield below adds one second to the injected clock until that bound,
+# then sleep 60 keeps the spawn from exiting on its own. The cap stays 50.
+# The pid is recorded before the clock moves: a bounded() that returns as
+# soon as the clock moves, without killing, still finishes under 50s and
+# still exits 65, and would leave this sleep running.
 cat > "$tmp/fake-simctl-block" << 'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$SIM_CALLS"
 case $1 in
   terminate) : > "$KILLED" ;;
-  spawn) exec sleep 60 ;;
+  spawn)
+    # $$ survives exec, so this is the pid bounded() is supposed to kill.
+    if [[ -n ${SPAWN_PIDFILE:-} ]]; then
+      echo $$ > "$SPAWN_PIDFILE"
+    fi
+    if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} && -f ${DUO_LAUNCH_FAKE_CLOCK} ]]; then
+      start=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+      start=${start//[[:space:]]/}
+      case $start in ''|*[!0-9]*) start=0 ;; esac
+      bound=${DUO_LAUNCH_DIAG_SECONDS:-20}
+      case $bound in ''|*[!0-9]*) bound=20 ;; esac
+      while :; do
+        cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+        cur=${cur//[[:space:]]/}
+        case $cur in ''|*[!0-9]*) cur=$start ;; esac
+        if (( cur - start >= bound )); then
+          break
+        fi
+        echo $((cur + 1)) > "$DUO_LAUNCH_FAKE_CLOCK"
+      done
+    fi
+    # Still running. bounded() kills this. If it does not, the pid check fails.
+    exec sleep 60
+    ;;
 esac
 exit 0
 EOF
 chmod +x "$tmp/fake-simctl-block"
 DUO_LAUNCH_SIMCTL=$tmp/fake-simctl-block
+rm -f "$tmp/spawn-pid"
+SPAWN_PIDFILE=$tmp/spawn-pid
 block_t0=$SECONDS
 case_label=bounded-spawn
 run_wd hang --state-file "$tmp/state-block"
-unset case_label
+unset case_label SPAWN_PIDFILE
 DUO_LAUNCH_SIMCTL=$tmp/fake-simctl
-# 200 yields is ~2s here and was 23s, then 28s, on the Duo runner.
-# The sleep is 60s and the cap is 50s: 50 covers that stretch, and a
-# bounded() that lets the 60s sleep finish cannot pass. Exit stays 65.
+# The sleep is 60s and the cap is 50s. A bounded() that lets the sleep
+# finish cannot pass. Exit stays 65. The pid assertion is the other half:
+# the child has to be dead, not merely orphaned while the case returns.
 [[ $((SECONDS - block_t0)) -lt 50 ]] || fail "blocking spawn took $((SECONDS - block_t0))s"
 [[ $code -eq 65 ]] || fail "blocking spawn recovered hang exited $code, want 65"
+spawn_pid=$(tr -d '[:space:]' < "$tmp/spawn-pid" 2>/dev/null || true)
+case $spawn_pid in
+  ''|*[!0-9]*) fail "blocking spawn did not record its pid" ;;
+esac
+# kill -0 is false once the pid is reaped. On macOS it stays true for a
+# zombie whose parent has not waited yet, so Z counts as gone. Nothing
+# advances the fake clock after the watchdog exits; this poll is wall time,
+# at most 2s, so a live sleep cannot outlast it and a just-killed pid can
+# show up as Z or disappear.
+spawn_gone=0
+spawn_i=0
+while [[ $spawn_i -lt 200 ]]; do
+  if ! kill -0 "$spawn_pid" 2>/dev/null; then
+    spawn_gone=1
+    break
+  fi
+  spawn_st=$(ps -o stat= -p "$spawn_pid" 2>/dev/null || true)
+  case $spawn_st in
+    *Z*) spawn_gone=1; break ;;
+  esac
+  spawn_i=$((spawn_i + 1))
+  sleep 0.01
+done
+if [[ $spawn_gone -ne 1 ]]; then
+  kill -KILL "$spawn_pid" 2>/dev/null || true
+  fail "blocking spawn $spawn_pid still alive after bounded()"
+fi
 
 # 3a. A spawn slower than the old 1 s diag alarm must still print the line.
 # Run 47663868550: the alarm killed spawn, terminate still wrote KILLED, and
@@ -1099,5 +1187,82 @@ assert_lost_status() {
 assert_lost_status empty
 assert_lost_status missing
 assert_lost_status non-numeric
+
+# Pid-only and pgid kills refuse a target that is not an integer above 1,
+# and both pass -- before the target (Sentinel on #757, review 6235067292).
+# The forced target is "bogus", so a reverted check's kill does not signal
+# pid 1 or process group 0. The command is still alive when the copier
+# dies, which is what reaches the kill. The skip line is the pass.
+grep -q 'kill "-$sig" -- "$target"' "$WATCHDOG" \
+  || fail "signal_checked does not pass -- before the kill target"
+printf 'CASE signal-pid\n' >&2
+sigpid_t0=$SECONDS
+set +e
+sigpid=$(perl -e 'alarm 12; exec @ARGV' env PATH="$PATH" \
+  DUO_LAUNCH_FORCE_SIGNAL_PID=bogus \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 5 2>&1)
+sigpid_code=$?
+set -e
+printf 'CASE signal-pid done %ss exit %s\n' "$((SECONDS - sigpid_t0))" "$sigpid_code" >&2
+[[ $sigpid == *'ui-launch-watchdog: skip TERM (pid), target is not a pid above 1 (bogus)'* ]] \
+  || fail "pid-only kill signalled a target that is not above 1"
+[[ $sigpid != *'kill: '* ]] || fail "pid-only kill tried to signal bogus"
+printf 'CASE signal-pgid\n' >&2
+sigpg_t0=$SECONDS
+set +e
+sigpg=$(perl -e 'alarm 12; exec @ARGV' env PATH="$PATH" \
+  DUO_LAUNCH_FORCE_SIGNAL_PGID=bogus \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 5 2>&1)
+sigpg_code=$?
+set -e
+printf 'CASE signal-pgid done %ss exit %s\n' "$((SECONDS - sigpg_t0))" "$sigpg_code" >&2
+[[ $sigpg == *'ui-launch-watchdog: skip TERM (pgid), target is not a pid above 1 (bogus)'* ]] \
+  || fail "pgid kill signalled a target that is not above 1"
+[[ $sigpg != *'kill: '* ]] || fail "pgid kill tried to signal bogus"
+
+# After the final wait, cmd_pid is cleared so a late INT/TERM cannot signal
+# a reused pid. The hook file is written after that clear.
+printf 'CASE cmd-pid-cleared\n' >&2
+rm -f "$tmp/after-pid"
+set +e
+env PATH="$PATH" DUO_LAUNCH_AFTER_WAIT_PID="$tmp/after-pid" \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK="${DUO_LAUNCH_FAKE_CLOCK_ACK:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true >/dev/null
+cleared_code=$?
+set -e
+[[ $cleared_code -eq 0 ]] || fail "clear-cmd_pid run exited $cleared_code, want 0"
+[[ -f $tmp/after-pid ]] || fail "cmd_pid was not recorded after the final wait"
+[[ ! -s $tmp/after-pid ]] || fail "cmd_pid still set after the final wait: $(cat "$tmp/after-pid")"
 
 echo "OK: UI launch watchdog script tests"

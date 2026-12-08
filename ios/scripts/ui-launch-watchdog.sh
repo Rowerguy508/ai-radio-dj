@@ -108,6 +108,11 @@
 #                                   A poll does not start the next tick until this catches up
 #                                   or the command has exited, so the result does not depend on
 #                                   how slow the runner is to schedule either process.
+#   DUO_LAUNCH_FORCE_SIGNAL_PID     test-only. The pid-only kill signals this instead of
+#                                   cmd_pid, and takes that path. Unset in production.
+#   DUO_LAUNCH_FORCE_SIGNAL_PGID    test-only. The group kill uses this pgid. Unset in production.
+#   DUO_LAUNCH_AFTER_WAIT_PID       test-only file. After the final wait, the (cleared)
+#                                   cmd_pid is written here. Unset in production.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -275,18 +280,23 @@ wait_kill() {
 }
 
 # 0 if ps shows a non-zombie state, or ps did not return (rc>128).
-# 1 if the state is Z, empty, or ps failed with a normal error.
-# A wedged ps is not proof the command died: same rule as group_has_live.
-# Callers that poll still end. pace and wait_kill cap their spins. The
-# parent reap loop breaks when kill -0 fails or the copier exits, and each
-# ps here is already capped at 2s. The monitor reaches fail-fast / KILL
-# on a live command instead of treating a stuck ps as "already exited".
+# 1 if the state is Z, empty, or ps exited 1-128.
+# kill -0 already succeeded. A ps we killed ourselves (alarm, exit > 128)
+# did not answer; the command is not dead. Treating that as dead made
+# stop_command_tree send TERM and the Duo step exit 143 before xcodebuild
+# printed (job 147067352686). A finished ps with an empty state is still
+# gone (the 124 bug). State Z is gone too: under the fake clock, cmd_alive
+# is kill -0 only, and macOS kill -0 succeeds on an unreaped zombie, so a
+# natural copier EOF was "command log was lost".
 ps_state_alive() {
   local st rc
   st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
   rc=$?
   if (( rc > 128 )); then
     return 0
+  fi
+  if (( rc != 0 )); then
+    return 1
   fi
   case $st in
     *Z*) return 1 ;;
@@ -326,6 +336,8 @@ cmd_alive_real() {
 # (job 146812023333: CASE healthy, then the 5 minute step timeout, awk
 # still alive). The child is killed from the parent: alarm-then-exec is
 # not enough, because a shell ps wrapper (and some execs) clear the alarm.
+# alarm 0 runs as soon as waitpid returns, so a ps that beat the alarm
+# cannot still fire and signal a pid that has already been reused.
 ps_bounded() {
   # The child is its own process group so a wedged ps, and anything it
   # forks, dies with it. kill of the pid alone leaves a grandchild
@@ -337,6 +349,7 @@ ps_bounded() {
     $SIG{ALRM} = sub { kill 9, -$pid; kill 9, $pid; exit 142; };
     alarm 2;
     waitpid($pid, 0);
+    alarm 0;
     my $st = $?;
     if ($st & 127) { exit 142; }
     exit($st >> 8);
@@ -355,36 +368,80 @@ group_has_live() {
   printf '%s\n' "$raw" | awk -v g="$g" '$2==g && $1 !~ /Z/ { found=1 } END { exit found ? 0 : 1 }'
 }
 
+# True when $1 is a decimal integer greater than 1. 0, 1, 01, and anything
+# that is not all digits are rejected. kill -- 0 or -- 1 is not a single
+# child: 0 is this process group, 1 is init.
+pid_above_one() {
+  local n=$1
+  case $n in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  while [[ $n == 0* ]]; do
+    n=${n#0}
+  done
+  [[ -n $n && $n != 1 ]]
+}
+
+# sig is TERM or KILL. kind is pid or pgid. id is the number, without the
+# leading dash. A target that is not an integer above 1 is not signalled;
+# the skip is logged. -- keeps a negative pgid from being parsed as a flag.
+signal_checked() {
+  local sig=$1 kind=$2 id=$3 target
+  if [[ $kind == pgid ]]; then
+    target="-$id"
+  else
+    target=$id
+  fi
+  if pid_above_one "$id"; then
+    kill "-$sig" -- "$target" 2>/dev/null || true
+    return 0
+  fi
+  echo "ui-launch-watchdog: skip $sig ($kind), target is not a pid above 1 (${id:-empty})" >&2
+}
+
 # TERM, then KILL after KILL_WAIT, every live member of the command's group.
 # Called when the copier is gone or a recovery ends, including after the
 # leader has exited: `sleep 300 &` outlives `exec yes` and holds the fifo.
 # Never signals pgid 0 or the watchdog's own group.
 stop_command_tree() {
-  local pgid self_pgid
+  local pgid self_pgid signal_pid
   [[ -n $cmd_pid ]] || return 0
-  self_pgid=$(ps_bounded -o pgid= -p $$ 2>/dev/null | awk '{print $1; exit}')
+  # getpgrp, not ps. A timed-out ps used to leave the shell group empty,
+  # and stop then ran `kill -TERM -- -$pgid` on the command pid fallback
+  # or on a pgid ps did return. When that pgid is the step shell's group,
+  # macOS kills the runner and the step exits 143.
+  self_pgid=$(perl -e 'print getpgrp')
   pgid=$(ps_bounded -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
   # setpgid(0,0) makes the group id the command's pid. After the leader
   # exits, ps has no row, but leftover members still use that pgid.
   if [[ -z $pgid ]]; then
     pgid=$cmd_pid
   fi
-  case $pgid in
-    ''|0|"$self_pgid")
+  signal_pid=$cmd_pid
+  # Test hooks, unset in production. They do not change which process
+  # cmd_alive sees; they only change the kill target.
+  if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PID:-} ]]; then
+    signal_pid=$DUO_LAUNCH_FORCE_SIGNAL_PID
+    self_pgid=
+  fi
+  if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PGID:-} ]]; then
+    pgid=$DUO_LAUNCH_FORCE_SIGNAL_PGID
+  fi
+  # pgid 0 is every process in the session. Our own group is the step shell.
+  if [[ -z $self_pgid || $pgid == "0" || $pgid == "$self_pgid" ]]; then
+    if cmd_alive; then
+      signal_checked TERM pid "$signal_pid"
+      wait_kill
       if cmd_alive; then
-        kill -TERM "$cmd_pid" 2>/dev/null || true
-        wait_kill
-        if cmd_alive; then
-          kill -KILL "$cmd_pid" 2>/dev/null || true
-        fi
+        signal_checked KILL pid "$signal_pid"
       fi
-      return 0
-      ;;
-  esac
-  kill -TERM -- "-$pgid" 2>/dev/null || true
+    fi
+    return 0
+  fi
+  signal_checked TERM pgid "$pgid"
   if group_has_live "$pgid"; then
     wait_kill
-    kill -KILL -- "-$pgid" 2>/dev/null || true
+    signal_checked KILL pgid "$pgid"
   fi
 }
 
@@ -763,6 +820,13 @@ elif ! cmd_alive; then
 fi
 wait "$cmd_pid" 2>/dev/null
 status=$?
+# The INT/TERM trap signals cmd_pid. After this wait the pid is no longer
+# our child and the kernel may reuse it. Clearing it keeps a late signal
+# from reaching whatever now owns that number.
+cmd_pid=
+if [[ -n ${DUO_LAUNCH_AFTER_WAIT_PID:-} ]]; then
+  printf '%s' "$cmd_pid" > "$DUO_LAUNCH_AFTER_WAIT_PID"
+fi
 # Reap the log copier so stdout and wlog are complete before we decide the
 # status and the EXIT trap removes the temp dir.
 log_status=0
