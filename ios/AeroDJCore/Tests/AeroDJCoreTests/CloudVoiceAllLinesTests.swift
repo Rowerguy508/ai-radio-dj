@@ -71,7 +71,7 @@ final class CloudVoiceAllLinesTests: XCTestCase {
     }
 
     func testCopyVersionThreeIsTheAllLinesCopyAndSaysWhatIsSent() {
-        XCTAssertEqual(CloudVoiceConsentCopy.version, 3, "#432: v3 asks everyone again")
+        XCTAssertEqual(CloudVoiceConsentCopy.version, 4, "v4 asks everyone who accepted v3 again")
         XCTAssertEqual(CloudVoiceConsentStore.currentVersion, CloudVoiceConsentStore.allLinesVersion)
         let sent = CloudVoiceConsentCopy.sent
         for word in ["calendar", "email digest", "notes", "music library", "station names", "news", "weather"] {
@@ -307,12 +307,13 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         XCTAssertEqual(afterDelete, AudioCacheCount(files: 1, personal: 0))
     }
 
-    /// Owner's call 4: coordinates and the location itself are never sent, but a local news line
-    /// can name the listener's city or area. In the sheet, the location prompt and every page.
+    /// Copy v4 replaced the sheet's "coordinates / location itself are never sent" sentence.
+    /// Local-area copy and the site docs still use the older refined sentence; those pins stay.
     func testLocationWordingSaysCoordinatesAreNeverSentButNewsCanNameThePlace() throws {
         let never = CloudVoiceConsentCopy.neverSent
-        XCTAssertTrue(never.contains("your coordinates or your location itself"))
-        XCTAssertTrue(never.contains("a local news line can name your city or area"))
+        XCTAssertEqual(never, "We don't send your Apple ID, contacts, or precise location, but lines can name your city or places from your events and notes.")
+        XCTAssertFalse(never.contains("your coordinates or your location itself"))
+        XCTAssertFalse(never.contains("a local news line can name your city or area"))
         XCTAssertFalse(never.contains("your location or coordinates,"))
         XCTAssertTrue(LocalAreaConsentCopy.body.contains("Your coordinates and your location itself are never"))
         XCTAssertTrue(LocalAreaConsentCopy.body.contains("a local headline can name your city or area"))
@@ -336,11 +337,11 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         XCTAssertTrue(matrix.contains("`purgePersonalItems`"))
     }
 
-    /// The v2 sheet still names every category it sends, with the refined location claim.
+    /// The sheet still names every category it sends, with the v4 location sentence.
     func testConsentCopyNamesTheCategoriesAndTheLocationClaim() {
         let sheet = [CloudVoiceConsentCopy.intro, CloudVoiceConsentCopy.sent, CloudVoiceConsentCopy.neverSent].joined(separator: " ")
         for word in ["calendar", "email digest", "notes", "music library", "station names", "news", "weather",
-                     "coordinates", "city or area"] {
+                     "precise location", "your city", "places from your events and notes"] {
             XCTAssertTrue(sheet.contains(word), "the sheet must mention \(word)")
         }
         XCTAssertTrue(PersonalDataReset.message.contains("cloud-voice clips of your library songs and station names"))
