@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Cases for select-privacy-manifest.sh against a temp TARGET_BUILD_DIR.
-# The phase fails toward the tester manifest: Debug, a tester/owner/diag flag
-# (including -DAERODJ_OWNER_AB in OTHER_SWIFT_FLAGS only), and an unset
-# SWIFT_ACTIVE_COMPILATION_CONDITIONS all keep ios/AeroDJ/PrivacyInfo.xcprivacy.
-# A plain Release whose conditions are DEBUG_NONE swaps in the store manifest.
-# When the host has no plutil (Linux), a stub on PATH lints and counts the
-# collected-data array the way the phase expects.
+# A Release with no tester/owner/diag flag, including an unset
+# SWIFT_ACTIVE_COMPILATION_CONDITIONS, swaps in the store manifest.
+# Debug, and a tester/owner/diag flag in either variable, copy the tester
+# manifest back over whatever is already bundled. When the host has no plutil
+# (Linux), a stub on PATH lints and counts the collected-data array.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -55,13 +54,20 @@ fi
 
 pass=0
 
-# run NAME keep|swap EXPECT ENV_ASSIGN...
+# run NAME keep|swap EXPECT [seed-store] ENV_ASSIGN...
+# Default seed is the tester manifest. seed-store starts from the store file
+# so a keep path has to copy the tester manifest back.
 run() {
   local name=$1 mode=$2 expect=$3
   shift 3
+  local seed="$TESTER"
+  if [ "${1:-}" = "seed-store" ]; then
+    seed="$STORE"
+    shift
+  fi
   local build="$tmp/build-$pass" log="$tmp/log" status=0
   mkdir -p "$build/AeroDJ.app"
-  cp "$TESTER" "$build/AeroDJ.app/PrivacyInfo.xcprivacy"
+  cp "$seed" "$build/AeroDJ.app/PrivacyInfo.xcprivacy"
   set +e
   env -u SWIFT_ACTIVE_COMPILATION_CONDITIONS -u OTHER_SWIFT_FLAGS \
     SRCROOT="$IOS" \
@@ -114,12 +120,26 @@ run "Release with -DAERODJ_OWNER_AB in OTHER_SWIFT_FLAGS only keeps tester" keep
   "privacy manifest: keeping tester (tester/owner/diag flag)" \
   CONFIGURATION=Release SWIFT_ACTIVE_COMPILATION_CONDITIONS=RELEASE OTHER_SWIFT_FLAGS=-DAERODJ_OWNER_AB
 
-run "Release with SWIFT_ACTIVE_COMPILATION_CONDITIONS unset keeps tester" keep \
-  "privacy manifest: keeping tester (conditions unreadable)" \
+run "Release with SWIFT_ACTIVE_COMPILATION_CONDITIONS unset swaps in the store manifest" swap \
+  "privacy manifest: store (Data Not Collected)" \
   CONFIGURATION=Release
 
 run "plain Release with DEBUG_NONE swaps in the store manifest" swap \
   "privacy manifest: store (Data Not Collected)" \
   CONFIGURATION=Release SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG_NONE
+
+run "Release with conditions unset and -DAERODJ_P0_DIAG only in OTHER_SWIFT_FLAGS keeps tester" keep \
+  "privacy manifest: keeping tester (tester/owner/diag flag)" \
+  CONFIGURATION=Release OTHER_SWIFT_FLAGS=-DAERODJ_P0_DIAG
+
+run "tester Release restores the tester manifest over a store file" keep \
+  "privacy manifest: keeping tester (tester/owner/diag flag)" \
+  seed-store \
+  CONFIGURATION=Release SWIFT_ACTIVE_COMPILATION_CONDITIONS=AERODJ_TESTER_VOICE
+
+run "Debug restores the tester manifest over a store file" keep \
+  "privacy manifest: keeping tester (not Release)" \
+  seed-store \
+  CONFIGURATION=Debug SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG
 
 echo "OK: $pass select-privacy-manifest cases"
