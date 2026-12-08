@@ -683,6 +683,7 @@ public final class DJBreakSession {
 
     /// The station intro took boundary `k`. The planned break is taken and not played.
     private func skipPlannedBreakForStationIntro(at k: Int, wasPlanned: Bool) async {
+        if let hook = testStationIntroSkipSuspended { await hook() }
         if let planned = breaks.removeValue(forKey: k) { writer.forgetPlannedBreaks([planned]) }
         breakDayParts[k] = nil
         preparedDayParts[k] = nil
@@ -815,11 +816,17 @@ public final class DJBreakSession {
                 reportBreakSkipped(afterTrack: StationIntro.afterTrack, .cancelled, planned: cadencePlanned)
             } else {
                 await skipPlannedBreakForStationIntro(at: k, wasPlanned: cadencePlanned)
-                var aired = PreparedDJBreak(afterTrack: k, cues: staged.cues, clips: staged.clips,
-                                            attributions: staged.attributions)
-                aired.talkOverCueID = nil
-                onAir = (k, [], false)
-                return aired
+                // The intro is already out of `stationIntroToAir`, so a reset during that
+                // await cannot drop it. Check again immediately before it would air.
+                if await preparer.revokeStagedCloudIntro(staged) {
+                    reportBreakSkipped(afterTrack: StationIntro.afterTrack, .paidVoiceRevoked, planned: cadencePlanned)
+                } else {
+                    var aired = PreparedDJBreak(afterTrack: k, cues: staged.cues, clips: staged.clips,
+                                                attributions: staged.attributions)
+                    aired.talkOverCueID = nil
+                    onAir = (k, [], false)
+                    return aired
+                }
             }
         }
         let taken = await preparer.takeBreak(afterTrack: k)
@@ -1394,6 +1401,9 @@ public final class DJBreakSession {
     /// Test hook (-Atlas): runs where `songSeeked` resumes after its suspension on the station,
     /// so a test can end the song or drop the queue at exactly that point.
     var testSeekResumed: (@MainActor () async -> Void)?
+    /// Test hook: runs inside `skipPlannedBreakForStationIntro`, before the planned break is
+    /// taken, so a test can clear the 18+ answer while a staged intro is about to air.
+    var testStationIntroSkipSuspended: (@MainActor () async -> Void)?
     /// Test hook (#445, -Atlas): runs where `songSeeked` resumes from `rearm`, standing in for
     /// work (a duplicate song start, a re-plan) that runs on the main actor during that await.
     var testRearmReturned: (@MainActor () async -> Void)?

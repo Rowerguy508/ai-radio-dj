@@ -198,6 +198,31 @@ final class PersonalDataResetTests: XCTestCase {
         }
     }
 
+    /// Delete clears the answer while the boundary is suspended inside the intro skip,
+    /// after the first check and before the intro would air. The post-await check refuses it.
+    @MainActor
+    func testStagedCloudIntroDoesNotAirWhenTheAgeIsClearedDuringTheSkip() async {
+        let age = PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage())
+        age.record(isAdult: true)
+        let session = await stagedIntroSession(age: age)
+        session.stageStationIntro(stagedIntro(providerID: "cloud"))
+        let pause = IntroSkipPause()
+        session.testStationIntroSkipSuspended = { await pause.suspend() }
+        let run = Task { @MainActor in
+            await session.naturalBoundary(afterTrack: 0, airStationIntro: true)
+        }
+        for _ in 0..<500 where !pause.hasEntered() { await Task.yield() }
+        XCTAssertTrue(pause.hasEntered(), "the boundary should suspend inside the intro skip")
+        age.clear()
+        pause.open()
+        let aired = await run.value
+        if let aired {
+            XCTAssertFalse(aired.clips.contains { $0.audio.providerID == "cloud" }, "a staged cloud intro aired after the age was cleared during the skip")
+        } else {
+            XCTAssertTrue(session.testReportedSkips.contains { $0 == (StationIntro.afterTrack, .paidVoiceRevoked) })
+        }
+    }
+
     /// The same clear leaves an on-device staged intro on the air path.
     @MainActor
     func testStagedOnDeviceIntroStillAirsAfterTheAgeIsCleared() async {
@@ -256,6 +281,38 @@ private func presenterAgeBreak(_ k: Int) -> DJBreak {
     let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Line of break \(k).",
                            estimatedSeconds: 3, maxSeconds: 20, sourceItemID: nil, source: nil, provenance: nil)
     return DJBreak(afterTrack: k, cues: [cue], attributions: [cue.id: .presenter])
+}
+
+/// Parks `skipPlannedBreakForStationIntro` until `open`, so a test can clear the age there.
+private final class IntroSkipPause: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    private var opened = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func hasEntered() -> Bool { lock.withLock { entered } }
+
+    func suspend() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let resumeNow = lock.withLock { () -> Bool in
+                entered = true
+                if opened { return true }
+                waiter = cont
+                return false
+            }
+            if resumeNow { cont.resume() }
+        }
+    }
+
+    func open() {
+        let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+            opened = true
+            let cont = waiter
+            waiter = nil
+            return cont
+        }
+        cont?.resume()
+    }
 }
 
 /// Cloud provider that blocks inside `synthesize` until `releaseHold`.
