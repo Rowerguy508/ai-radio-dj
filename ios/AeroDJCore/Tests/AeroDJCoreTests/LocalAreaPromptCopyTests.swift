@@ -12,6 +12,8 @@ final class LocalAreaPromptCopyTests: XCTestCase {
     private let nothingElse = "Nothing else leaves your device for this feature."
     private let newsSentence = "Your city or region is sent to the news source."
     private let cloudVoiceSentences = "Your coordinates and your location itself are never sent to the voice service. If you turn on the cloud voice, the words of weather and news lines are sent to it, and a local headline can name your city or area."
+    /// Shared plist purpose. Weather in every build, local news in the tester build.
+    private let locationPurpose = "OnAirly uses your approximate location, only while the app is open, to mention local weather and news between songs."
     private let weatherLeadIn = "OnAirly can mention your local weather between songs. It uses your approximate location only, while the app is open."
     private let newsLeadIn = "OnAirly can mention your local weather and headlines between songs. It uses your approximate location only, while the app is open."
 
@@ -21,9 +23,11 @@ final class LocalAreaPromptCopyTests: XCTestCase {
         XCTAssertEqual(LocalAreaConsentCopy.enterPlace, "Enter a city or ZIP instead")
         XCTAssertEqual(LocalAreaConsentCopy.notNow, "Not now")
         XCTAssertEqual(LocalAreaConsentCopy.placeFieldPrompt, "City or ZIP")
-        XCTAssertEqual(LocalAreaConsentCopy.usageDescription, appleGeocodingSentence + " " + appleHandlesSentence)
+        XCTAssertEqual(LocalAreaConsentCopy.usageDescription, [locationPurpose, appleGeocodingSentence, appleHandlesSentence].joined(separator: " "))
+        XCTAssertTrue(LocalAreaConsentCopy.usageDescription.hasPrefix(locationPurpose + " "))
         XCTAssertTrue(LocalAreaConsentCopy.body.contains(appleGeocodingSentence))
         XCTAssertTrue(LocalAreaConsentCopy.usageDescription.contains(appleGeocodingSentence))
+        XCTAssertFalse(LocalAreaConsentCopy.body.hasPrefix(locationPurpose), "the in-app body is not the system purpose string")
 
         #if AERODJ_TESTER_VOICE && !AERODJ_OWNER_AB
         XCTAssertEqual(LocalAreaConsentCopy.title, "Local weather and news?")
@@ -47,22 +51,24 @@ final class LocalAreaPromptCopyTests: XCTestCase {
         #endif
     }
 
-    /// Version 2, and the App Store compilation names Apple geocoding and does not mention
-    /// news or the cloud voice. Other compilations are pinned above.
+    /// Version 2. The App Store in-app prompt names Apple geocoding and does not mention
+    /// news or the cloud voice. The shared purpose string does name news, because tester
+    /// builds use the same plist for local news. Other compilations are pinned above.
     func testVersionIs2AndStoreVariantNamesAppleGeocodingNotNewsOrCloudVoice() throws {
         XCTAssertEqual(LocalAreaConsentCopy.version, 2)
         let privacy = try privacyPolicy()
         XCTAssertTrue(privacy.contains(appleGeocodingSentence), "privacy.md geocoding sentence drifted")
         XCTAssertTrue(privacy.contains("Apple handles WeatherKit and geocoding data under [Apple's Privacy Policy](https://www.apple.com/legal/privacy/)."))
+        XCTAssertEqual(LocalAreaConsentCopy.usageDescription, [locationPurpose, appleGeocodingSentence, appleHandlesSentence].joined(separator: " "))
         #if !AERODJ_OWNER_AB && !AERODJ_TESTER_VOICE
-        let store = [LocalAreaConsentCopy.title, LocalAreaConsentCopy.body, LocalAreaConsentCopy.usageDescription, LocalFactsCopy.title].joined(separator: "\n")
-        XCTAssertTrue(store.contains("Apple's geocoding service"))
+        let inApp = [LocalAreaConsentCopy.title, LocalAreaConsentCopy.body, LocalFactsCopy.title].joined(separator: "\n")
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains("Apple's geocoding service"))
         XCTAssertTrue(LocalAreaConsentCopy.body.contains(appleGeocodingSentence))
         XCTAssertTrue(LocalAreaConsentCopy.body.contains(nothingElse))
-        XCTAssertFalse(store.localizedCaseInsensitiveContains("news"))
-        XCTAssertFalse(store.localizedCaseInsensitiveContains("cloud voice"))
-        XCTAssertFalse(store.localizedCaseInsensitiveContains("voice service"))
-        XCTAssertFalse(LocalAreaConsentCopy.usageDescription.localizedCaseInsensitiveContains("news"))
+        XCTAssertFalse(inApp.localizedCaseInsensitiveContains("news"))
+        XCTAssertFalse(inApp.localizedCaseInsensitiveContains("cloud voice"))
+        XCTAssertFalse(inApp.localizedCaseInsensitiveContains("voice service"))
+        XCTAssertFalse(LocalAreaConsentCopy.usageDescription.localizedCaseInsensitiveContains("cloud voice"))
         #endif
     }
 

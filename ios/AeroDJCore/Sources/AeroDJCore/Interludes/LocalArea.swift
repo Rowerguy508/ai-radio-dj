@@ -244,12 +244,18 @@ public enum LocalAreaConsentCopy {
     public static let notNow = "Not now"
     public static let placeFieldPrompt = "City or ZIP"
 
+    /// Why the when-in-use prompt exists. True in every build: approximate, only while the
+    /// app is active (`LocalFactsHost.start`), for a fact line between songs. Weather is every
+    /// build; local news is the tester build. One plist serves all of them, so the sentence
+    /// names both.
+    public static let locationPurpose = "OnAirly uses your approximate location, only while the app is open, to mention local weather and news between songs."
+
     /// NSLocationWhenInUseUsageDescription. One string for every archive: `project.yml`
-    /// generates the plist, and tester archives use that same file. It is the geocoding
-    /// disclosure, which is true in every build. It does not say that nothing else leaves,
-    /// because a tester build can also send a city to the news provider; the in-app body
-    /// says that, and only in the store build.
-    public static let usageDescription = appleGeocodingDisclosure + " " + appleHandlesData
+    /// generates the plist, and tester archives use that same file. The purpose sentence,
+    /// then the geocoding disclosure. It does not say that nothing else leaves, because a
+    /// tester build can also send a city to the news provider; the in-app body says that,
+    /// and only in the store build.
+    public static let usageDescription = locationPurpose + " " + appleGeocodingDisclosure + " " + appleHandlesData
 
     /// Same condition as `TesterLocalNews.isCompiledIn` (`AERODJ_TESTER_VOICE && !AERODJ_OWNER_AB`).
     public static var includesLocalNews: Bool { TesterLocalNews.isCompiledIn }
