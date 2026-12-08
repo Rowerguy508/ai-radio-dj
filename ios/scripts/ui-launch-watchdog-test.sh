@@ -104,10 +104,10 @@ fi
 if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} ]] && [[ \$* == *ax* ]]; then
   sleep 120
 fi
-# state= is cmd_alive / cmd_alive_real. Sleeping stands in for a wedged ps:
-# ps_bounded kills it (rc 142, >128). Reporting Z stands in for an unreaped
-# macOS zombie (kill -0 still true).
-if [[ -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} ]] && [[ \$* == *state* ]]; then
+# -o state= is cmd_alive / cmd_alive_real. Sleeping stands in for a wedged
+# ps: ps_bounded kills it (rc 142, >128). -ax scans are group_has_live, not
+# this check, so they are not also held for 2s.
+if [[ -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} ]] && [[ \$* == *state* && \$* != *ax* ]]; then
   sleep 120
 fi
 if [[ -n \${DUO_LAUNCH_PS_ZOMBIE:-} ]] && [[ \$* == *state* ]]; then
@@ -418,9 +418,12 @@ unset DUO_LAUNCH_PS_STATE_BLOCK case_label
 [[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "timed-out ps treated as dead by cmd_alive_real: no FAILFAST"
 
 # Same rule for cmd_alive, which is the poll outside the fake clock.
-# The first timed-out ps must not look like the command already exited,
-# or the monitor returns before fail-fast. The 200-yield and ps caps
-# still end the run: this stays under the alarm.
+# Every state= ps times out (rc>128) and must count as alive, or the monitor
+# returns before fail-fast. The outer bound is the healthy run measured
+# above plus the same 40s margin as the ps -ax block, not a fixed alarm: a
+# constant 20s became exit 142 on a slow runner after fail-fast had already
+# been decided (iOS 48019997973; 2d169968 job 147302327628). ps-slow and
+# ps-state-block-real have no such outer alarm.
 cat > "$tmp/ps-alive-cmd.sh" << 'EOF'
 #!/usr/bin/env bash
 echo "Test Case '-[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement]' started."
@@ -431,8 +434,9 @@ chmod +x "$tmp/ps-alive-cmd.sh"
 echo 1 > "$tmp/state-psalive"
 printf 'CASE ps-state-block-alive\n' >&2
 psa_t0=$SECONDS
+psa_limit=$((healthy_elapsed + 40))
 set +e
-psa=$(perl -e 'alarm 20; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+psa=$(perl -e 'alarm shift; exec @ARGV' "$psa_limit" env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_STATE_BLOCK=1 \
   DUO_LAUNCH_HANG_SECONDS=1 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=3 \
@@ -1339,7 +1343,7 @@ anoc=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
 anoc_code=$?
 set -e
-[[ $anoc_code -eq 0 ]] || fail "AFTER_WAIT_PID no-clock run exited $anoc_code, want 0"
+[[ $anoc_code -eq 0 ]] || fail "AFTER_WAIT_PID was honored without the fake clock: exited $anoc_code"
 [[ $(skip_count "$anoc" 'ui-launch-watchdog: skip DUO_LAUNCH_AFTER_WAIT_PID, fake clock is unset') -eq 1 ]] \
   || fail "AFTER_WAIT_PID was honored without the fake clock"
 [[ ! -e $tmp/after-pid-noclock ]] \
