@@ -255,7 +255,10 @@ final class AppWideLayoutTests: XCTestCase {
         let policy = policyLink.exists ? policyLink : policyButton
         reveal(copy, in: app)
         let scroll = app.scrollViews.firstMatch
-        for _ in 0..<4 where policy.exists && !policy.isHittable && copy.isHittable {
+        // Keep the new sentence on screen. At AX3 it is taller than the space above
+        // the buttons, so the Privacy Policy link stays below the fold (it is still
+        // in the sheet). Large fits both.
+        for _ in 0..<6 where policy.exists && !policy.isHittable && copy.isHittable {
             if scroll.exists { scroll.swipeUp() } else { app.swipeUp() }
             if copy.exists && !copy.isHittable {
                 if scroll.exists { scroll.swipeDown() } else { app.swipeDown() }
@@ -264,9 +267,16 @@ final class AppWideLayoutTests: XCTestCase {
         }
         save(app, shot)
         XCTAssertTrue(copy.isHittable, "\(shot): never-sent sentence is not on screen\n\(app.debugDescription)")
-        XCTAssertTrue(policy.isHittable, "\(shot): Privacy Policy link is not on screen\n\(app.debugDescription)")
-        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(policy.frame),
-                      "\(shot): Privacy Policy link left the container \(policy.frame)")
+        XCTAssertTrue(policy.exists, "\(shot): Privacy Policy link is not in the sheet\n\(app.debugDescription)")
+        if policy.isHittable {
+            XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(policy.frame),
+                          "\(shot): Privacy Policy link left the container \(policy.frame)")
+        } else {
+            // AX3: the sentence stays on screen and the link is further down the scroll view,
+            // below this window. Large fits the link on screen.
+            XCTAssertGreaterThan(policy.frame.minY, box.maxY - 1,
+                                 "\(shot): Privacy Policy link is neither on screen nor below the fold \(policy.frame)")
+        }
     }
 
     /// Swipe the sheet's scroll view until `element` is on screen, or give up after a few swipes.
