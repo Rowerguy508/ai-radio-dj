@@ -12,7 +12,7 @@ final class PersonalDataResetTests: XCTestCase {
 
     func testTheRowRunsThePurgeAllOnce() async {
         let reset = CountingReset()
-        await PersonalDataReset.run(reset)
+        await PersonalDataReset.run(reset, age: PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage()))
         XCTAssertEqual(reset.calls, 1)
     }
 
@@ -29,7 +29,8 @@ final class PersonalDataResetTests: XCTestCase {
         let listening = store.listen(to: feed)
         defer { listening.cancel() }
         await PersonalDataReset.run(NarrationPurger(cache: cache, preparer: nil, revocations: NarrationRevocations(),
-                                                    feed: feed))
+                                                    feed: feed),
+                                    age: PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage()))
         for _ in 0..<500 where store.consent != .declined { await Task.yield() }
         let personal = await cache.audio(for: "personal")
         let generic = await cache.audio(for: "generic")
@@ -50,21 +51,44 @@ final class PersonalDataResetTests: XCTestCase {
         XCTAssertTrue(PersonalDataReset.footer.contains("can't be undone"))
     }
 
+    /// A stored yes is removed by the reset, and the cloud voice stays off afterwards.
+    func testResetClearsTheStoredAgeAnswer() async {
+        let storage = InMemoryPaidVoiceAgeStorage()
+        let age = PaidVoiceAgeStore(storage: storage)
+        age.record(isAdult: true)
+        XCTAssertEqual(storage.readAnswer(), "yes")
+        XCTAssertTrue(PaidVoiceAgeGate.allowsCloudVoice(age))
+        let reset = CountingReset()
+        await PersonalDataReset.run(reset, age: age)
+        XCTAssertEqual(reset.calls, 1, "the purge-all still runs")
+        XCTAssertNil(storage.readAnswer(), "the stored 18+ answer is cleared")
+        XCTAssertEqual(age.answer, .unanswered)
+        XCTAssertFalse(PaidVoiceAgeGate.allowsCloudVoice(age))
+        let renderer = VoiceRenderer(routes: [], budget: VoiceBudget(dailyCapMicrodollars: 0),
+                                     cache: InMemoryAudioCache())
+            .gated(by: CloudVoiceConsentStore.inMemory(.accepted), age: age)
+        XCTAssertEqual(renderer.cloudScope(), .noLines)
+    }
+
     // App wiring (source checks).
 
     func testSettingsHasTheRowAndTheAppPassesTheProductionPurger() throws {
         let settings = try appSource("SettingsView.swift")
-        XCTAssertTrue(settings.contains("PersonalDataResetSection(purger: personalDataReset)"))
+        XCTAssertTrue(settings.contains("PersonalDataResetSection(purger: personalDataReset, paidVoiceAge: paidVoiceAge)"))
         let section = try body(settings, "struct PersonalDataResetSection: View {")
         XCTAssertTrue(section.contains("confirmationDialog("), "one tap never deletes: it confirms first")
-        XCTAssertTrue(section.contains("await PersonalDataReset.run(purger)"))
+        XCTAssertTrue(section.contains("await PersonalDataReset.run(purger, age: paidVoiceAge)"))
         XCTAssertTrue(section.contains("role: .destructive"))
         let list = try appSource("StationListView.swift")
         XCTAssertTrue(list.contains("personalDataReset: dependencies.purger"))
+        XCTAssertTrue(list.contains("paidVoiceAge: dependencies.paidVoiceAge"))
         let deps = try appSource("AppDependencies.swift")
         XCTAssertTrue(deps.contains("let purger: NarrationPurger"))
-        XCTAssertTrue(deps.contains("localFacts: localFacts,\n            purger: purger)"), "live hands its purger to the app")
-        XCTAssertTrue(deps.contains("in the test station\n            purger: purger)"), "and so does the test station")
+        XCTAssertTrue(deps.contains("let paidVoiceAge: PaidVoiceAgeStore"))
+        XCTAssertTrue(deps.contains("localFacts: localFacts,\n            purger: purger,\n            paidVoiceAge: PaidVoiceAgeStore.live)"),
+                      "live hands its purger and the age store to the app")
+        XCTAssertTrue(deps.contains("in the test station\n            purger: purger,\n            paidVoiceAge: PaidVoiceAgeStore.live)"),
+                      "and so does the test station")
     }
 }
 

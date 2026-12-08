@@ -12,6 +12,8 @@ struct SettingsView: View {
     let isTestStation: Bool
     /// Nil (previews): no `PersonalDataReset` row.
     var personalDataReset: (any PersonalNarrationResetting)? = nil
+    /// The 18+ answer the reset clears. The app passes the live store from `AppDependencies`.
+    var paidVoiceAge: PaidVoiceAgeStore = .live
     @Environment(\.songRating) private var songRating
 
     var body: some View {
@@ -21,7 +23,9 @@ struct SettingsView: View {
                     TalkoverSettingsRow(isTestStation: isTestStation)
                     StationsLayoutSettingsSection()
                     if let songRating { StationRatingsSettingsSection(controller: songRating) }
-                    if let personalDataReset { PersonalDataResetSection(purger: personalDataReset) }
+                    if let personalDataReset {
+                        PersonalDataResetSection(purger: personalDataReset, paidVoiceAge: paidVoiceAge)
+                    }
                 }
                 // A Form keeps a 16 pt row margin and lays that out from its own
                 // bounds, ignoring the host's safeAreaInset. Same as the split
@@ -113,6 +117,7 @@ private struct SplitFormPadding: ViewModifier {
 /// `PersonalDataReset.message` lists.
 struct PersonalDataResetSection: View {
     let purger: any PersonalNarrationResetting
+    let paidVoiceAge: PaidVoiceAgeStore
     @State private var confirming = false
     @State private var deleting = false
 
@@ -125,7 +130,7 @@ struct PersonalDataResetSection: View {
                     Button(PersonalDataReset.confirm, role: .destructive) {
                         deleting = true
                         Task {
-                            await PersonalDataReset.run(purger)
+                            await PersonalDataReset.run(purger, age: paidVoiceAge)
                             deleting = false
                         }
                     }

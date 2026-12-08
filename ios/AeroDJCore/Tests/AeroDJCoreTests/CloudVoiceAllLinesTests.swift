@@ -172,7 +172,8 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         let personal = await cache.fileCount().personal
         XCTAssertEqual(personal, l.personal.count + l.library.count, "every widened cloud clip is tagged")
         await PersonalDataReset.run(NarrationPurger(cache: cache, preparer: nil, revocations: revocations,
-                                                    feed: NarrationPurgeFeed()))
+                                                    feed: NarrationPurgeFeed()),
+                                    age: PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage()))
         let left = await cache.count
         XCTAssertEqual(left, 1, "only the non-personal transition clip may stay")
         // A cached library-line clip is rendered again, and tagged again, after the reset.
@@ -281,7 +282,8 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         XCTAssertEqual(replay, ["cloud", "cloud"])
         XCTAssertEqual(spy.received.count, sentBefore, "kept clips play from the cache, not sent again")
         await PersonalDataReset.run(NarrationPurger(cache: cache, preparer: nil, revocations: revocations,
-                                                    feed: NarrationPurgeFeed()))
+                                                    feed: NarrationPurgeFeed()),
+                                    age: PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage()))
         let afterDelete = await cache.count
         XCTAssertEqual(afterDelete, 1, "Delete removes them; only the non-personal transition stays")
     }

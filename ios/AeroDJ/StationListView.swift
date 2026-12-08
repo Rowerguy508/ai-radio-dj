@@ -80,7 +80,8 @@ struct StationListView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView(isPresented: $showSettings, isTestStation: dependencies.mode == .testStation,
                          // Sentinel's #410 n4: the app's one purge-all.
-                         personalDataReset: dependencies.purger)
+                         personalDataReset: dependencies.purger,
+                         paidVoiceAge: dependencies.paidVoiceAge)
                 // #465 item 10: readable rows on the Duo and wide windows; untouched on phones.
                 .appWideScreen(.settings, formMargins: true)
         }

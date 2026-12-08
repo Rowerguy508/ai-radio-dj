@@ -32,8 +32,10 @@ public enum PersonalDataReset {
     public static let footer = "Everything it deletes is stored only on this device. This can't be undone."
     public static let accessibilityIdentifier = "settings.deleteMyDJData"
 
-    /// The row's action, after the listener confirms.
-    public static func run(_ purger: any PersonalNarrationResetting) async {
+    /// The row's action, after the listener confirms. The purge-all runs, then the stored 18+
+    /// answer is cleared. Callers pass the store (tests: in-memory; the app: `PaidVoiceAgeStore.live`).
+    public static func run(_ purger: any PersonalNarrationResetting, age: PaidVoiceAgeStore) async {
         await purger.purgeAllPersonalNarration()
+        age.clear()
     }
 }

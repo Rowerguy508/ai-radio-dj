@@ -44,6 +44,8 @@ struct AppDependencies {
     /// Sentinel's #410 n4 (-Fry): the one purge-all, for the Settings row
     /// (`PersonalDataReset`). The same purger Connections and the session use.
     let purger: NarrationPurger
+    /// The 18+ answer the Settings reset clears. The same Keychain item the cloud-voice gate reads.
+    let paidVoiceAge: PaidVoiceAgeStore
 
     /// Starts the Studio and the DJ session once per launch.
     func start() async {
@@ -202,7 +204,8 @@ struct AppDependencies {
             songRating: .live(ratings: ratings, station: station, studio: studio, music: MusicKitService.shared,
                               queue: stationQueue),
             localFacts: localFacts,
-            purger: purger)
+            purger: purger,
+            paidVoiceAge: PaidVoiceAgeStore.live)
     }
 
     /// #401: Echo's #200 plumbing (`FactRefresh`, `LocalAreaStore`) behind `LocalFactsWiring`.
@@ -290,7 +293,8 @@ struct AppDependencies {
             songRating: .live(ratings: ratings, station: station, studio: studio, music: MusicKitService.shared,
                               queue: nil),
             localFacts: nil,   // #401: no weather or news in the test station
-            purger: purger)
+            purger: purger,
+            paidVoiceAge: PaidVoiceAgeStore.live)
     }
     #endif
 
