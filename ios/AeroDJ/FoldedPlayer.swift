@@ -235,8 +235,11 @@ struct FoldedPlayer: View {
                         let trailingUnsafe = max(Double(geo.safeAreaInsets.trailing), trailingSystemInset)
                         // The J rail is compact portrait only: compact width and regular height.
                         // Regular width and compact height keep the rail this branch already drew.
-                        let jRail = JRailLayout.usesRail(horizontal: JRailLayout.SizeClass(horizontalSizeClass),
-                                                         vertical: JRailLayout.SizeClass(verticalSizeClass))
+                        let jRail = JRailLayout.showsCompactPortraitRail(
+                            horizontal: JRailLayout.SizeClass(horizontalSizeClass),
+                            vertical: JRailLayout.SizeClass(verticalSizeClass),
+                            containerWidth: Double(geo.size.width),
+                            containerHeight: Double(geo.size.height))
                         if jRail {
                             let safeTop = Double(geo.safeAreaInsets.top)
                             let safeBottom = Double(geo.safeAreaInsets.bottom)

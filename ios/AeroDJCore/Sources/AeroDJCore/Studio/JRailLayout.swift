@@ -53,6 +53,19 @@ public enum JRailLayout {
         horizontal == .compact && vertical == .regular
     }
 
+    /// The compact-portrait body in `FoldedPlayer`: the size-class gate, and only
+    /// the phone-bottom container. A wider window is the current wide player unless
+    /// `usesOpenBookRail` reports a fold. Insets are not an input. No device check.
+    public static func showsCompactPortraitRail(horizontal: SizeClass, vertical: SizeClass,
+                                               containerWidth: Double, containerHeight: Double,
+                                               safeLeading: Double = 0, safeTrailing: Double = 0) -> Bool {
+        // A Dynamic Island inset on either side does not choose the player.
+        _ = (safeLeading, safeTrailing)
+        guard usesRail(horizontal: horizontal, vertical: vertical) else { return false }
+        return FoldedColumnLayout.controlPlacement(containerWidth: containerWidth,
+                                                   containerHeight: containerHeight) == .phoneBottom
+    }
+
     /// The open Duo book: true only when `FoldAwareness` reports a book fold
     /// (a hinge that is not flat or closed, and an active vertical division).
     /// Regular width with no fold, a fully open hinge, and a landscape phone
@@ -276,8 +289,17 @@ public enum JRailLayout {
             var originX = centre.x - controlSide / 2
             var originY = centre.y - controlSide / 2
             let floorX = frame.foldMaxX.map { $0 + foldClearance } ?? 0
+            // The path ends on the clearance line. The 44 pt thumb must not
+            // extend above it, under the status icons, or above the top safe area.
+            let floorY: Double
+            if frame.trailingStatusColumn > 0.5 || frame.joinsStatusCluster {
+                floorY = statusClearance
+            } else {
+                floorY = max(0, frame.safeTop)
+            }
+            let ceilingY = max(floorY, frame.height - controlSide)
             originX = min(max(floorX, originX), max(floorX, frame.width - controlSide))
-            originY = min(max(0, originY), max(0, frame.height - controlSide))
+            originY = min(max(floorY, originY), ceilingY)
             return Rect(x: originX, y: originY, width: controlSide, height: controlSide)
         }
     }
