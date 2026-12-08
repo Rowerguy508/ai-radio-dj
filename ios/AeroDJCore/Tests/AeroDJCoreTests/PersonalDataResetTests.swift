@@ -70,9 +70,8 @@ final class PersonalDataResetTests: XCTestCase {
         XCTAssertEqual(renderer.cloudScope(), .noLines)
     }
 
-    /// Take checks consent only (`DJBreakPreparation.takeBreak`), not the age store. A cloud break
-    /// prepared while the answer was yes still plays after `clear()` unless the reset tells the
-    /// session. Consent stays accepted here, matching the app's separate consent closure.
+    /// A ready cloud break is dropped when the reset clears the answer and tells the session.
+    /// Consent stays accepted, matching the app's separate consent closure.
     @MainActor
     func testResetDropsAPreparedCloudBreakAndNotifiesAccess() async {
         let storage = InMemoryPaidVoiceAgeStorage()
@@ -114,6 +113,72 @@ final class PersonalDataResetTests: XCTestCase {
         }
     }
 
+    /// A cloud render still in flight when Delete runs is not stored as a cloud break when it
+    /// finishes. Consent stays accepted. The held provider is inside the cloud call, so the route
+    /// was already chosen before the answer is cleared.
+    @MainActor
+    func testResetRevokesACloudRenderThatFinishesAfterTheAgeIsCleared() async {
+        let storage = InMemoryPaidVoiceAgeStorage()
+        let age = PaidVoiceAgeStore(storage: storage)
+        age.record(isAdult: true)
+        let cloud = HeldVoice()
+        let renderer = VoiceRenderer(
+            routes: [VoiceRoute(providerID: "cloud", provider: cloud, voice: djVoice, leavesDevice: true),
+                     VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
+            budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
+            cloudScope: { .transitionsOnly })
+        let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { false },
+                                       cloudVoiceConsent: { true }, age: age,
+                                       now: { Date(timeIntervalSince1970: 1_000_000) },
+                                       sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
+        await preparer.prepare(presenterAgeBreak(0), deadline: .seconds(10), onDeviceOnly: false)
+        for _ in 0..<500 where !cloud.hasEntered() { try? await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(cloud.hasEntered(), "the cloud render should be held")
+        let station = StationConfigurationModel(
+            store: InMemoryStationConfigurationStore(snapshot: .init(state: .init(active: StationConfiguration(commentary: .frequent)))),
+            consent: StaticIntegrationConsent([:]))
+        await station.load()
+        let session = DJBreakSession(preparer: preparer, station: station, dj: DJPresentationStore(), seed: 1, hour: { 14 })
+        await PersonalDataReset.run(CountingReset(), age: age, onAgeCleared: {
+            await session.paidVoiceAccessChanged()
+        })
+        cloud.releaseHold()
+        let finished = await readyBreak(preparer, 0)
+        XCTAssertEqual(finished, .skipped(.paidVoiceRevoked), "a late cloud render was stored after the reset")
+        let taken = await preparer.takeBreak(afterTrack: 0)
+        XCTAssertEqual(taken, .skipped(.paidVoiceRevoked))
+        if case .ready(let played) = taken {
+            XCTAssertFalse(played.clips.contains { $0.audio.providerID == "cloud" })
+        }
+    }
+
+    /// A cloud break that finished while the answer was yes is refused at the take after the
+    /// answer is cleared, even when nothing called the access hook.
+    func testTakeRefusesAReadyCloudBreakAfterTheAgeIsClearedWithoutTheHook() async {
+        let storage = InMemoryPaidVoiceAgeStorage()
+        let age = PaidVoiceAgeStore(storage: storage)
+        age.record(isAdult: true)
+        let renderer = VoiceRenderer(
+            routes: [VoiceRoute(providerID: "cloud", provider: DJFakeVoice(id: "cloud"), voice: djVoice, leavesDevice: true),
+                     VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
+            budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
+            cloudScope: { .transitionsOnly })
+        let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { false },
+                                       cloudVoiceConsent: { true }, age: age,
+                                       now: { Date(timeIntervalSince1970: 1_000_000) },
+                                       sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
+        await preparer.prepare(presenterAgeBreak(0), deadline: .seconds(10), onDeviceOnly: false)
+        let ready = await readyBreak(preparer, 0)
+        guard case .ready(let prepared) = ready else { return XCTFail("break should prepare: \(String(describing: ready))") }
+        XCTAssertEqual(prepared.clips.map(\.audio.providerID), ["cloud"])
+        age.clear()
+        let taken = await preparer.takeBreak(afterTrack: 0)
+        XCTAssertEqual(taken, .skipped(.paidVoiceRevoked))
+        if case .ready(let played) = taken {
+            XCTAssertFalse(played.clips.contains { $0.audio.providerID == "cloud" }, "take played a cloud break after the answer was cleared")
+        }
+    }
+
     // App wiring (source checks).
 
     func testSettingsHasTheRowAndTheAppPassesTheProductionPurger() throws {
@@ -134,6 +199,47 @@ final class PersonalDataResetTests: XCTestCase {
                       "live hands its purger and the age store to the app")
         XCTAssertTrue(deps.contains("in the test station\n            purger: purger,\n            paidVoiceAge: PaidVoiceAgeStore.live)"),
                       "and so does the test station")
+    }
+}
+
+private func presenterAgeBreak(_ k: Int) -> DJBreak {
+    let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Line of break \(k).",
+                           estimatedSeconds: 3, maxSeconds: 20, sourceItemID: nil, source: nil, provenance: nil)
+    return DJBreak(afterTrack: k, cues: [cue], attributions: [cue.id: .presenter])
+}
+
+/// Cloud provider that blocks inside `synthesize` until `releaseHold`.
+private final class HeldVoice: VoiceProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+    private var entered = false
+
+    func hasEntered() -> Bool { lock.withLock { entered } }
+
+    func releaseHold() {
+        lock.lock()
+        released = true
+        let waiter = self.waiter
+        self.waiter = nil
+        lock.unlock()
+        waiter?.resume()
+    }
+
+    func synthesize(_ text: String, voice: VoiceProfile, context: RequestContext) async throws -> VoiceArtifact {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            entered = true
+            if released {
+                lock.unlock()
+                cont.resume()
+                return
+            }
+            waiter = cont
+            lock.unlock()
+        }
+        return VoiceArtifact(data: Data("cloud:\(text)".utf8), durationSeconds: 1, billableUnits: text.count,
+                             provider: "cloud", cacheKey: nil)
     }
 }
 

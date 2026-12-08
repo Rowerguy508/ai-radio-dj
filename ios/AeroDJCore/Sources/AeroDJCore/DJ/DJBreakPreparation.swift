@@ -652,7 +652,8 @@ public actor DJBreakPreparer {
             // removed above and its late-line task cancelled, as on every take path (Echo's N1
             // on #398). A clip that render cached after the decline's purge is purged again
             // (Sentinel's N2 on #398). -Nova
-            if case .ready(let prepared) = result, cloudVoiceWithdrawn, usesCloudVoice(prepared) {
+            if case .ready(let prepared) = result, usesCloudVoice(prepared),
+               cloudVoiceWithdrawn || !ageAllowsCloudClip {
                 cloudVoiceDropped(k, prepared, timeCheckCueID: timeCheck?.cueID)
                 repurgeCloudClips()
                 emit(.skipped(afterTrack: k, .paidVoiceRevoked))
@@ -886,13 +887,10 @@ public actor DJBreakPreparer {
         }
     }
 
-    /// Cloud-voice consent was withdrawn (declined, or the Cloud voice toggle turned off), or the
-    /// stored 18+ answer is no longer a yes: every prepared break with a clip rendered in a cloud
-    /// voice is dropped as `.paidVoiceRevoked`, so its audio is never played (Echo's N2 on #395,
-    /// #719). On-device breaks are kept. A break still rendering is left to finish. The take
-    /// re-checks consent only (`cloudVoiceWithdrawn`); a cleared age is seen here, which
-    /// `DJBreakSession.paidVoiceAccessChanged` calls. Returns the dropped boundaries. Does nothing
-    /// while consent is granted and the age answer, when one is wired, is a yes.
+    /// Cloud-voice consent was withdrawn, or the 18+ answer is not a yes: every prepared break
+    /// with a cloud clip is dropped as `.paidVoiceRevoked` (Echo's N2 on #395, #719). On-device
+    /// breaks are kept. A render still in flight is left to `finish`, which refuses a cloud clip
+    /// unless the answer is a yes. Returns the dropped boundaries.
     /// Pair with `VoiceRenderer.purgeCloudClips()`. -Nova
     @discardableResult
     public func dropCloudVoiceBreaks() -> [Int] {
@@ -936,15 +934,18 @@ public actor DJBreakPreparer {
 
     /// True when there is a consent check and it reads "not granted" now.
     /// The closure may also include the 18+ answer (#267): unanswered or no is a withdrawal.
-    /// The take uses this. A separate age store is not read here.
     private var cloudVoiceWithdrawn: Bool { cloudVoiceConsent.map { !$0() } ?? false }
 
-    /// The wired 18+ store has no yes. Nil age is not a denial here: non-cloud builds pass no
-    /// store, and a cloud preparer with a nil age already prepares on-device.
-    private var storedAgeDeniesCloud: Bool {
-        guard let paidVoiceAge else { return false }
-        return !PaidVoiceAgeGate.allowsCloudVoice(paidVoiceAge)
+    /// A cloud clip may be kept only while the stored answer is yes. A wired store with any other
+    /// answer denies. A nil provider denies on a cloud-voice preparer (`nilAgeDeniesCloud`, the
+    /// fail-closed rule) and is not an age gate on any other preparer.
+    private var ageAllowsCloudClip: Bool {
+        if let paidVoiceAge { return PaidVoiceAgeGate.allowsCloudVoice(paidVoiceAge) }
+        return !nilAgeDeniesCloud
     }
+
+    /// The 18+ answer, when this preparer has one, is not a yes. See `ageAllowsCloudClip`.
+    private var storedAgeDeniesCloud: Bool { !ageAllowsCloudClip }
 
     /// Whether any clip of `prepared` came from a route of this renderer that is not local and
     /// free (a cloud or paid voice). A cache hit carries the provider that rendered it, so cached
@@ -981,6 +982,8 @@ public actor DJBreakPreparer {
 
     private func finish(_ k: Int, _ outcome: DJBreakOutcome, preparedWhileDenied denied: Bool = false) {
         guard results[k] == nil, tasks[k] != nil else { return }  // already taken, cancelled or purged
+        // A cloud render that finishes after the 18+ answer is cleared must not be stored as ready.
+        let outcome = revokeCloudClipUnlessAgeAllows(outcome, afterTrack: k)
         results[k] = outcome
         if denied, case .ready(let ready) = outcome, !usesCloudVoice(ready) {
             preparedWhileDenied.insert(k)
@@ -991,6 +994,14 @@ public actor DJBreakPreparer {
         case .ready(let b): emit(.prepared(afterTrack: k, includesBriefing: b.includesBriefing, seconds: b.measuredSeconds))
         case .skipped(let reason): emit(.skipped(afterTrack: k, reason))
         }
+    }
+
+    /// A ready cloud break is `.skipped(.paidVoiceRevoked)` unless the age answer is yes right now.
+    private func revokeCloudClipUnlessAgeAllows(_ outcome: DJBreakOutcome, afterTrack k: Int) -> DJBreakOutcome {
+        guard case .ready(let prepared) = outcome, usesCloudVoice(prepared), !ageAllowsCloudClip else { return outcome }
+        cloudVoiceDropped(k, prepared, timeCheckCueID: prepared.timeCheck?.cueID)
+        repurgeCloudClips()
+        return .skipped(.paidVoiceRevoked)
     }
 
     private func emit(_ event: DJBreakEvent) { for observer in observers { observer(event) } }
