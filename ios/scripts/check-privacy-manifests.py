@@ -61,6 +61,9 @@ SCAN_ROOTS = {
 
 SKIP_DIR_NAMES = {"Tests", "AeroDJCoreTests", "AeroDJUITests", "AeroDJStoreKitTests"}
 
+# Required-reason calls show up in Swift and in the ObjC / C sources the app links.
+SOURCE_SUFFIXES = {".swift", ".c", ".m", ".mm", ".h"}
+
 # Copied over the bundled tester manifest only for a plain App Store Release.
 STORE_MANIFEST = Path("PrivacyManifests") / "AeroDJ-Store.xcprivacy"
 
@@ -86,17 +89,55 @@ def strip_comments(src: str) -> str:
     return COMMENT_LINE.sub("", BLOCK_COMMENT.sub("", src))
 
 
-def swift_files(root: Path) -> list[Path]:
+def source_files(root: Path) -> list[Path]:
     if not root.exists():
         return []
     files = []
-    for path in root.rglob("*.swift"):
+    for path in root.rglob("*"):
+        if not path.is_file() or path.suffix not in SOURCE_SUFFIXES:
+            continue
         if any(part in SKIP_DIR_NAMES for part in path.parts):
             continue
-        if path.name.endswith("Tests.swift") or path.name.endswith("Test.swift"):
+        if path.name.endswith(("Tests.swift", "Test.swift", "Tests.m", "Test.m")):
             continue
         files.append(path)
     return files
+
+
+# stat/fstat/lstat( only. `\b` keeps status( and isStat( out, and the required
+# "(" keeps statfs( and statvfs( out (those are disk space).
+FILE_TIMESTAMP_RE = re.compile(
+    r"\battributesOfItem\b"
+    r"|contentModificationDateKey|\bcreationDateKey\b|\bcontentAccessDateKey\b"
+    r"|contentModificationDate|fileModificationDate"
+    r"|NSURLContentModificationDateKey|NSURLCreationDateKey"
+    r"|\.modificationDate\b|\.creationDate\b"
+    r"|\bgetattrlist\b"
+    r"|\b[fl]?stat\s*\("
+)
+
+# `\s` matches a newline, so `.systemUptime` still counts when the property
+# is split across lines. clock_gettime counts only with CLOCK_UPTIME*.
+BOOT_TIME_RE = re.compile(
+    r"\.\s*systemUptime\b"
+    r"|\bmach_absolute_time\b"
+    r"|\bkern\.boottime\b"
+    r"|\bclock_gettime(?:_nsec_np)?\s*\(\s*CLOCK_UPTIME\w*"
+    r"|\bCLOCK_UPTIME\w*"
+)
+
+# volumeAvailableCapacity also matches the ForImportantUsage and
+# ForOpportunisticUsage key names. statfs/statvfs stay here, not on file timestamps.
+DISK_SPACE_RE = re.compile(
+    r"\bvolumeAvailableCapacity"
+    r"|\bvolumeTotalCapacity\b"
+    r"|\bsystemFreeSize\b"
+    r"|NSURLVolumeAvailableCapacity"
+    r"|\bstatfs\s*\("
+    r"|\bstatvfs\s*\("
+)
+
+KEYBOARD_RE = re.compile(r"\bactiveInputModes\b|\bUITextInputMode\b")
 
 
 def scan_categories(roots: list[Path]) -> dict[str, set[str]]:
@@ -104,7 +145,7 @@ def scan_categories(roots: list[Path]) -> dict[str, set[str]]:
     found: dict[str, set[str]] = {}
     text = ""
     for root in roots:
-        for path in swift_files(root):
+        for path in source_files(root):
             text += "\n" + strip_comments(path.read_text(encoding="utf-8", errors="replace"))
 
     def add(category: str, reason: str) -> None:
@@ -116,25 +157,13 @@ def scan_categories(roots: list[Path]) -> dict[str, set[str]]:
         r"suiteName:\s*NowPlayingDisplayStore\.appGroupID", text
     ):
         add(USERDEFAULTS, "1C8F.1")
-    # Echo audit grep, kept in this comment so the matcher stays the reviewed
-    # set: .modificationDate, .creationDate, stat(, clock_gettime,
-    # volumeAvailableCapacity, activeInputModes.
-    if re.search(
-        r"\battributesOfItem\b|contentModificationDateKey|creationDateKey|"
-        r"contentModificationDate|fileModificationDate|"
-        r"NSURLContentModificationDateKey|NSURLCreationDateKey",
-        text,
-    ):
+    if FILE_TIMESTAMP_RE.search(text):
         add(FILE_TIMESTAMP, "C617.1")
-    if re.search(r"ProcessInfo[^\n]{0,40}systemUptime|\bmach_absolute_time\b|\bkern\.boottime\b", text):
+    if BOOT_TIME_RE.search(text):
         add(BOOT_TIME, "35F9.1")
-    if re.search(
-        r"volumeAvailableCapacity|volumeTotalCapacity|systemFreeSize|"
-        r"NSURLVolumeAvailableCapacity|\bstatfs\s*\(|\bstatvfs\s*\(",
-        text,
-    ):
+    if DISK_SPACE_RE.search(text):
         add(DISK_SPACE, "E174.1")  # placeholder; a hit must be reviewed before shipping
-    if re.search(r"\bactiveInputModes\b|\bUITextInputMode\b", text):
+    if KEYBOARD_RE.search(text):
         add(KEYBOARDS, "54BD.1")  # placeholder; a hit must be reviewed before shipping
     return found
 
@@ -256,16 +285,131 @@ def run(ios: Path) -> list[str]:
     return errors
 
 
+def scan_named_files(files: dict[str, str]) -> dict[str, set[str]]:
+    """Scan an isolated set of sources. Used by --self-test fixtures."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name, body in files.items():
+            path = root / name
+            path.write_text(body, encoding="utf-8")
+        return scan_categories([root])
+
+
+def _require_reason(errors: list[str], label: str, files: dict[str, str], category: str, reason: str) -> None:
+    found = scan_named_files(files)
+    have = found.get(category, set())
+    if reason not in have:
+        have_text = {key: sorted(value) for key, value in found.items()}
+        errors.append(f"self-test: {label} did not catch {category} {reason} (have {have_text})")
+
+
+def _forbid_category(errors: list[str], label: str, files: dict[str, str], category: str) -> None:
+    found = scan_named_files(files)
+    if category in found:
+        errors.append(f"self-test: {label} falsely counted {category} {sorted(found[category])}")
+
+
+def check_pattern_fixtures(errors: list[str]) -> None:
+    """New required-reason patterns must match, including systemUptime split across lines.
+
+    status( and isStat( are not stat(. statfs( and statvfs( are disk space, not file timestamps.
+    clock_gettime(CLOCK_REALTIME) is not boot time.
+    """
+    _require_reason(
+        errors,
+        "systemUptime split across lines",
+        {"SplitUptime.swift": "let t = ProcessInfo.processInfo\n    .systemUptime\n"},
+        BOOT_TIME,
+        "35F9.1",
+    )
+    _require_reason(
+        errors,
+        "clock_gettime CLOCK_UPTIME in a header",
+        {"Clock.h": "clock_gettime(CLOCK_UPTIME_RAW, &ts);\n"},
+        BOOT_TIME,
+        "35F9.1",
+    )
+    _require_reason(
+        errors,
+        ".modificationDate in ObjC",
+        {"Stamp.m": "NSDate *d = attrs.modificationDate;\n"},
+        FILE_TIMESTAMP,
+        "C617.1",
+    )
+    _require_reason(
+        errors,
+        ".creationDate in ObjC++",
+        {"Stamp.mm": "NSDate *d = attrs.creationDate;\n"},
+        FILE_TIMESTAMP,
+        "C617.1",
+    )
+    _require_reason(
+        errors,
+        "contentAccessDateKey",
+        {"Access.swift": "let key = URLResourceKey.contentAccessDateKey\n"},
+        FILE_TIMESTAMP,
+        "C617.1",
+    )
+    _require_reason(
+        errors,
+        "stat/fstat/lstat/getattrlist",
+        {"Stamp.c": "stat(path, &st);\nfstat(fd, &st);\nlstat(path, &st);\ngetattrlist(path, &a, buf, n, 0);\n"},
+        FILE_TIMESTAMP,
+        "C617.1",
+    )
+    _require_reason(
+        errors,
+        "volumeAvailableCapacity and systemFreeSize",
+        {"Disk.swift": "let n = values.volumeAvailableCapacityForImportantUsage\nlet f = attrs.systemFreeSize\n"},
+        DISK_SPACE,
+        "E174.1",
+    )
+    _require_reason(
+        errors,
+        "statfs/statvfs",
+        {"Disk.c": "statfs(path, &buf);\nstatvfs(path, &vbuf);\n"},
+        DISK_SPACE,
+        "E174.1",
+    )
+    _forbid_category(
+        errors,
+        "statfs/statvfs",
+        {"Disk.c": "statfs(path, &buf);\nstatvfs(path, &vbuf);\n"},
+        FILE_TIMESTAMP,
+    )
+    _require_reason(
+        errors,
+        "activeInputModes",
+        {"Keys.m": "id modes = UITextInputMode.activeInputModes;\n"},
+        KEYBOARDS,
+        "54BD.1",
+    )
+    _forbid_category(
+        errors,
+        "status( and isStat(",
+        {"FalseStat.c": "int status(void);\nint isStat(void);\nstatus();\nisStat();\n"},
+        FILE_TIMESTAMP,
+    )
+    _forbid_category(
+        errors,
+        "clock_gettime CLOCK_REALTIME",
+        {"Realtime.c": "clock_gettime(CLOCK_REALTIME, &ts);\n"},
+        BOOT_TIME,
+    )
+
+
 def self_test(ios: Path) -> list[str]:
     """Copy the tree's manifests, drop CA92.1 from the app, and expect a failure.
 
-    Also put a collected-data type in the store manifest and expect that to fail.
+    Also put a collected-data type in the store manifest and expect that to fail,
+    and require the file-timestamp, boot-time, disk-space, and keyboard patterns.
     """
     errors: list[str] = []
     baseline = run(ios)
     if baseline:
         errors.append("self-test: baseline check failed, not mutating:\n  " + "\n  ".join(baseline))
         return errors
+    check_pattern_fixtures(errors)
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "ios"
         shutil.copytree(ios, dest, ignore=shutil.ignore_patterns(".build", "*.xcodeproj"))
@@ -305,6 +449,28 @@ def self_test(ios: Path) -> list[str]:
             errors.append(
                 "self-test: expected a store-manifest failure on a non-empty collected list, got: "
                 + (repr(store_mutated) if store_mutated else "no errors")
+            )
+
+        (dest / "AeroDJ" / "PrivacyPatternFixture.swift").write_text(
+            "let n = values.volumeAvailableCapacityForOpportunisticUsage\n"
+            "let free = attrs.systemFreeSize\n"
+            "let modes = UITextInputMode.activeInputModes\n",
+            encoding="utf-8",
+        )
+        (dest / "AeroDJ" / "PrivacyPatternFixture.c").write_text(
+            "statfs(path, &buf);\nstatvfs(path, &vbuf);\n",
+            encoding="utf-8",
+        )
+        enforced = run(dest)
+        if not any("E174.1" in item for item in enforced):
+            errors.append(
+                "self-test: disk-space fixture did not fail the manifest check, got: "
+                + (repr(enforced) if enforced else "no errors")
+            )
+        if not any("54BD.1" in item for item in enforced):
+            errors.append(
+                "self-test: activeInputModes fixture did not fail the manifest check, got: "
+                + (repr(enforced) if enforced else "no errors")
             )
     return errors
 
