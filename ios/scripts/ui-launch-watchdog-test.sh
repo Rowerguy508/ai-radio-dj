@@ -98,6 +98,9 @@ chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
 real_ps=$(command -v ps)
 cat > "$tmp/bin/ps" << EOF
 #!/usr/bin/env bash
+if [[ -n \${DUO_LAUNCH_PS_SLOW:-} ]]; then
+  sleep 2.2
+fi
 if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} ]] && [[ \$* == *ax* ]]; then
   sleep 120
 fi
@@ -363,6 +366,29 @@ unset DUO_LAUNCH_PS_BLOCK
   || fail "ps -ax block held healthy for ${psblock_elapsed}s, plain healthy was ${healthy_elapsed}s"
 [[ $code -eq 0 ]] || fail "ps -ax block healthy exited $code, want 0"
 [[ $out == *"passed (1.700 seconds)"* ]] || fail "ps -ax block swallowed healthy output"
+
+# A ps that loses the 2s race is not a dead command. cmd_alive used to
+# treat that alarm as "gone", stop_command_tree sent TERM, and the step
+# exited 143 before xcodebuild printed (job 147067352686). No fake clock:
+# that is the production poll. The pre-fix script exits 143 here.
+printf 'CASE ps-slow\n' >&2
+pslow_t0=$SECONDS
+set +e
+env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_SLOW=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 >/dev/null
+pslow_code=$?
+set -e
+printf 'CASE ps-slow done %ss exit %s\n' "$((SECONDS - pslow_t0))" "$pslow_code" >&2
+[[ $pslow_code -eq 0 ]] || fail "slow ps exited $pslow_code, want 0 (143 means the command was TERMed)"
 
 # 2. A quiet automation-session / idle wait longer than the bound is not a hang (last step is not Launch).
 run_wd quiet

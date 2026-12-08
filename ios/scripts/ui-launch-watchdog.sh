@@ -280,7 +280,7 @@ wait_kill() {
 # gone, or ps could not see it) is not alive either: a missing state used to
 # fall through to "alive" and the same 124.
 cmd_alive() {
-  local st
+  local st rc
   [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
   # ps on a booted Duo runner is seconds per call. Polling it on every fake-clock
   # tick made healthy and quiet take ~100s each (job 146539351353) and the
@@ -289,7 +289,19 @@ cmd_alive() {
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     return 0
   fi
-  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null) || return 1
+  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
+  rc=$?
+  # kill -0 already succeeded. A ps we killed ourselves (alarm, exit > 128)
+  # did not answer; the command is not dead. Treating that as dead made
+  # stop_command_tree send TERM and the Duo step exit 143 before xcodebuild
+  # printed (job 147067352686). A finished ps with an empty state is still
+  # "gone" (the 124 bug).
+  if (( rc > 128 )); then
+    return 0
+  fi
+  if (( rc != 0 )); then
+    return 1
+  fi
   # Empty or whitespace-only: process is already gone. Do not treat that as alive.
   case $st in
     *[![:space:]]*) ;;
@@ -321,6 +333,8 @@ cmd_alive_real() {
 # (job 146812023333: CASE healthy, then the 5 minute step timeout, awk
 # still alive). The child is killed from the parent: alarm-then-exec is
 # not enough, because a shell ps wrapper (and some execs) clear the alarm.
+# alarm 0 runs as soon as waitpid returns, so a ps that beat the alarm
+# cannot still fire and signal a pid that has already been reused.
 ps_bounded() {
   # The child is its own process group so a wedged ps, and anything it
   # forks, dies with it. kill of the pid alone leaves a grandchild
@@ -332,6 +346,7 @@ ps_bounded() {
     $SIG{ALRM} = sub { kill 9, -$pid; kill 9, $pid; exit 142; };
     alarm 2;
     waitpid($pid, 0);
+    alarm 0;
     my $st = $?;
     if ($st & 127) { exit 142; }
     exit($st >> 8);
@@ -357,25 +372,28 @@ group_has_live() {
 stop_command_tree() {
   local pgid self_pgid
   [[ -n $cmd_pid ]] || return 0
-  self_pgid=$(ps_bounded -o pgid= -p $$ 2>/dev/null | awk '{print $1; exit}')
+  # getpgrp, not ps. A timed-out ps used to leave the shell group empty,
+  # and stop then ran `kill -TERM -- -$pgid` on the command pid fallback
+  # or on a pgid ps did return. When that pgid is the step shell's group,
+  # macOS kills the runner and the step exits 143.
+  self_pgid=$(perl -e 'print getpgrp')
   pgid=$(ps_bounded -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
   # setpgid(0,0) makes the group id the command's pid. After the leader
   # exits, ps has no row, but leftover members still use that pgid.
   if [[ -z $pgid ]]; then
     pgid=$cmd_pid
   fi
-  case $pgid in
-    ''|0|"$self_pgid")
+  # pgid 0 is every process in the session. Our own group is the step shell.
+  if [[ -z $self_pgid || $pgid == "0" || $pgid == "$self_pgid" ]]; then
+    if cmd_alive; then
+      kill -TERM "$cmd_pid" 2>/dev/null || true
+      wait_kill
       if cmd_alive; then
-        kill -TERM "$cmd_pid" 2>/dev/null || true
-        wait_kill
-        if cmd_alive; then
-          kill -KILL "$cmd_pid" 2>/dev/null || true
-        fi
+        kill -KILL "$cmd_pid" 2>/dev/null || true
       fi
-      return 0
-      ;;
-  esac
+    fi
+    return 0
+  fi
   kill -TERM -- "-$pgid" 2>/dev/null || true
   if group_has_live "$pgid"; then
     wait_kill
