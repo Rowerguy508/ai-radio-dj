@@ -314,23 +314,60 @@ final class RailDLayoutTests: XCTestCase {
     func testOpenLandscapeSpread() throws {
         let app = try launch("railDLandscapeSpread", container: Self.landscape, orientation: .landscapeLeft)
         let box = try settledContainer(app, size: Self.landscape)
-        let any = app.descendants(matching: .any)
-        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
-        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
-        assertNoHorizontalBar(app)
-        let title = try assertChipLinesUpWithTitle(app)
         let foldMin = box.minX + Self.foldMinX
         let foldMax = box.minX + Self.foldMaxX
-        // L1: the art in the leading half, the type after the fold.
-        let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"))
-        XCTAssertLessThanOrEqual(track.maxX, foldMin + 1, "the art column ends before the fold")
-        XCTAssertGreaterThanOrEqual(title.minX, foldMax - 1, "the title starts after the fold")
-        XCTAssertTrue(any["duo.upNext"].exists, "Up next in the trailing half")
-        XCTAssertGreaterThanOrEqual(any["duo.upNext"].frame.minX, foldMax - 1)
-        // Nothing interactive on the fold.
+        let track = try assertOpenBookJ(app, box: box, foldMax: Self.foldMaxX)
         assertNothingInteractiveOnTheFold(app, box: box, foldMin: foldMin, foldMax: foldMax, top: track.minY)
         save(app, "rail-d-duo-open-landscape-spread",
              container: app.descendants(matching: .any)["capture.railDContainer"])
+    }
+
+    /// The open book's J, at the default text size and at AX3.
+    @MainActor
+    func testJRailOpenBookLarge() throws {
+        let app = try launch("railDLandscapeSpread", container: Self.landscape, orientation: .landscapeLeft)
+        let box = try settledContainer(app, size: Self.landscape)
+        _ = try assertOpenBookJ(app, box: box, foldMax: Self.foldMaxX)
+        save(app, "j-rail-duo-open-large",
+             container: app.descendants(matching: .any)["capture.railDContainer"])
+    }
+
+    @MainActor
+    func testJRailOpenBookAX3() throws {
+        let app = try launch("railDLandscapeSpread", container: Self.landscape, orientation: .landscapeLeft,
+                             extra: ["-UIPreferredContentSizeCategoryName", Self.ax3.launch])
+        let box = try settledContainer(app, size: Self.landscape)
+        _ = try assertOpenBookJ(app, box: box, foldMax: Self.foldMaxX, titleMayWrap: true)
+        save(app, "j-rail-duo-open-ax3",
+             container: app.descendants(matching: .any)["capture.railDContainer"])
+    }
+
+    /// The J on the right of a reported fold: art ends before the band, every target starts
+    /// at least 16 pt after it.
+    @MainActor
+    @discardableResult
+    private func assertOpenBookJ(_ app: XCUIApplication, box: CGRect, foldMax: CGFloat,
+                                 titleMayWrap: Bool = false,
+                                 file: StaticString = #filePath, line: UInt = #line) throws -> CGRect {
+        try assertJRail(app, box: box, titleMayWrap: titleMayWrap, reachesStatusColumn: true,
+                        file: file, line: line)
+        let any = app.descendants(matching: .any)
+        let edge = box.minX + foldMax + 16
+        for id in ["jrail.title", "jrail.station"] {
+            let frame = try XCTUnwrap(settledFrame(of: any[id], id), file: file, line: line)
+            XCTAssertGreaterThanOrEqual(frame.minX, edge - 1, "\(id) \(frame) crosses the fold",
+                                        file: file, line: line)
+        }
+        let play = app.buttons["transport.playPause"].frame
+        let skip = app.buttons["transport.skip"].frame
+        XCTAssertGreaterThanOrEqual(play.minX, edge - 1, "Pause \(play) crosses the fold", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(skip.minX, edge - 1, "Skip \(skip) crosses the fold", file: file, line: line)
+        let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"),
+                                  file: file, line: line)
+        XCTAssertLessThanOrEqual(track.maxX, box.minX + foldMax + 1, "the art column crosses the fold",
+                                 file: file, line: line)
+        XCTAssertFalse(any["playback.scrubber"].exists, file: file, line: line)
+        return track
     }
 
     @MainActor
@@ -384,25 +421,9 @@ final class RailDLayoutTests: XCTestCase {
         let app = try launch("railDLandscapeSpreadReportedFold", container: Self.landscape,
                              orientation: .landscapeLeft, extra: ["-AeroDJForcePhoneIdiom", "YES"])
         let box = try settledContainer(app, size: Self.landscape)
-        let any = app.descendants(matching: .any)
-        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
-        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
-        assertNoHorizontalBar(app)
-        let title = try assertChipLinesUpWithTitle(app)
         let foldMin = box.minX + foldMinX
         let foldMax = box.minX + foldMinX + foldWidth
-        let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"))
-        XCTAssertLessThanOrEqual(track.maxX, foldMin + 1, "the art column \(track) ends before the fold")
-        XCTAssertGreaterThanOrEqual(title.minX, foldMax - 1, "the title \(title) starts after the fold")
-        XCTAssertGreaterThanOrEqual(rail.minX, foldMax - 1, "the rail \(rail) is after the fold")
-        let upNext = any["duo.upNext"]
-        XCTAssertTrue(upNext.waitForExistence(timeout: 5), "Up next missing\n\(app.debugDescription)")
-        XCTAssertGreaterThanOrEqual(upNext.frame.minX, foldMax - 1, "Up next \(upNext.frame) is after the fold")
-        let star = app.buttons["nowPlaying.rating"].firstMatch
-        XCTAssertTrue(star.waitForExistence(timeout: 5), "the star is missing\n\(app.debugDescription)")
-        XCTAssertGreaterThanOrEqual(star.frame.minX, foldMax - 1, "the star \(star.frame) is after the fold")
-        assertAtLeastPoints(star.frame.width, 44, "star \(star.frame)")
-        assertAtLeastPoints(star.frame.height, 44, "star \(star.frame)")
+        let track = try assertOpenBookJ(app, box: box, foldMax: foldMinX + foldWidth)
         assertNothingInteractiveOnTheFold(app, box: box, foldMin: foldMin, foldMax: foldMax, top: track.minY)
         save(app, "rail-d-duo-open-landscape-book-reported-fold",
              container: app.descendants(matching: .any)["capture.railDContainer"])
@@ -441,22 +462,17 @@ final class RailDLayoutTests: XCTestCase {
                                      "-AeroDJForcePhoneIdiom", "YES"])
         let box = try settledContainer(app, size: Self.landscape)
         let any = app.descendants(matching: .any)
-        let rail = any["folded.systemBar"]
-        XCTAssertTrue(rail.waitForExistence(timeout: 15), "the rail\n\(app.debugDescription)")
-        let more = rail.buttons.matching(identifier: "folded.more").firstMatch
-        XCTAssertTrue(more.waitForExistence(timeout: 5), "⋯ missing from the rail\n\(app.debugDescription)")
+        XCTAssertTrue(any["jrail.container"].waitForExistence(timeout: 15), "the J\n\(app.debugDescription)")
+        let more = app.buttons["folded.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 5), "⋯ missing\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(more.frame.minX, box.minX + foldMax - 1, "⋯ \(more.frame) crosses the fold")
         more.tap()
-        let menu = any["folded.moreMenu"]
-        XCTAssertTrue(menu.waitForExistence(timeout: 5), "⋯ panel missing\n\(app.debugDescription)")
-        let panel = try XCTUnwrap(settledFrame(of: menu, "⋯ panel"))
-        XCTAssertGreaterThanOrEqual(panel.minX, box.minX + foldMax - 1, "the panel \(panel) reaches the fold")
-        XCTAssertLessThanOrEqual(panel.maxX, rail.frame.minX + 1, "the panel opens inward of the rail")
-        let rows = menu.buttons.matching(NSPredicate(format: "NOT (identifier ENDSWITH %@)", ".label"))
-            .allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
-        XCTAssertFalse(rows.isEmpty, "no rows\n\(app.debugDescription)")
-        for row in rows {
-            assertAtLeastPoints(row.frame.height, 44, "\(row.identifier) \(row.frame)")
-            XCTAssertGreaterThanOrEqual(row.frame.minX, box.minX + foldMax - 1, "\(row.identifier) \(row.frame) on the fold")
+        let tune = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Tune station")).firstMatch
+        XCTAssertTrue(tune.waitForExistence(timeout: 5), "Tune missing from ⋯\n\(app.debugDescription)")
+        if !tune.frame.isEmpty {
+            XCTAssertGreaterThanOrEqual(tune.frame.minX, box.minX + foldMax - 1,
+                                        "Tune \(tune.frame) crosses the fold")
+            assertAtLeastPoints(tune.frame.height, 44, "Tune \(tune.frame)")
         }
         save(app, "rail-d-duo-open-landscape-book-more-ax",
              container: app.descendants(matching: .any)["capture.railDContainer"])
@@ -473,6 +489,13 @@ final class RailDLayoutTests: XCTestCase {
         XCTAssertTrue(any["layout.compact"].waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertFalse(any["layout.studio"].exists, "no two-zone Studio")
         XCTAssertFalse(any["layout.studioStacked"].exists)
+        if let fold {
+            let track = try assertOpenBookJ(app, box: box, foldMax: fold.max)
+            assertNothingInteractiveOnTheFold(app, box: box, foldMin: box.minX + fold.min,
+                                              foldMax: box.minX + fold.max, top: track.minY)
+            save(app, shot, container: app.descendants(matching: .any)["capture.railDContainer"])
+            return
+        }
         let rail = any["folded.systemBar"]
         XCTAssertTrue(rail.waitForExistence(timeout: 5), "the rail\n\(app.debugDescription)")
         XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail.frame), "rail \(rail.frame) in \(box)")
@@ -611,7 +634,7 @@ final class RailDLayoutTests: XCTestCase {
              container: app.descendants(matching: .any)["capture.railDContainer"])
         // Show rail: back to the L1 spread with the full rail.
         expand.tap()
-        XCTAssertTrue(any["folded.systemBar"].waitForExistence(timeout: 10), "Show rail did not bring the rail back")
+        XCTAssertTrue(any["jrail.container"].waitForExistence(timeout: 10), "Show rail did not bring the J back")
         XCTAssertFalse(any["folded.bookColumn"].exists)
     }
 
@@ -737,9 +760,15 @@ final class RailDLayoutTests: XCTestCase {
             XCTAssertTrue(any["folded.railColumn"].waitForExistence(timeout: 10),
                           "the sidebar-open detail is not the rail column\n\(app.debugDescription)")
         }
-        let rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
-        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
-        assertNoHorizontalBar(app)
+        let rail: CGRect
+        if layout == .spread {
+            _ = try assertOpenBookJ(app, box: box, foldMax: Self.foldMaxX)
+            rail = any["jrail.container"].frame
+        } else {
+            rail = try assertRail(app, id: "folded.systemBar", hasCollapse: true)
+            XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail))
+            assertNoHorizontalBar(app)
+        }
         let state = onAir
             ? any["dj.onAir"]
             : any.matching(NSPredicate(format: "label CONTAINS[c] %@", "DJ voice unavailable")).firstMatch
@@ -747,7 +776,9 @@ final class RailDLayoutTests: XCTestCase {
                       "\(onAir ? "On Air" : "voice unavailable") missing\n\(app.debugDescription)")
         let frame = try XCTUnwrap(settledFrame(of: state, "DJ state"))
         XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(frame), "DJ state \(frame) left the container \(box)")
-        XCTAssertLessThanOrEqual(frame.maxX, rail.minX + 1, "DJ state \(frame) runs under the rail \(rail)")
+        if layout != .spread {
+            XCTAssertLessThanOrEqual(frame.maxX, rail.minX + 1, "DJ state \(frame) runs under the rail \(rail)")
+        }
         if layout != .sidebar {
             let foldMin = box.minX + Self.foldMinX
             let foldMax = box.minX + Self.foldMaxX

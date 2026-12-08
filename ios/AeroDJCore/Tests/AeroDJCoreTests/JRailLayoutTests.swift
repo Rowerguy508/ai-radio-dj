@@ -62,6 +62,52 @@ final class JRailLayoutTests: XCTestCase {
         assertTargets(placed)
     }
 
+    func testAReportedFoldPutsTheJOnTheRightSegment() {
+        let hinge = FoldAwareness.HingeSample(status: .partiallyOpen, angleDegrees: 150)
+        let fold = FoldAwareness.Division(minX: 396, minY: 0, width: 28, height: 640, isActive: true)
+        XCTAssertTrue(JRailLayout.usesOpenBookRail(containerWidth: 820, containerHeight: 640,
+                                                  hinge: hinge, divisions: [fold]))
+        let reported = JRailLayout.bookFold(containerWidth: 820, containerHeight: 640,
+                                            hinge: hinge, divisions: [fold])
+        XCTAssertEqual(reported?.minX, 396)
+        XCTAssertEqual(reported?.maxX, 424)
+        let placed = JRailLayout.place(openBookWithStatusColumn)
+        let limit = 424.0 + 16
+        for step in 0...40 {
+            let point = placed.path.point(at: Double(step) / 40)
+            XCTAssertGreaterThanOrEqual(point.x, limit, "the path crosses the hinge at \(step)")
+        }
+        for rect in [placed.play, placed.skip, placed.title, placed.station,
+                     placed.thumb(at: 0), placed.thumb(at: 0.5), placed.thumb(at: 1)] {
+            XCTAssertGreaterThanOrEqual(rect.minX, limit)
+        }
+        XCTAssertEqual(placed.path.point(at: 1).y, DuoStationsLayout.statusColumnClearance, accuracy: 0.001)
+        XCTAssertGreaterThan(placed.path.rightX, 820 - 73, "the vertical run is in the open trailing column")
+        XCTAssertLessThan(placed.path.rightX, 820)
+        assertTargets(placed)
+    }
+
+    func testRegularWidthWithoutAFoldKeepsTheCurrentPlayer() {
+        XCTAssertFalse(JRailLayout.usesRail(horizontal: .regular, vertical: .regular))
+        XCTAssertFalse(JRailLayout.usesRail(horizontal: .regular, vertical: .compact))
+        XCTAssertFalse(JRailLayout.usesOpenBookRail(containerWidth: 820, containerHeight: 640,
+                                                   hinge: nil, divisions: []))
+        let flat = FoldAwareness.HingeSample(status: .fullyOpen, angleDegrees: 180)
+        XCTAssertFalse(JRailLayout.usesOpenBookRail(containerWidth: 820, containerHeight: 640,
+                                                   hinge: flat, divisions: []),
+                       "a fully open hinge with no division is not a book fold")
+        let phoneFold = FoldAwareness.Division(minX: 400, minY: 0, width: 28, height: 390, isActive: true)
+        let phoneHinge = FoldAwareness.HingeSample(status: .partiallyOpen, angleDegrees: 120)
+        XCTAssertFalse(JRailLayout.usesOpenBookRail(containerWidth: 844, containerHeight: 390,
+                                                   hinge: phoneHinge, divisions: [phoneFold]),
+                       "landscape iPhone is not the wide Duo placement")
+    }
+
+    func testOpenBookTargetsAreFortyFourAndDoNotOverlap() {
+        assertTargets(JRailLayout.place(openBookWithStatusColumn))
+        assertTargets(JRailLayout.place(openBook))
+    }
+
     func testTheOpenBookStaysOffTheFold() {
         let placed = JRailLayout.place(openBook)
         let foldMax = 424.0
@@ -159,6 +205,14 @@ final class JRailLayoutTests: XCTestCase {
         JRailLayout.Frame(width: 466, height: 678, safeTop: 0, safeBottom: 21,
                           safeLeading: 0, safeTrailing: 0, foldMinX: nil, foldMaxX: nil,
                           trailingStatusColumn: 84, cornerRadius: corner)
+    }
+
+    /// Open book with the trailing status column (`RailDCapture.openStatusColumn`, 73 pt).
+    private var openBookWithStatusColumn: JRailLayout.Frame {
+        JRailLayout.Frame(width: 820, height: 640, safeTop: 0, safeBottom: 20,
+                          safeLeading: 0, safeTrailing: 0, foldMinX: 396, foldMaxX: 424,
+                          trailingStatusColumn: 73, cornerRadius: corner,
+                          joinsStatusCluster: true)
     }
 
     /// Open Duo book: 820 × 640, fold x = 396…424.

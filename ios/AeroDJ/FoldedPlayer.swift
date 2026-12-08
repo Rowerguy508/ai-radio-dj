@@ -528,8 +528,14 @@ struct FoldedPlayer: View {
         // leading page and the type, DJ pill and Up next opposite it. L2 centred the art and
         // title across the fold and pushed Up next below the window's bottom edge (owner shots).
         let arrangement: RailDLayout.OpenArrangement = openDuo && found == .centred ? .spread : found
+        let bookFold = JRailLayout.bookFold(containerWidth: Double(size.width), containerHeight: foldHeight,
+                                            hinge: effectiveFoldHinge, divisions: effectiveFoldDivisions)
         return Group {
-            if arrangement == .centred {
+            if let bookFold {
+                // A reported book fold: the J is on the right segment only. No fold
+                // (the branch below) keeps the current player.
+                openBookJRail(in: size, fold: bookFold, openDuo: openDuo)
+            } else if arrangement == .centred {
                 openCentredBody(in: size, layout: layout, systemBar: systemBar, gap: gap,
                                 trailingInset: trailingInset, railTop: railTop, thumbnail: thumbnail,
                                 showsWash: !openDuo)
@@ -556,6 +562,88 @@ struct FoldedPlayer: View {
         .background {
             FoldDivisionProbe(hinge: $foldHinge, divisions: $foldDivisions)
         }
+    }
+
+    /// Open book: art on the leading page, the J on the right page only. The fold
+    /// band stays empty. Collapse stays outside the rail's VoiceOver container.
+    private func openBookJRail(in size: CGSize, fold: FoldAwareness.Division, openDuo: Bool) -> some View {
+        let tier = JRailLayout.TypeTier(typeSize)
+        let trailing = max(trailingSystemInset, Double(openDuoWindow?.trailingInset ?? 0))
+        let text = JRailLayout.TextReserve(titleLineHeight: Double(jRailTitleLine),
+                                           stationLineHeight: Double(jRailStationLine),
+                                           titleLines: JRailLayout.titleLineLimit(tier),
+                                           stationLines: JRailLayout.stationLineLimit(tier))
+        let placement = JRailLayout.place(
+            JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
+                              safeTop: 0, safeBottom: 0, safeLeading: 0, safeTrailing: 0,
+                              foldMinX: fold.minX, foldMaxX: fold.maxX,
+                              trailingStatusColumn: trailing, cornerRadius: JRailLayout.displayCornerRadius,
+                              joinsStatusCluster: true),
+            text: text)
+        let orb = OnAirOrbPresentation.resolve(content: content, isOnAir: dj.state.isOnAir, pose: .openDuoSpread)
+        return ZStack(alignment: .topLeading) {
+            JRailChrome(placement: placement, title: jRailTitle, station: jRailStation, tier: tier,
+                        showsTransport: content.showsTransport,
+                        transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
+                        pause: { actions.pause() }, cancelStart: { actions.cancelStart() },
+                        resume: { await actions.resume() }, skip: { await actions.skip() },
+                        scrubber: railScrubber)
+            HStack(alignment: .top, spacing: 0) {
+                Group {
+                    if let track = heroTrack {
+                        spreadArtColumn(track: track, leftWidth: fold.minX, height: size.height,
+                                        isOnAir: orb.card == .talking)
+                    }
+                }
+                .frame(width: CGFloat(fold.minX), height: size.height, alignment: .topLeading)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("folded.trackColumn")
+                Color.clear
+                    .frame(width: CGFloat(fold.width), height: size.height)
+                    .accessibilityHidden(true)
+                    .accessibilityIdentifier("folded.fold")
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        if openDuo {
+                            DuoRailNowPlayingButton(station: heading.nowPlaying, action: onCollapseRail)
+                        } else {
+                            DuoRailIconButton(systemImage: "chevron.down", label: "Collapse",
+                                              hint: "Shows the folded player. Music continues.",
+                                              identifier: "folded.collapse", action: onCollapseRail)
+                        }
+                        if let moreMenu {
+                            FoldedMoreMenu(reviewCount: moreMenu.reviewCount,
+                                           onConnections: moreMenu.onConnections,
+                                           closedItems: closedMoreItems)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    FoldedOuterDJLine(dj: dj)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    PlaybackErrorBanner(error: snapshot.error, actions: actions)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 8) {
+                        Button(action: onQueue) {
+                            Image(systemName: "list.bullet")
+                                .font(.title2)
+                                .foregroundStyle(AeroDJPalette.onMediaLight)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(ClosedVerticalRail.queueLabel(snapshot.upNext))
+                        .accessibilityIdentifier("queue.affordance")
+                        DuoSleepTimerButton(pause: { actions.pause() })
+                        DuoLiveDot(state: dj.state)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.leading, CGFloat(JRailLayout.foldClearance))
+                .padding(.top, 8)
+                .padding(.trailing, 8)
+                .frame(width: max(0, size.width - CGFloat(fold.maxX)), alignment: .topLeading)
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 
     /// Portrait and the L1 spread: track column, fold gutter, content column, rail.

@@ -40,9 +40,9 @@ public enum JRailLayout {
     /// 44 pt targets. No device model is consulted.
     public static let displayCornerRadius: Double = 55
 
-    /// Compact width and regular height only. Regular width (iPad, any regular
-    /// window, including the open Duo book) and compact height (landscape iPhone)
-    /// keep the current player.
+    /// Compact width and regular height only. Regular width with no reported fold,
+    /// and compact height (landscape iPhone), keep the current player. A reported
+    /// book fold uses `usesOpenBookRail`, not this size-class gate.
     public enum SizeClass: String, Equatable, Sendable {
         case compact
         case regular
@@ -51,6 +51,25 @@ public enum JRailLayout {
 
     public static func usesRail(horizontal: SizeClass, vertical: SizeClass) -> Bool {
         horizontal == .compact && vertical == .regular
+    }
+
+    /// The open Duo book: true only when `FoldAwareness` reports a book fold
+    /// (a hinge that is not flat or closed, and an active vertical division).
+    /// Regular width with no fold, a fully open hinge, and a landscape phone
+    /// (not the wide Duo placement) stay false. No device or model check.
+    public static func usesOpenBookRail(containerWidth: Double, containerHeight: Double,
+                                        hinge: FoldAwareness.HingeSample?,
+                                        divisions: [FoldAwareness.Division]) -> Bool {
+        bookFold(containerWidth: containerWidth, containerHeight: containerHeight,
+                 hinge: hinge, divisions: divisions) != nil
+    }
+
+    /// The reported book fold, when the J belongs on the right segment.
+    public static func bookFold(containerWidth: Double, containerHeight: Double,
+                                hinge: FoldAwareness.HingeSample?,
+                                divisions: [FoldAwareness.Division]) -> FoldAwareness.Division? {
+        FoldAwareness.bookPoseFold(containerWidth: containerWidth, containerHeight: containerHeight,
+                                   hinge: hinge, divisions: divisions)
     }
 
     /// How the title and the station wrap. Standard type is one line. AX sizes
@@ -89,10 +108,14 @@ public enum JRailLayout {
         /// `statusClearance` so it meets the cluster.
         public var trailingStatusColumn: Double
         public var cornerRadius: Double
+        /// The open book's vertical run ends at the status clearance, under the
+        /// trailing status icons, even when the window has not reported a column width.
+        public var joinsStatusCluster: Bool
 
         public init(width: Double, height: Double, safeTop: Double, safeBottom: Double,
                     safeLeading: Double, safeTrailing: Double, foldMinX: Double?, foldMaxX: Double?,
-                    trailingStatusColumn: Double, cornerRadius: Double) {
+                    trailingStatusColumn: Double, cornerRadius: Double,
+                    joinsStatusCluster: Bool = false) {
             self.width = width
             self.height = height
             self.safeTop = safeTop
@@ -103,6 +126,7 @@ public enum JRailLayout {
             self.foldMaxX = foldMaxX
             self.trailingStatusColumn = trailingStatusColumn
             self.cornerRadius = cornerRadius
+            self.joinsStatusCluster = joinsStatusCluster
         }
     }
 
@@ -270,7 +294,7 @@ public enum JRailLayout {
         let rightX = max(controlSide, width - edgeInset - controlSide / 2)
         let bottomY = max(controlSide, height - max(0, safeBottom) - homeClearance - controlSide / 2)
         let topY: Double
-        if column > 0.5 {
+        if column > 0.5 || frame.joinsStatusCluster {
             topY = min(statusClearance, bottomY - controlSide)
         } else {
             topY = min(max(0, safeTop), bottomY - controlSide)
@@ -314,7 +338,8 @@ public enum JRailLayout {
         let fitted = Frame(width: width, height: height, safeTop: safeTop, safeBottom: safeBottom,
                            safeLeading: safeLeading, safeTrailing: finite(frame.safeTrailing),
                            foldMinX: frame.foldMinX, foldMaxX: foldMax,
-                           trailingStatusColumn: column, cornerRadius: radius)
+                           trailingStatusColumn: column, cornerRadius: radius,
+                           joinsStatusCluster: frame.joinsStatusCluster)
         return Placement(path: path, play: play, skip: skip, title: title, station: station, frame: fitted)
     }
 
