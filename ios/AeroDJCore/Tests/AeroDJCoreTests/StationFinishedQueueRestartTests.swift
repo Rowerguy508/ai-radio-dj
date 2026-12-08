@@ -1,0 +1,144 @@
+import XCTest
+@testable import AeroDJCore
+
+// #454 follow-up (-Echo): after a fast start whose fill a Pause cancelled, the one-song queue ends
+// and a re-tap of the same station must start it again. In the app `music.queue` is never emptied
+// (MusicKitService.swift:289, :852 only assign it), so a finished station is "queued, transport
+// .stopped", not idle, and `CreatedStationStarter` answered `.alreadyPlaying`.
+// Seeds are injected (`.fixed`): no test reads the global random generator.
+
+private actor FinishCatalog: StationSeedCatalog {
+    func coreSongs(for seed: StationSeed, limit: Int) async throws -> [StationCandidate] {
+        [StationCandidate(track: TrackInfo(id: seed.catalogID, title: seed.name, artistName: "\(seed.catalogID)-artist"))]
+    }
+    func relatedSongs(for seed: StationSeed, limit: Int) async throws -> [StationCandidate] { [] }
+    func broadSongs(for seed: StationSeed, limit: Int) async throws -> [StationCandidate] { [] }
+}
+
+/// Holds the full build (2+ picks) until released; the one-seed first-song lookup builds a single
+/// pick and never waits, so "the fast start lands before the full build" is deterministic.
+private actor BuildGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func release() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+}
+
+/// The player as the app behaves: the queue only grows or is replaced; a finished queue stays.
+@MainActor
+private final class FakePlayer {
+    var queue: [String] = []
+    var transport: TransportState = .stopped
+    var ownsQueue = false
+    var epoch = 0
+    func start(_ songs: [String]) {
+        queue = songs; ownsQueue = true; transport = .playing; epoch += 1
+    }
+    func append(_ first: String, _ songs: [String]) -> Bool {
+        guard queue.first == first else { return false }
+        let fresh = songs.filter { !queue.contains($0) }
+        guard !fresh.isEmpty else { return false }
+        queue += fresh
+        return true
+    }
+}
+
+@MainActor
+final class StationFinishedQueueRestartTests: XCTestCase {
+    private let recipe = UUID(uuidString: "0A1B2C3D-4E5F-4061-8273-9A0B1C2D3E4F")!
+
+    private var config: StationConfiguration {
+        var config = StationConfiguration.default
+        config.seeds = ["s1", "s2", "s3", "s4"].map { StationSeed(kind: .song, catalogID: $0, name: $0) }
+        config.reach = .only
+        return config.validated()
+    }
+
+    private struct Rig {
+        let feed: StationQueueFeed<String>
+        let starter: CreatedStationStarter<String>
+        let player: FakePlayer
+        let gate: BuildGate
+    }
+
+    private func rig() -> Rig {
+        let gate = BuildGate()
+        let feed = StationQueueFeed<String>(
+            resolver: CatalogStationSeedResolver(catalog: FinishCatalog()),
+            materialize: { picks in
+                if picks.count >= 2 { await gate.wait() }
+                return picks.map(\.id)
+            },
+            options: .init(limit: 12, seedSource: .fixed(7)),
+            day: { 42 })
+        let starter = CreatedStationStarter(feed: feed, readyTimeout: .seconds(5),
+                                            pollInterval: .milliseconds(1), fillTimeout: .seconds(30),
+                                            introDelay: .seconds(1), sleep: { _ in await Task.yield() })
+        return Rig(feed: feed, starter: starter, player: FakePlayer(), gate: gate)
+    }
+
+    @discardableResult
+    private func tap(_ r: Rig) async -> CreatedStationOpenOutcome {
+        let config = self.config
+        let recipe = self.recipe
+        return await r.starter.open(
+            .userTap, recipeID: recipe, liveRecipeID: { recipe },
+            authorize: {}, apply: { true },
+            active: { config },
+            nothingQueued: { r.player.queue.isEmpty && r.player.transport != .playing },
+            playingStation: { r.player.ownsQueue ? r.feed.playingKey : nil },
+            queueEpoch: { r.player.epoch },
+            transport: { r.player.transport },
+            resume: { r.player.transport = .playing },
+            start: { songs in r.player.start(songs); r.feed.handOffFinished(.started) },
+            append: { first, songs in r.player.append(first, songs) })
+    }
+
+    private func waitUntilStaged(_ r: Rig) async {
+        for _ in 0..<5_000 where r.feed.stagedKey == nil { await Task.yield() }
+    }
+
+    /// The app's pause path: `onUserPaused` -> `cancelCreatedStationStart()` -> `cancelPending()`.
+    private func pauseThenFinish(_ r: Rig) async {
+        r.player.transport = .paused
+        r.starter.cancelPending()
+        await r.gate.release()
+        await waitUntilStaged(r)
+        r.player.transport = .stopped
+    }
+
+    func testARetapAfterTheOneSongQueueFinishedStartsTheStationAgain() async throws {
+        let r = rig()
+        let first = await tap(r)
+        guard case .started(let songs, _) = first else { return XCTFail("\(first)") }
+        XCTAssertEqual(songs, 1, "the fast start plays one song while the full build is held")
+        await pauseThenFinish(r)
+        XCTAssertEqual(r.player.queue.count, 1, "precondition: the pause left a one-song queue")
+        XCTAssertNotNil(r.feed.stagedKey, "precondition: the full queue is built and waiting")
+
+        let again = await tap(r)
+
+        XCTAssertNotEqual(again, .alreadyPlaying, "a finished station is not 'already playing'")
+        guard case .started = again else { return XCTFail("expected a start, got \(again)") }
+        XCTAssertGreaterThan(r.player.queue.count, 1, "the station plays on instead of staying silent")
+    }
+
+    func testRetappingAPlayingOrPausedStationIsStillANoOpOrAResume() async throws {
+        let r = rig()
+        await r.gate.release()
+        await tap(r)
+        r.player.transport = .playing
+        let playing = await tap(r)
+        XCTAssertEqual(playing, .alreadyPlaying)
+        r.player.transport = .paused
+        let paused = await tap(r)
+        XCTAssertEqual(paused, .resumed)
+    }
+}
