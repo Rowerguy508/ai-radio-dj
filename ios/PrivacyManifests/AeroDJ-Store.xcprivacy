@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Store privacy manifest for AeroDJ.app. App Store builds (Release with none of
+  the AERODJ_TESTER_VOICE, AERODJ_OWNER_AB or AERODJ_P0_DIAG compilation conditions)
+  ship this file, which matches a "Data Not Collected" label: tracking is off,
+  tracking domains are empty, and collected data types are empty. Tester and
+  owner builds keep ios/AeroDJ/PrivacyInfo.xcprivacy.
+
+  This file lives in ios/PrivacyManifests, outside every target source root, so
+  the resources phase does not bundle it on its own. scripts/select-privacy-manifest.sh
+  copies it over the bundled PrivacyInfo.xcprivacy only for that plain Release
+  build, and otherwise leaves the tester manifest in place.
+
+  Required-reason APIs are the ones the app target declares: UserDefaults
+  CA92.1 and 1C8F.1, file timestamps C617.1, system boot time 35F9.1.
+-->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+				<string>1C8F.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>C617.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

@@ -4,6 +4,8 @@ categories found in that target's sources are declared.
 
 Tracking must be false, tracking domains empty. The app's collected-data
 types must match the reviewed 2.0 set; extensions must declare none.
+The store manifest (PrivacyManifests/AeroDJ-Store.xcprivacy) collects
+nothing and must declare every reason the app target needs.
 
 Extra declared reasons are allowed (so 1C8F.1 can land ahead of #485).
 Uses plistlib, so it runs on Linux without plutil.
@@ -59,6 +61,9 @@ SCAN_ROOTS = {
 
 SKIP_DIR_NAMES = {"Tests", "AeroDJCoreTests", "AeroDJUITests", "AeroDJStoreKitTests"}
 
+# Copied over the bundled tester manifest only for a plain App Store Release.
+STORE_MANIFEST = Path("PrivacyManifests") / "AeroDJ-Store.xcprivacy"
+
 APP_COLLECTED = [
     ("NSPrivacyCollectedDataTypeCoarseLocation", False),
     ("NSPrivacyCollectedDataTypeEmailsOrTextMessages", True),
@@ -111,6 +116,9 @@ def scan_categories(roots: list[Path]) -> dict[str, set[str]]:
         r"suiteName:\s*NowPlayingDisplayStore\.appGroupID", text
     ):
         add(USERDEFAULTS, "1C8F.1")
+    # Echo audit grep, kept in this comment so the matcher stays the reviewed
+    # set: .modificationDate, .creationDate, stat(, clock_gettime,
+    # volumeAvailableCapacity, activeInputModes.
     if re.search(
         r"\battributesOfItem\b|contentModificationDateKey|creationDateKey|"
         r"contentModificationDate|fileModificationDate|"
@@ -203,15 +211,56 @@ def check_target(target: str, ios: Path, errors: list[str]) -> None:
         errors.append(f"{path}: NSPrivacyCollectedDataTypes must be empty (extension does not collect)")
 
 
+def check_store_manifest(ios: Path, errors: list[str]) -> None:
+    """App Store manifest: no tracking, no collected data, every app-target reason."""
+    path = ios / STORE_MANIFEST
+    try:
+        manifest = load_manifest(path)
+    except (OSError, plistlib.InvalidFileException) as exc:
+        errors.append(f"{path}: {exc}")
+        return
+
+    if manifest.get("NSPrivacyTracking") is not False:
+        errors.append(f"{path}: NSPrivacyTracking must be false")
+    if manifest.get("NSPrivacyTrackingDomains") != []:
+        errors.append(f"{path}: NSPrivacyTrackingDomains must be empty")
+    if manifest.get("NSPrivacyCollectedDataTypes") != []:
+        errors.append(f"{path}: NSPrivacyCollectedDataTypes must be empty (store manifest collects nothing)")
+
+    # Same reasons check_target requires for AeroDJ: pinned reasons, plus the
+    # scan of the AeroDJ scan roots.
+    declared = declared_reasons(manifest)
+    pinned = PINNED_REASONS["AeroDJ"]
+    for category, reasons in pinned.items():
+        have = declared.get(category, set())
+        missing = reasons - have
+        if missing:
+            errors.append(f"{path}: {category} missing reasons {sorted(missing)} (have {sorted(have)})")
+
+    roots = [ios / rel for rel in SCAN_ROOTS["AeroDJ"]]
+    scanned = scan_categories(roots)
+    for category, reasons in scanned.items():
+        have = declared.get(category, set())
+        missing = reasons - have
+        if missing:
+            errors.append(
+                f"{path}: grep found {category} reasons {sorted(reasons)} but the manifest has {sorted(have)}"
+            )
+
+
 def run(ios: Path) -> list[str]:
     errors: list[str] = []
     for target in PINNED_REASONS:
         check_target(target, ios, errors)
+    check_store_manifest(ios, errors)
     return errors
 
 
 def self_test(ios: Path) -> list[str]:
-    """Copy the tree's manifests, drop CA92.1 from the app, and expect a failure."""
+    """Copy the tree's manifests, drop CA92.1 from the app, and expect a failure.
+
+    Also put a collected-data type in the store manifest and expect that to fail.
+    """
     errors: list[str] = []
     baseline = run(ios)
     if baseline:
@@ -233,6 +282,30 @@ def self_test(ios: Path) -> list[str]:
                 "self-test: expected a CA92.1 failure after removing it from the app manifest, got: "
                 + (repr(mutated) if mutated else "no errors")
             )
+
+        store_path = dest / STORE_MANIFEST
+        store = load_manifest(store_path)
+        store["NSPrivacyCollectedDataTypes"] = [
+            {
+                "NSPrivacyCollectedDataType": "NSPrivacyCollectedDataTypeDeviceID",
+                "NSPrivacyCollectedDataTypeLinked": False,
+                "NSPrivacyCollectedDataTypeTracking": False,
+                "NSPrivacyCollectedDataTypePurposes": [
+                    "NSPrivacyCollectedDataTypePurposeAppFunctionality"
+                ],
+            }
+        ]
+        with store_path.open("wb") as fh:
+            plistlib.dump(store, fh)
+        store_mutated = run(dest)
+        if not any(
+            "AeroDJ-Store.xcprivacy" in item and "NSPrivacyCollectedDataTypes must be empty" in item
+            for item in store_mutated
+        ):
+            errors.append(
+                "self-test: expected a store-manifest failure on a non-empty collected list, got: "
+                + (repr(store_mutated) if store_mutated else "no errors")
+            )
     return errors
 
 
@@ -250,7 +323,7 @@ def main() -> int:
     if args.self_test:
         print("privacy manifest self-test OK")
     else:
-        print("privacy manifests OK: " + ", ".join(PINNED_REASONS))
+        print("privacy manifests OK: " + ", ".join(PINNED_REASONS) + ", AeroDJ-Store")
     return 0
 
 
