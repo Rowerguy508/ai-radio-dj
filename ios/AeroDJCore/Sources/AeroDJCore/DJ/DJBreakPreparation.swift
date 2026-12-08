@@ -886,16 +886,17 @@ public actor DJBreakPreparer {
         }
     }
 
-    /// Cloud-voice consent was withdrawn (declined, or the Cloud voice toggle turned off): every
-    /// prepared break with a clip rendered in a cloud voice is dropped as `.paidVoiceRevoked`,
-    /// so its audio is never played (Echo's N2 on #395). On-device breaks are kept. A break still
-    /// rendering is left to finish: its remaining cues go on-device (the tester route's token
-    /// source refuses without consent), and the take re-checks it, so if any of its clips came
-    /// from a cloud voice it is dropped then. Returns the dropped boundaries. Does nothing while
-    /// consent is granted, or without a consent check. Pair with `VoiceRenderer.purgeCloudClips()`. -Nova
+    /// Cloud-voice consent was withdrawn (declined, or the Cloud voice toggle turned off), or the
+    /// stored 18+ answer is no longer a yes: every prepared break with a clip rendered in a cloud
+    /// voice is dropped as `.paidVoiceRevoked`, so its audio is never played (Echo's N2 on #395,
+    /// #719). On-device breaks are kept. A break still rendering is left to finish. The take
+    /// re-checks consent only (`cloudVoiceWithdrawn`); a cleared age is seen here, which
+    /// `DJBreakSession.paidVoiceAccessChanged` calls. Returns the dropped boundaries. Does nothing
+    /// while consent is granted and the age answer, when one is wired, is a yes.
+    /// Pair with `VoiceRenderer.purgeCloudClips()`. -Nova
     @discardableResult
     public func dropCloudVoiceBreaks() -> [Int] {
-        guard cloudVoiceWithdrawn else { return [] }
+        guard cloudVoiceWithdrawn || storedAgeDeniesCloud else { return [] }
         let dropped = results.compactMap { k, outcome -> Int? in
             guard case .ready(let prepared) = outcome, usesCloudVoice(prepared) else { return nil }
             return k
@@ -935,7 +936,15 @@ public actor DJBreakPreparer {
 
     /// True when there is a consent check and it reads "not granted" now.
     /// The closure may also include the 18+ answer (#267): unanswered or no is a withdrawal.
+    /// The take uses this. A separate age store is not read here.
     private var cloudVoiceWithdrawn: Bool { cloudVoiceConsent.map { !$0() } ?? false }
+
+    /// The wired 18+ store has no yes. Nil age is not a denial here: non-cloud builds pass no
+    /// store, and a cloud preparer with a nil age already prepares on-device.
+    private var storedAgeDeniesCloud: Bool {
+        guard let paidVoiceAge else { return false }
+        return !PaidVoiceAgeGate.allowsCloudVoice(paidVoiceAge)
+    }
 
     /// Whether any clip of `prepared` came from a route of this renderer that is not local and
     /// free (a cloud or paid voice). A cache hit carries the provider that rendered it, so cached

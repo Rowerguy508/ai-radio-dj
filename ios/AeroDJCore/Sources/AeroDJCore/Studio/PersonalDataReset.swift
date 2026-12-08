@@ -33,9 +33,12 @@ public enum PersonalDataReset {
     public static let accessibilityIdentifier = "settings.deleteMyDJData"
 
     /// The row's action, after the listener confirms. The purge-all runs, then the stored 18+
-    /// answer is cleared. Callers pass the store (tests: in-memory; the app: `PaidVoiceAgeStore.live`).
-    public static func run(_ purger: any PersonalNarrationResetting, age: PaidVoiceAgeStore) async {
+    /// answer is cleared, then `onAgeCleared` runs. The app passes `DJBreakSession.paidVoiceAccessChanged`
+    /// so a cloud break prepared before the reset is dropped. Tests pass an in-memory age store.
+    public static func run(_ purger: any PersonalNarrationResetting, age: PaidVoiceAgeStore,
+                           onAgeCleared: @Sendable () async -> Void = {}) async {
         await purger.purgeAllPersonalNarration()
         age.clear()
+        await onAgeCleared()
     }
 }
