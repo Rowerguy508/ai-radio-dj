@@ -55,13 +55,32 @@
 # KILL after a short bound, and the run fails closed (an ::error:: line;
 # an already-nonzero status is kept; a green 0 becomes 1). A dummy reader
 # is opened on the log fifo so a writer cannot block forever in open().
-# The command runs in its own process group (perl setpgid/setpgrp, then
-# exec, so cmd_pid stays the command). When the copier is gone or a
-# recovery ends, that group is signalled even if the leader has already
-# died: a non-writing member such as `sleep 300 &` is reparented, pkill -P
-# cannot see it, and it keeps the log fifo open. The kill never targets
-# pgid 0 or the watchdog's own group. bash 3.2 may have no job control,
-# so this does not use set -m.
+# After both have been reaped, any copier wait status other than 0 or 127
+# is also a lost log (same ::error::, same keep-nonzero rule). 0 is a
+# clean EOF after a natural command exit. 127 is bash's wait status for a
+# pid that is no longer a child: the copier was already reaped after that
+# clean EOF, so a second wait returns 127. That is not a judgment that a
+# missing copier binary is acceptable (perl not found also exits 127, but
+# this path starts the copier first and records log_pid; a missing perl
+# would fail the job in other ways). Treating 127 as lost would turn a
+# healthy run red if wait raced with an earlier reap. Status 1-126 (the
+# copier failed, including this script's own `open ... or exit 1`) and
+# status over 128 (signalled) fail closed. Sentinel's #752 nit on 3199f5c7.
+# DUO_LAUNCH_COPIER_EXIT (unset in production) makes the copier exit with
+# that status after stdin EOF.
+#
+# The command is started in its own process group (perl POSIX::setpgid /
+# setpgrp, then exec, so cmd_pid stays the command and the group id is
+# that pid). Lost-copier, fail-fast, and INT/TERM signal that group with
+# killpg: TERM, then KILL after KILL_WAIT while a member is still live.
+# Not cmd_pid and `pkill -P` (direct children only). After the leader dies
+# (SIGPIPE, or `sleep 300 & exec yes`), a non-writing member is reparented
+# and `pkill -P` cannot see it; it keeps the log fifo open. The group is
+# signalled even then, including when cmd_alive is already false (#758).
+# The kill never targets pgid 0 or the watchdog's own group. A process
+# that calls setpgrp/setsid itself can leave the group; xctest does not.
+# bash 3.2 may have no job control, so this does not use `set -m`.
+# setpgrp failure exits 255 before exec. Nova's #752 nit on 3199f5c7.
 #
 #   ui-launch-watchdog.sh --udid UDID [--state-file FILE] -- command...
 #
@@ -78,6 +97,9 @@
 # Test hooks (unset in production; not in ios.yml):
 #   DUO_LAUNCH_GRACE_SKIP_FILE      written when fail-fast is skipped because the command already exited
 #   DUO_LAUNCH_KILL_COPIER_SECONDS  kill the log copier after this many seconds
+#   DUO_LAUNCH_COPIER_EXIT          after stdin EOF, the log copier exits with
+#                                   this 0-255 status (lost-log tests). Unset
+#                                   in production; not in ios.yml.
 #   DUO_LAUNCH_CLOCK_JUMP_SECONDS   add this many seconds to now() after killed_at is recorded
 #   DUO_LAUNCH_FAKE_CLOCK           test-only file of the integer clock. Unset in production,
 #                                   which keeps date +%s and real sleeps. When set, each poll
@@ -258,7 +280,7 @@ wait_kill() {
 # gone, or ps could not see it) is not alive either: a missing state used to
 # fall through to "alive" and the same 124.
 cmd_alive() {
-  local st
+  local st rc
   [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
   # ps on a booted Duo runner is seconds per call. Polling it on every fake-clock
   # tick made healthy and quiet take ~100s each (job 146539351353) and the
@@ -267,7 +289,19 @@ cmd_alive() {
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     return 0
   fi
-  st=$(ps -o state= -p "$cmd_pid" 2>/dev/null) || return 1
+  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
+  rc=$?
+  # kill -0 already succeeded. A ps we killed ourselves (alarm, exit > 128)
+  # did not answer; the command is not dead. Treating that as dead made
+  # stop_command_tree send TERM and the Duo step exit 143 before xcodebuild
+  # printed (job 147067352686). A finished ps with an empty state is still
+  # "gone" (the 124 bug).
+  if (( rc > 128 )); then
+    return 0
+  fi
+  if (( rc != 0 )); then
+    return 1
+  fi
   # Empty or whitespace-only: process is already gone. Do not treat that as alive.
   case $st in
     *[![:space:]]*) ;;
@@ -287,7 +321,7 @@ cmd_alive_real() {
     cmd_alive
     return $?
   fi
-  st=$(ps -o state= -p "$cmd_pid" 2>/dev/null || true)
+  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null || true)
   case $st in
     *Z*) return 1 ;;
     *[![:space:]]*) return 0 ;;
@@ -295,10 +329,40 @@ cmd_alive_real() {
   esac
 }
 
-# True when pgid still has a member that is not a zombie.
+# ps on a Duo Mac can sit for minutes inside a wedged simulator process
+# (job 146812023333: CASE healthy, then the 5 minute step timeout, awk
+# still alive). The child is killed from the parent: alarm-then-exec is
+# not enough, because a shell ps wrapper (and some execs) clear the alarm.
+# alarm 0 runs as soon as waitpid returns, so a ps that beat the alarm
+# cannot still fire and signal a pid that has already been reused.
+ps_bounded() {
+  # The child is its own process group so a wedged ps, and anything it
+  # forks, dies with it. kill of the pid alone leaves a grandchild
+  # (a shell wrapper's sleep) and a command substitution waits it out.
+  perl -e '
+    my $pid = fork();
+    exit 127 unless defined $pid;
+    if ($pid == 0) { setpgrp(0, 0); exec @ARGV; exit 127; }
+    $SIG{ALRM} = sub { kill 9, -$pid; kill 9, $pid; exit 142; };
+    alarm 2;
+    waitpid($pid, 0);
+    alarm 0;
+    my $st = $?;
+    if ($st & 127) { exit 142; }
+    exit($st >> 8);
+  ' ps "$@"
+}
+
+# True when pgid still has a member that is not a zombie. A ps that does
+# not return is treated as live so the caller still sends KILL.
 group_has_live() {
-  local g=$1
-  ps -axo state=,pgid= 2>/dev/null | awk -v g="$g" '$2==g && $1 !~ /Z/ { found=1 } END { exit found ? 0 : 1 }'
+  local g=$1 raw rc
+  raw=$(ps_bounded -axo state=,pgid= 2>/dev/null)
+  rc=$?
+  if (( rc > 128 )); then
+    return 0
+  fi
+  printf '%s\n' "$raw" | awk -v g="$g" '$2==g && $1 !~ /Z/ { found=1 } END { exit found ? 0 : 1 }'
 }
 
 # TERM, then KILL after KILL_WAIT, every live member of the command's group.
@@ -308,25 +372,28 @@ group_has_live() {
 stop_command_tree() {
   local pgid self_pgid
   [[ -n $cmd_pid ]] || return 0
-  self_pgid=$(ps -o pgid= -p $$ 2>/dev/null | awk '{print $1; exit}')
-  pgid=$(ps -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
+  # getpgrp, not ps. A timed-out ps used to leave the shell group empty,
+  # and stop then ran `kill -TERM -- -$pgid` on the command pid fallback
+  # or on a pgid ps did return. When that pgid is the step shell's group,
+  # macOS kills the runner and the step exits 143.
+  self_pgid=$(perl -e 'print getpgrp')
+  pgid=$(ps_bounded -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
   # setpgid(0,0) makes the group id the command's pid. After the leader
   # exits, ps has no row, but leftover members still use that pgid.
   if [[ -z $pgid ]]; then
     pgid=$cmd_pid
   fi
-  case $pgid in
-    ''|0|"$self_pgid")
+  # pgid 0 is every process in the session. Our own group is the step shell.
+  if [[ -z $self_pgid || $pgid == "0" || $pgid == "$self_pgid" ]]; then
+    if cmd_alive; then
+      kill -TERM "$cmd_pid" 2>/dev/null || true
+      wait_kill
       if cmd_alive; then
-        kill -TERM "$cmd_pid" 2>/dev/null || true
-        wait_kill
-        if cmd_alive; then
-          kill -KILL "$cmd_pid" 2>/dev/null || true
-        fi
+        kill -KILL "$cmd_pid" 2>/dev/null || true
       fi
-      return 0
-      ;;
-  esac
+    fi
+    return 0
+  fi
   kill -TERM -- "-$pgid" 2>/dev/null || true
   if group_has_live "$pgid"; then
     wait_kill
@@ -560,8 +627,9 @@ monitor() {
 # may fully buffer when stdout is a pipe (the tests' command substitution,
 # or a piped CI log), so last_step would still show Launch after a recovered
 # command had already printed Tear Down and exited 65. A named pipe also
-# makes cmd_pid the command itself under bash 3.2, not a process-substitution
-# wrapper. Open the reader first so the command's open-for-write does not hang.
+# makes the command's pid (after the setpgrp exec) the process that opened
+# the fifo, not a process-substitution wrapper, under bash 3.2. Open the
+# reader first so the command's open-for-write does not hang.
 mkfifo "$work/out"
 # The subshell is what blocks in open(fifo). Doing that open in the parent
 # (macOS bash 3.2 applies a background redirection before fork) never reaches
@@ -575,6 +643,11 @@ mkfifo "$work/out"
     select $f; $| = 1;
     select STDOUT; $| = 1;
     while (<STDIN>) { print $f $_; print STDOUT $_; }
+    my $e = $ENV{DUO_LAUNCH_COPIER_EXIT};
+    if (defined $e && $e =~ /^[0-9]+$/ && $e <= 255) {
+      exit int($e);
+    }
+    exit 0;
   ' "$wlog" < "$work/out"
 ) &
 log_pid=$!
@@ -705,15 +778,18 @@ fi
 if [[ -e "$work/failfast_stopped" ]] && (( status > 128 || status == 0 )); then
   exit "$FAILFAST_STATUS"
 fi
-# Only the log_lost marker means we stopped a still-running command
-# because the copier died. A nonzero wait on the copier alone can be
-# 127 (already reaped after a natural EOF) and must not turn a green
-# run red. Keep an already-nonzero status; a green 0 becomes 1.
+# Fail closed on a lost log. Keep an already-nonzero command status;
+# a green 0 becomes 1.
 # log_lost: we killed a still-running command after the copier died.
-# copier_killed / wait status > 128: the copier was signalled (the test
-# hook, or an unexpected kill). 127 means already reaped after a clean
-# EOF and is not treated as lost.
-if [[ -e $work/log_lost || -e $work/copier_killed || $log_status -gt 128 ]]; then
+# copier_killed: the test hook signalled the copier.
+# Any wait status other than 0 or 127: the copier failed or was signalled.
+# 0 is a clean EOF. 127 is bash wait on an already-reaped child (see header).
+copier_lost=
+case $log_status in
+  0|127) ;;
+  *) copier_lost=1 ;;
+esac
+if [[ -e $work/log_lost || -e $work/copier_killed || -n $copier_lost ]]; then
   echo "::error::ui-launch-watchdog: command log was lost"
   if [[ $status -eq 0 ]]; then
     status=1

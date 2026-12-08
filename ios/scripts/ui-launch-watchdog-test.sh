@@ -26,6 +26,9 @@ fail() {
   dump_captured lost "${lost:-}"
   dump_captured cop0 "${cop0:-}"
   dump_captured inf "${inf:-}"
+  dump_captured c65 "${c65:-}"
+  dump_captured gccop "${gccop:-}"
+  dump_captured gcff "${gcff:-}"
   dump_captured nest "${nest:-}"
   exit 1
 }
@@ -90,6 +93,20 @@ cat > "$tmp/bin/simctl" << EOF2
 exec "$tmp/fake-simctl" "\$@"
 EOF2
 chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
+# ps -ax from stop_command_tree must not be unbounded. A wrapper that
+# sleeps on -ax stands in for a wedged macOS ps (job 146812023333).
+real_ps=$(command -v ps)
+cat > "$tmp/bin/ps" << EOF
+#!/usr/bin/env bash
+if [[ -n \${DUO_LAUNCH_PS_SLOW:-} ]]; then
+  sleep 2.2
+fi
+if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} ]] && [[ \$* == *ax* ]]; then
+  sleep 120
+fi
+exec $real_ps "\$@"
+EOF
+chmod +x "$tmp/bin/ps"
 export PATH="$tmp/bin:$PATH"
 # Cap on fake-clock ticks a command will ack while staying in Launch.
 # Fail-fast is a handful of ticks; this only stops a leaked child.
@@ -306,6 +323,8 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
     DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
     DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+    DUO_LAUNCH_COPIER_EXIT="${DUO_LAUNCH_COPIER_EXIT:-}" \
+    DUO_LAUNCH_PS_BLOCK="${DUO_LAUNCH_PS_BLOCK:-}" \
     DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
     DUO_LAUNCH_FAKE_CLOCK_ACK="${DUO_LAUNCH_FAKE_CLOCK_ACK:-}" \
     FAKE_AFTER_KILL_SLEEP="${FAKE_AFTER_KILL_SLEEP:-}" \
@@ -322,11 +341,55 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
 }
 
 # 1. Healthy run: output passes through, status 0, the simulator is never touched.
+healthy_t0=$SECONDS
 run_wd healthy
+healthy_elapsed=$((SECONDS - healthy_t0))
 [[ $code -eq 0 ]] || fail "healthy run exited $code"
 [[ $out == *"passed (1.700 seconds)"* ]] || fail "healthy output not passed through: $out"
 [[ ! -s $tmp/sim ]] || fail "healthy run touched the simulator: $(cat "$tmp/sim")"
 [[ $out != *WATCHDOG* ]] || fail "healthy run printed a watchdog line"
+
+# stop_command_tree scans the process group with ps -ax after a normal exit.
+# A ps that does not return must not hold the step (Duo job 146812023333:
+# CASE healthy, then the 5 minute step timeout, awk still alive).
+# The stub sleeps 120s. On hosted macOS a plain healthy already took 48s
+# (job 146878436715) and the bounded blocking run took 22s, so an absolute
+# 8s cap fails a pass. Unbounded, this case waits out the 120s sleep and
+# lands well above the plain healthy just measured. A 40s margin covers
+# the 2s bound (parent and monitor) and stays under that sleep.
+DUO_LAUNCH_PS_BLOCK=1
+export DUO_LAUNCH_PS_BLOCK
+psblock_t0=$SECONDS
+run_wd healthy
+psblock_elapsed=$((SECONDS - psblock_t0))
+unset DUO_LAUNCH_PS_BLOCK
+[[ $psblock_elapsed -lt $((healthy_elapsed + 40)) ]] \
+  || fail "ps -ax block held healthy for ${psblock_elapsed}s, plain healthy was ${healthy_elapsed}s"
+[[ $code -eq 0 ]] || fail "ps -ax block healthy exited $code, want 0"
+[[ $out == *"passed (1.700 seconds)"* ]] || fail "ps -ax block swallowed healthy output"
+
+# A ps that loses the 2s race is not a dead command. cmd_alive used to
+# treat that alarm as "gone", stop_command_tree sent TERM, and the step
+# exited 143 before xcodebuild printed (job 147067352686). No fake clock:
+# that is the production poll. The pre-fix script exits 143 here.
+printf 'CASE ps-slow\n' >&2
+pslow_t0=$SECONDS
+set +e
+env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_SLOW=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 >/dev/null
+pslow_code=$?
+set -e
+printf 'CASE ps-slow done %ss exit %s\n' "$((SECONDS - pslow_t0))" "$pslow_code" >&2
+[[ $pslow_code -eq 0 ]] || fail "slow ps exited $pslow_code, want 0 (143 means the command was TERMed)"
 
 # 2. A quiet automation-session / idle wait longer than the bound is not a hang (last step is not Launch).
 run_wd quiet
@@ -741,16 +804,67 @@ printf 'CASE infinite-writer done %ss exit %s\n' "$((SECONDS - inf_t0))" "$inf_c
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 [[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 
+# Copier wait status after a natural command exit (Sentinel nit on #752
+# at 3199f5c7). 1 and 126 must fail closed even when the command already
+# exited 0. 0 (clean EOF) and 127 (bash wait on an already-reaped copier)
+# must stay passing. The hook makes the copier exit only after stdin EOF,
+# so this is "just as the command exits", not a mid-run kill.
+assert_copier_exit() {
+  local st=$1 want=$2
+  DUO_LAUNCH_COPIER_EXIT="$st"
+  export DUO_LAUNCH_COPIER_EXIT
+  run_wd healthy
+  unset DUO_LAUNCH_COPIER_EXIT
+  if [[ $want = fail ]]; then
+    [[ $code -ne 0 ]] || fail "copier exit $st + command 0 exited $code, want non-zero"
+    [[ $out == *'::error::ui-launch-watchdog: command log was lost'* ]] \
+      || fail "copier exit $st + command 0 printed no ::error::"
+  else
+    [[ $code -eq 0 ]] || fail "copier exit $st + command 0 exited $code, want 0"
+    [[ $out != *'::error::ui-launch-watchdog: command log was lost'* ]] \
+      || fail "copier exit $st + command 0 printed ::error::"
+    [[ $out == *"passed (1.700 seconds)"* ]] \
+      || fail "copier exit $st swallowed healthy output"
+  fi
+}
+assert_copier_exit 1 fail
+assert_copier_exit 126 fail
+assert_copier_exit 0 pass
+assert_copier_exit 127 pass
+
+# Already-nonzero command status is kept when the copier fails.
+set +e
+c65=$(env PATH="$PATH" DUO_LAUNCH_COPIER_EXIT=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'echo keep-65; exit 65')
+c65_code=$?
+set -e
+[[ $c65_code -eq 65 ]] || fail "copier exit 1 + command 65 exited $c65_code, want 65"
+[[ $c65 == *'::error::ui-launch-watchdog: command log was lost'* ]] \
+  || fail "copier exit 1 + command 65 printed no ::error::"
+[[ $c65 == *keep-65* ]] || fail "copier exit 1 + command 65 swallowed output"
+
 # A non-writing member of the command group must not survive the leader.
-# `sleep 300 & exec yes`: yes is the leader (SIGPIPE or the group kill),
-# sleep is reparented once the leader is gone, and pkill -P cannot see it.
-# It holds the log fifo unless stop_command_tree runs when cmd_alive is
-# already false (copier gone, or recovery already ended).
+# `sleep 300 & exec yes` (#758): yes is the leader (SIGPIPE or the group
+# kill), sleep is reparented once the leader is gone, and pkill -P cannot
+# see it. It holds the log fifo unless stop_command_tree runs when
+# cmd_alive is already false (copier gone, or recovery already ended).
 sleep_pidfile=$tmp/sleep300.pid
 rm -f "$sleep_pidfile"
 require_fake_clock
 printf 'CASE nested-sleep\n' >&2
 nest_t0=$SECONDS
+# shellcheck disable=SC2016 # $1 is the inner sh -c parameter
+nest_sh='sleep 300 & echo $! > "$1"; exec yes'
 set +e
 nest=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
@@ -763,7 +877,7 @@ nest=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
   DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
   DUO_LAUNCH_FAKE_CLOCK_ACK= \
-  "$WATCHDOG" --udid FAKE-UDID -- sh -c 'sleep 300 & echo $! > "$1"; exec yes' sh "$sleep_pidfile")
+  "$WATCHDOG" --udid FAKE-UDID -- sh -c "$nest_sh" sh "$sleep_pidfile")
 nest_code=$?
 set -e
 printf 'CASE nested-sleep done %ss exit %s\n' "$((SECONDS - nest_t0))" "$nest_code" >&2
@@ -782,6 +896,168 @@ if kill -0 "$nest_pid" 2>/dev/null; then
 fi
 [[ $nest_code -ne 0 ]] || fail "non-writing group member run exited 0, want non-zero"
 [[ $nest == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "non-writing group member printed no ::error::"
+
+# A leftover grandchild (e.g. xctest) that ignores TERM and keeps writing
+# must not survive copier-death or fail-fast (Nova's #752 nit on 3199f5c7).
+# `pkill -P` would miss it once it is reparented; the process-group kill
+# must still reap it so it cannot hold the log fifo open.
+pid_gone() {
+  local pid=$1
+  [[ -n $pid ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 0
+  case $(ps -o state= -p "$pid" 2>/dev/null) in
+    *Z*) return 0 ;;
+  esac
+  return 1
+}
+reap_gc() {
+  local pid=$1
+  [[ -n $pid ]] || return 0
+  pid_gone "$pid" && return 0
+  kill -KILL "$pid" 2>/dev/null || true
+}
+assert_gc_gone() {
+  local label=$1 pid=$2
+  if [[ -z $pid ]]; then
+    fail "$label: grandchild pid file was empty (grandchild never started)"
+  fi
+  if ! pid_gone "$pid"; then
+    reap_gc "$pid"
+    fail "$label: grandchild $pid still running after the watchdog returned"
+  fi
+}
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+cleanup_leftovers() {
+  local f
+  for f in "$tmp/gc-cop.pid" "$tmp/gc-ff.pid"; do
+    if [[ -s $f ]]; then
+      kill -KILL "$(tr -d " \n" < "$f")" 2>/dev/null || true
+    fi
+  done
+  if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then
+    kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup_leftovers EXIT
+
+cat > "$tmp/gc-writer.sh" << 'EOF'
+#!/usr/bin/env bash
+set -u
+gcfile=$1
+mode=${2:-write}
+# Mid-process forks the grandchild and exits, so the grandchild is
+# reparented (ppid is not the command) but stays in the command's
+# process group. It ignores TERM and keeps writing to stdout.
+perl -e '
+  my $pidfile = $ARGV[0];
+  defined(my $mid = fork) or exit 1;
+  if ($mid == 0) {
+    defined(my $gc = fork) or exit 1;
+    if ($gc == 0) {
+      $SIG{TERM} = "IGNORE";
+      if (open my $f, ">", $pidfile) { print $f "$$\n"; close $f; }
+      select STDOUT; $| = 1;
+      while (1) { print "grandchild-write\n"; select(undef, undef, undef, 0.05); }
+    }
+    exit 0;
+  }
+  waitpid $mid, 0;
+' "$gcfile"
+# Do not enter the parent loop until the grandchild is up, so the
+# watchdog cannot finish before the pid file exists.
+i=0
+while [[ ! -s $gcfile && $i -lt 100 ]]; do
+  sleep 0.02
+  i=$((i + 1))
+done
+[[ -s $gcfile ]] || exit 2
+if [[ $mode == stuck ]]; then
+  echo "Test Case '-[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement]' started."
+  echo "    t =     0.19s     Launch com.aerodj.app"
+  while :; do sleep 0.1; done
+else
+  while :; do echo parent-write; sleep 0.05; done
+fi
+EOF
+chmod +x "$tmp/gc-writer.sh"
+
+# Copier-death path: kill the copier, then the group, including the
+# reparented grandchild. Bound the invocation so a hang cannot stall
+# the suite. Test KILL_WAIT stays 0 (KILL follows TERM immediately).
+rm -f "$tmp/gc-cop.pid"
+set +e
+gccop_start=$(date +%s)
+gccop=$(perl -e 'alarm 10; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/gc-writer.sh" "$tmp/gc-cop.pid" write)
+gccop_code=$?
+gccop_elapsed=$(( $(date +%s) - gccop_start ))
+set -e
+gc_cop_pid=$(tr -d ' \n' < "$tmp/gc-cop.pid" 2>/dev/null || true)
+if [[ $gccop_elapsed -ge 8 ]]; then
+  reap_gc "$gc_cop_pid"
+  fail "copier-death grandchild hung ${gccop_elapsed}s after the copier died"
+fi
+if [[ $gccop_code -eq 0 ]]; then
+  reap_gc "$gc_cop_pid"
+  fail "copier-death grandchild exited 0 after a dead copier"
+fi
+if [[ $gccop != *'::error::ui-launch-watchdog: command log was lost'* ]]; then
+  reap_gc "$gc_cop_pid"
+  fail "copier-death grandchild printed no ::error::"
+fi
+assert_gc_gone "copier-death" "$gc_cop_pid"
+
+# Fail-fast path: recoveries already used, stuck Launch, grandchild
+# ignores TERM and keeps writing. Expect exit 124 and a dead grandchild.
+rm -f "$tmp/gc-ff.pid"
+echo 1 > "$tmp/state-gc-ff"
+set +e
+gcff_start=$(date +%s)
+gcff=$(perl -e 'alarm 15; exec @ARGV' env PATH="$PATH" \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-gc-ff" -- \
+  "$tmp/gc-writer.sh" "$tmp/gc-ff.pid" stuck)
+gcff_code=$?
+gcff_elapsed=$(( $(date +%s) - gcff_start ))
+set -e
+gc_ff_pid=$(tr -d ' \n' < "$tmp/gc-ff.pid" 2>/dev/null || true)
+if [[ $gcff_elapsed -ge 12 ]]; then
+  reap_gc "$gc_ff_pid"
+  fail "fail-fast grandchild hung ${gcff_elapsed}s"
+fi
+if [[ $gcff_code -ne 124 ]]; then
+  reap_gc "$gc_ff_pid"
+  fail "fail-fast grandchild exited $gcff_code, want 124"
+fi
+if [[ $gcff != *'::error::Duo UI launch watchdog: launch stuck'* ]]; then
+  reap_gc "$gc_ff_pid"
+  fail "fail-fast grandchild printed no stuck ::error::"
+fi
+if [[ $gcff != *AERODJ-LAUNCH-WATCHDOG-FAILFAST* ]]; then
+  reap_gc "$gc_ff_pid"
+  fail "fail-fast grandchild printed no FAILFAST marker"
+fi
+assert_gc_gone "fail-fast" "$gc_ff_pid"
 
 # A lost command status must fail closed, not become a green run (Sentinel
 # on #752 at dae298be). The hook only corrupts the status file after the
