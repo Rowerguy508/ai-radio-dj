@@ -17,10 +17,14 @@ final class AppWideLayoutTests: XCTestCase {
 
     @MainActor
     private func launch(_ scenario: String, size: CGSize,
-                        orientation: UIDeviceOrientation = .portrait) throws -> (XCUIApplication, CGRect) {
+                        orientation: UIDeviceOrientation = .portrait,
+                        contentSize: String? = nil) throws -> (XCUIApplication, CGRect) {
         let app = XCUIApplication()
         app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES",
                                "-AeroDJStudioCaptureScenario", scenario]
+        if let contentSize {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", contentSize]
+        }
         XCUIDevice.shared.orientation = orientation
         app.launchUntilAccessible(readyIdentifier: "capture.appWideContainer", in: self)
         let window = app.windows.firstMatch
@@ -215,6 +219,58 @@ final class AppWideLayoutTests: XCTestCase {
         let title = app.staticTexts["Local weather and news?"]
         XCTAssertGreaterThanOrEqual(title.frame.minX, box.minX + 63, "title \(title.frame)")
         save(app, "duo-wide-localarea")
+    }
+
+    /// Cloud-voice consent sheet, copy v4. Large uses `UICTContentSizeCategoryL`.
+    /// AX3 uses the repo's `UICTContentSizeCategoryAccessibilityXL` (`accessibilityExtraLarge`),
+    /// the same launch argument as `RailDLayoutTests`. The sheet is the real
+    /// `CloudVoiceConsentSheet`, drawn only when studio capture asks for `cloudVoiceConsent`.
+    @MainActor
+    func testCloudVoiceConsentSheetShowsTheV4CopyAtLarge() throws {
+        try showCloudVoiceConsent(contentSize: "UICTContentSizeCategoryL", shot: "cloud-voice-consent-v4-large")
+    }
+
+    @MainActor
+    func testCloudVoiceConsentSheetShowsTheV4CopyAtAX3() throws {
+        try showCloudVoiceConsent(contentSize: "UICTContentSizeCategoryAccessibilityXL",
+                                  shot: "cloud-voice-consent-v4-ax3")
+    }
+
+    @MainActor
+    private func showCloudVoiceConsent(contentSize: String, shot: String) throws {
+        let sentence = "We don't send your Apple ID, contacts, or precise location, but lines can name your city or places from your events and notes."
+        let (app, box) = try launch("cloudVoiceConsent", size: Self.duo, contentSize: contentSize)
+        let copy = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", sentence)).firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 10),
+                      "\(shot): v4 never-sent sentence missing\n\(app.debugDescription)")
+        let policyLink = app.links["Privacy Policy"]
+        let policyButton = app.buttons["Privacy Policy"]
+        let policyShown = policyLink.waitForExistence(timeout: 5) || policyButton.waitForExistence(timeout: 2)
+        XCTAssertTrue(policyShown, "\(shot): Privacy Policy link missing\n\(app.debugDescription)")
+        let policy = policyLink.exists ? policyLink : policyButton
+        reveal(copy, in: app)
+        let scroll = app.scrollViews.firstMatch
+        for _ in 0..<4 where policy.exists && !policy.isHittable && copy.isHittable {
+            if scroll.exists { scroll.swipeUp() } else { app.swipeUp() }
+            if copy.exists && !copy.isHittable {
+                if scroll.exists { scroll.swipeDown() } else { app.swipeDown() }
+                break
+            }
+        }
+        save(app, shot)
+        XCTAssertTrue(copy.isHittable, "\(shot): never-sent sentence is not on screen\n\(app.debugDescription)")
+        XCTAssertTrue(policy.isHittable, "\(shot): Privacy Policy link is not on screen\n\(app.debugDescription)")
+        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(policy.frame),
+                      "\(shot): Privacy Policy link left the container \(policy.frame)")
+    }
+
+    /// Swipe the sheet's scroll view until `element` is on screen, or give up after a few swipes.
+    @MainActor
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
+        let scroll = app.scrollViews.firstMatch
+        for _ in 0..<8 where element.exists && !element.isHittable {
+            if scroll.exists { scroll.swipeUp() } else { app.swipeUp() }
+        }
     }
 
     /// #461 PR 3 (-Nova): Open-Duo Landscape (`820 × 640 pt`) horizontal two-pane Library picker.

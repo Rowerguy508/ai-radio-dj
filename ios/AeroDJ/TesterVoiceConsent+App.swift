@@ -176,11 +176,17 @@ struct TesterCloudVoiceToggleCard: View {
         }
     }
 }
+#endif
 
+#if DEBUG || AERODJ_TESTER_VOICE || AERODJ_OWNER_AB
 /// #258's copy, minus `switchBack` ("…in Settings"): the tester build's Cloud voice toggle is in
 /// Tune → DJ (`TesterCloudVoiceToggleCard`), not Settings, so the line would point testers to the
 /// wrong screen. The copy itself is left to Atlas's consent-text fix on #395 (N2).
-private struct CloudVoiceConsentSheet: View {
+///
+/// DEBUG compiles this so `AppWideCapture` can draw it when `-AeroDJStudioCapture YES` names
+/// `cloudVoiceConsent`. A Release store build has neither DEBUG nor the tester/owner flags, so
+/// this view is not in that binary. The gates above still present it only in those builds.
+struct CloudVoiceConsentSheet: View {
     let answer: (Bool) -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
