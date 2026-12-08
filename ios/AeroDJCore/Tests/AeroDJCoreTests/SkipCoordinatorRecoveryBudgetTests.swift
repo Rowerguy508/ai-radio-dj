@@ -154,16 +154,29 @@ final class SkipCoordinatorRecoveryBudgetTests: XCTestCase {
         await r.chain()
         XCTAssertEqual(r.jobs, [.advance, .reload])
         XCTAssertEqual(r.c.recoveriesSpent, 1, "the reload consumed the recovery of the named target")
+        XCTAssertNil(r.c.skippedPastIndex, "a recovery that plays is not a skip past that song")
     }
 
-    func testASecondLoadCutOfTheSameTargetSurfacesOnceAndMarksItSurfaced() async {
+    func testASecondLoadCutOfTheSameTargetAdvancesOnceInsteadOfSurfacing() async {
         let r = ChainRig()
         r.results = [.loadCut(target: 0), .loadCut(target: 0)]
         XCTAssertEqual(r.c.requestAdvance(), .begin)
         await r.chain()
-        XCTAssertEqual(r.jobs, [.advance, .reload])
-        XCTAssertEqual(r.surfaced, [.couldNotStart])
-        XCTAssertEqual(r.c.noteLoadCut(target: 0), .folded, "already surfaced")
+        XCTAssertEqual(r.jobs, [.advance, .reload, .advance], "the spent recovery is one advance")
+        XCTAssertEqual(r.surfaced, [])
+        XCTAssertEqual(r.c.skippedPastIndex, 0)
+        XCTAssertEqual(r.c.recoveriesSpent, 1, "the follow-up is not a new Next")
+        XCTAssertEqual(r.c.noteLoadCut(target: 0), .exhausted)
+    }
+
+    func testASealedChainSurfacesWhenTheCutDrivenReloadFails() async {
+        let r = ChainRig()
+        r.onStep = { n, _ in if n == 0 { XCTAssertEqual(r.c.requestAdvance(), .queueOneMore) } }
+        r.results = [.playing, .loadCut(target: 1), .failed(.couldNotStart, target: 1)]
+        XCTAssertEqual(r.c.requestAdvance(), .begin)
+        await r.chain()
+        XCTAssertEqual(r.jobs, [.advance, .advance, .reload], "the stored Next already ran")
+        XCTAssertEqual(r.surfaced, [.couldNotStart], "a sealed chain does not advance again")
     }
 }
 

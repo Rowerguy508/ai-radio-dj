@@ -465,6 +465,103 @@ final class LockScreenDoubleSkipTests: XCTestCase {
         show.assertPlaying(index: 1)
         XCTAssertEqual(show.reloads, 1, "the ambiguous cut reloads the same song once")
         XCTAssertEqual(show.advances, 1, "one Next is one advance")
+        XCTAssertNil(show.coordinator.skippedPastIndex, "a recovery that plays leaves B selected")
+    }
+
+    /// The owner's double Next: the second clear arrives while B's `play()` is awaiting, so it is
+    /// folded and B is reloaded. That recovery then throws. The cut already left B, so the chain
+    /// advances to C instead of pausing. On 2d169968 this paused on B with one surface.
+    func testCutWhilePlayAwaitsThenTheRecoveryThrowsAdvancesInsteadOfPausing() async {
+        let show = Show()
+        show.throwOnLoad = [nil, .play]
+        await suspendCutWhileBsPlayAwaits(show)
+        show.finishLoad()
+        await show.untilIdle()
+        show.assertPlaying(index: 2)
+        XCTAssertEqual(show.surfaces, 0)
+        XCTAssertFalse(show.everPaused)
+        XCTAssertEqual(show.advances, 2, "the failed recovery is one advance")
+        XCTAssertEqual(show.reloads, 1)
+        XCTAssertNil(show.coordinator.skippedPastIndex, "selecting C serves the skipped-past mark")
+    }
+
+    /// The same cut, and the recovery's one budget is already spent when another cut arrives:
+    /// the recovery returns `.playing` with a cut seen while its `play()` was awaiting, or it
+    /// returns `.loadCut`. Advance once. Do not pause.
+    func testCutWhilePlayAwaitsThenTheSpentRecoveryAdvancesInsteadOfPausing() async {
+        for shape in [SpentRecovery.anotherCutWhilePlayAwaits, .loadCutResult] {
+            let show = Show()
+            await suspendCutWhileBsPlayAwaits(show)
+            show.releaseOne()
+            await show.untilLoadSuspended()
+            XCTAssertEqual(show.index, 1, shape.rawValue)
+            XCTAssertEqual(show.reloads, 1, shape.rawValue)
+            switch shape {
+            case .anotherCutWhilePlayAwaits:
+                show.feed(show.sample(playing: true, position: 0.5))
+                show.feed(show.cleared())
+                XCTAssertEqual(show.lastCutAwaitingPlay, true, shape.rawValue)
+            case .loadCutResult:
+                show.nextPlayReportsLoadCut = true
+            }
+            show.finishLoad()
+            await show.untilIdle()
+            show.assertPlaying(index: 2)
+            XCTAssertEqual(show.surfaces, 0, shape.rawValue)
+            XCTAssertFalse(show.everPaused, shape.rawValue)
+            XCTAssertEqual(show.advances, 2, "\(shape.rawValue): one advance past the spent recovery")
+            XCTAssertEqual(show.reloads, 1, "\(shape.rawValue): no second reload")
+        }
+    }
+
+    /// Play cancels the advance queued by that failed recovery, before the advance selects C.
+    /// B was marked skipped, so this Play takes the Next instead of reloading B.
+    func testPlayCancelsTheCutRecoveryAdvanceAndDoesNotReloadB() async {
+        let show = Show()
+        show.throwOnLoad = [nil, .play]
+        var cancelled = false
+        show.coordinator.stepGate = {
+            if !cancelled, show.reloads == 1, show.advances == 1 {
+                cancelled = true
+                show.coordinator.invalidate(.userPlay)
+            }
+            return (show.policy.userWantsPlayback, show.policy.pausedBySystem)
+        }
+        await suspendCutWhileBsPlayAwaits(show)
+        show.finishLoad()
+        await show.untilIdle()
+        XCTAssertTrue(cancelled, "Play cancelled the advance before it selected the next song")
+        XCTAssertEqual(show.index, 1, "the cancelled advance has not left B")
+        XCTAssertEqual(show.surfaces, 0)
+        XCTAssertEqual(show.reloads, 1)
+        XCTAssertFalse(show.everPaused)
+        XCTAssertEqual(show.coordinator.skippedPastIndex, 1)
+        await show.userResume()
+        await show.untilIdle()
+        XCTAssertEqual(show.lastResumeDecision, .advancePastSkipped)
+        show.assertPlaying(index: 2)
+        XCTAssertEqual(show.reloads, 1, "Play did not reload B")
+        XCTAssertEqual(show.surfaces, 0)
+    }
+
+    /// How the recovery spends its one budget after the folded cut.
+    private enum SpentRecovery: String {
+        case anotherCutWhilePlayAwaits
+        case loadCutResult
+    }
+
+    /// Next off A, suspended inside B's `play()` after a poll has seen B, then B is cleared.
+    /// The cut is folded (`awaitingPlay`) and the first `play()` is still suspended.
+    private func suspendCutWhileBsPlayAwaits(_ show: Show) async {
+        show.suspendAt = .play
+        show.primePlaying()
+        show.markHistory()
+        show.feed(show.cleared())
+        await show.untilLoadSuspended()
+        XCTAssertTrue(show.playAwaiting, "the load is suspended inside play()")
+        show.feed(show.sample(playing: true, position: 0.5))
+        show.feed(show.cleared())
+        XCTAssertEqual(show.lastCutAwaitingPlay, true)
     }
 
     /// Next #2 arrives (as a clear) while B's load is suspended, and then that load throws. Both
@@ -916,6 +1013,8 @@ private final class Show {
     var pollSeesLoadedEntry = true
     /// One entry per load, in order: that load throws at this phase. Taken when the load starts.
     var throwOnLoad: [LoadPhase?] = []
+    /// The next load that would report `.playing` reports `.loadCut` instead. One shot.
+    var nextPlayReportsLoadCut = false
     private(set) var index = 0
     private(set) var audible = false
     private(set) var pausedByNoProgress = false
@@ -1481,6 +1580,10 @@ private final class Show {
         if !policy.userWantsPlayback || policy.pausedBySystem { return .cancelled }
         // `startTrack` after `playIfStillAllowed` started the song.
         boundaries.noteOwnPlayReturned()
+        if nextPlayReportsLoadCut {
+            nextPlayReportsLoadCut = false
+            return .loadCut(target: index)
+        }
         return .playing
     }
 
