@@ -104,10 +104,10 @@ fi
 if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} ]] && [[ \$* == *ax* ]]; then
   sleep 120
 fi
-# state= is cmd_alive / cmd_alive_real. Sleeping stands in for a wedged ps:
-# ps_bounded kills it (rc 142, >128). Reporting Z stands in for an unreaped
-# macOS zombie (kill -0 still true).
-if [[ -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} ]] && [[ \$* == *state* ]]; then
+# -o state= is cmd_alive / cmd_alive_real. Sleeping stands in for a wedged
+# ps: ps_bounded kills it (rc 142, >128). -ax scans are group_has_live, not
+# this check, so they are not also held for 2s.
+if [[ -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} ]] && [[ \$* == *state* && \$* != *ax* ]]; then
   sleep 120
 fi
 if [[ -n \${DUO_LAUNCH_PS_ZOMBIE:-} ]] && [[ \$* == *state* ]]; then
@@ -418,9 +418,12 @@ unset DUO_LAUNCH_PS_STATE_BLOCK case_label
 [[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "timed-out ps treated as dead by cmd_alive_real: no FAILFAST"
 
 # Same rule for cmd_alive, which is the poll outside the fake clock.
-# The first timed-out ps must not look like the command already exited,
-# or the monitor returns before fail-fast. The 200-yield and ps caps
-# still end the run: this stays under the alarm.
+# Every state= ps times out (rc>128) and must count as alive, or the monitor
+# returns before fail-fast. The outer bound is the healthy run measured
+# above plus the same 40s margin as the ps -ax block, not a fixed alarm: a
+# constant 20s became exit 142 on a slow runner after fail-fast had already
+# been decided (iOS 48019997973; 2d169968 job 147302327628). ps-slow and
+# ps-state-block-real have no such outer alarm.
 cat > "$tmp/ps-alive-cmd.sh" << 'EOF'
 #!/usr/bin/env bash
 echo "Test Case '-[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement]' started."
@@ -431,8 +434,9 @@ chmod +x "$tmp/ps-alive-cmd.sh"
 echo 1 > "$tmp/state-psalive"
 printf 'CASE ps-state-block-alive\n' >&2
 psa_t0=$SECONDS
+psa_limit=$((healthy_elapsed + 40))
 set +e
-psa=$(perl -e 'alarm 20; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+psa=$(perl -e 'alarm shift; exec @ARGV' "$psa_limit" env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_STATE_BLOCK=1 \
   DUO_LAUNCH_HANG_SECONDS=1 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=3 \
@@ -1264,5 +1268,85 @@ set -e
 [[ $cleared_code -eq 0 ]] || fail "clear-cmd_pid run exited $cleared_code, want 0"
 [[ -f $tmp/after-pid ]] || fail "cmd_pid was not recorded after the final wait"
 [[ ! -s $tmp/after-pid ]] || fail "cmd_pid still set after the final wait: $(cat "$tmp/after-pid")"
+
+# The three hooks above (signal-pid, signal-pgid, cmd-pid-cleared) run with
+# the fake clock and must still take effect. Without the clock they are
+# ignored: one skip line, and the real kill target / no pid file.
+# A reverted gate honors FORCE_SIGNAL_*=bogus, does not signal the sleep,
+# and the exit is not a signal death.
+skip_count() {
+  printf '%s\n' "$1" | grep -c -F "$2" || true
+}
+printf 'CASE force-pid-no-clock\n' >&2
+fpid_t0=$SECONDS
+set +e
+fpid=$(perl -e 'alarm 15; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_FORCE_SIGNAL_PID=bogus \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 2>&1)
+fpid_code=$?
+set -e
+printf 'CASE force-pid-no-clock done %ss exit %s\n' "$((SECONDS - fpid_t0))" "$fpid_code" >&2
+[[ $fpid_code -gt 128 ]] \
+  || fail "FORCE_SIGNAL_PID was honored without the fake clock: exited $fpid_code"
+[[ $(skip_count "$fpid" 'ui-launch-watchdog: skip DUO_LAUNCH_FORCE_SIGNAL_PID, fake clock is unset') -eq 1 ]] \
+  || fail "FORCE_SIGNAL_PID was honored without the fake clock"
+[[ $fpid != *'not a pid above 1 (bogus)'* ]] \
+  || fail "FORCE_SIGNAL_PID was honored without the fake clock"
+
+printf 'CASE force-pgid-no-clock\n' >&2
+fpg_t0=$SECONDS
+set +e
+fpg=$(perl -e 'alarm 15; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_FORCE_SIGNAL_PGID=bogus \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 2>&1)
+fpg_code=$?
+set -e
+printf 'CASE force-pgid-no-clock done %ss exit %s\n' "$((SECONDS - fpg_t0))" "$fpg_code" >&2
+[[ $fpg_code -gt 128 ]] \
+  || fail "FORCE_SIGNAL_PGID was honored without the fake clock: exited $fpg_code"
+[[ $(skip_count "$fpg" 'ui-launch-watchdog: skip DUO_LAUNCH_FORCE_SIGNAL_PGID, fake clock is unset') -eq 1 ]] \
+  || fail "FORCE_SIGNAL_PGID was honored without the fake clock"
+[[ $fpg != *'not a pid above 1 (bogus)'* ]] \
+  || fail "FORCE_SIGNAL_PGID was honored without the fake clock"
+
+printf 'CASE after-wait-no-clock\n' >&2
+rm -f "$tmp/after-pid-noclock"
+set +e
+anoc=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_AFTER_WAIT_PID="$tmp/after-pid-noclock" \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+anoc_code=$?
+set -e
+[[ $anoc_code -eq 0 ]] || fail "AFTER_WAIT_PID was honored without the fake clock: exited $anoc_code"
+[[ $(skip_count "$anoc" 'ui-launch-watchdog: skip DUO_LAUNCH_AFTER_WAIT_PID, fake clock is unset') -eq 1 ]] \
+  || fail "AFTER_WAIT_PID was honored without the fake clock"
+[[ ! -e $tmp/after-pid-noclock ]] \
+  || fail "AFTER_WAIT_PID was honored without the fake clock"
 
 echo "OK: UI launch watchdog script tests"
