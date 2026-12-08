@@ -108,6 +108,11 @@
 #                                   A poll does not start the next tick until this catches up
 #                                   or the command has exited, so the result does not depend on
 #                                   how slow the runner is to schedule either process.
+#   DUO_LAUNCH_FORCE_SIGNAL_PID     test-only. The pid-only kill signals this instead of
+#                                   cmd_pid, and takes that path. Unset in production.
+#   DUO_LAUNCH_FORCE_SIGNAL_PGID    test-only. The group kill uses this pgid. Unset in production.
+#   DUO_LAUNCH_AFTER_WAIT_PID       test-only file. After the final wait, the (cleared)
+#                                   cmd_pid is written here. Unset in production.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -274,59 +279,57 @@ wait_kill() {
   done
 }
 
-# True only if cmd_pid is a live, non-zombie process. On macOS, kill -0 succeeds
-# for a zombie until the parent reaps it; treating that as "still running" made
-# fail-fast turn a recovered 65 into 124. An empty ps state (process already
-# gone, or ps could not see it) is not alive either: a missing state used to
-# fall through to "alive" and the same 124.
-cmd_alive() {
+# 0 if ps shows a non-zombie state, or ps did not return (rc>128).
+# 1 if the state is Z, empty, or ps exited 1-128.
+# kill -0 already succeeded. A ps we killed ourselves (alarm, exit > 128)
+# did not answer; the command is not dead. Treating that as dead made
+# stop_command_tree send TERM and the Duo step exit 143 before xcodebuild
+# printed (job 147067352686). A finished ps with an empty state is still
+# gone (the 124 bug). State Z is gone too: under the fake clock, cmd_alive
+# is kill -0 only, and macOS kill -0 succeeds on an unreaped zombie, so a
+# natural copier EOF was "command log was lost".
+ps_state_alive() {
   local st rc
-  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
-  # ps on a booted Duo runner is seconds per call. Polling it on every fake-clock
-  # tick made healthy and quiet take ~100s each (job 146539351353) and the
-  # 5 minute step died on the next case. kill -0 is the poll. The grace
-  # decision uses cmd_alive_real, and the parent reap uses the job table.
-  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    return 0
-  fi
   st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
   rc=$?
-  # kill -0 already succeeded. A ps we killed ourselves (alarm, exit > 128)
-  # did not answer; the command is not dead. Treating that as dead made
-  # stop_command_tree send TERM and the Duo step exit 143 before xcodebuild
-  # printed (job 147067352686). A finished ps with an empty state is still
-  # "gone" (the 124 bug).
   if (( rc > 128 )); then
     return 0
   fi
   if (( rc != 0 )); then
     return 1
   fi
-  # Empty or whitespace-only: process is already gone. Do not treat that as alive.
-  case $st in
-    *[![:space:]]*) ;;
-    *) return 1 ;;
-  esac
-  case $st in
-    *Z*) return 1 ;;
-  esac
-  return 0
-}
-
-# Grace / fail-fast only. One ps, not a poll. A zombie must not become 124.
-cmd_alive_real() {
-  local st
-  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
-  if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    cmd_alive
-    return $?
-  fi
-  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null || true)
   case $st in
     *Z*) return 1 ;;
     *[![:space:]]*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# True only if cmd_pid is a live, non-zombie process. On macOS, kill -0 succeeds
+# for a zombie until the parent reaps it; treating that as "still running" made
+# fail-fast turn a recovered 65 into 124. An empty ps state (process already
+# gone, or ps could not see it) is not alive either: a missing state used to
+# fall through to "alive" and the same 124.
+cmd_alive() {
+  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  # ps on a booted Duo runner is seconds per call. Polling it on every fake-clock
+  # tick made healthy and quiet take ~100s each (job 146539351353) and the
+  # 5 minute step died on the next case. kill -0 is the poll. The grace
+  # decision and the lost-log decision use cmd_alive_real, and the parent
+  # reap uses the job table.
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    return 0
+  fi
+  ps_state_alive
+  return $?
+}
+
+# One ps, not a poll. A zombie must not become 124, and must not turn a
+# natural copier EOF into "command log was lost". A timed-out ps is alive.
+cmd_alive_real() {
+  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  ps_state_alive
+  return $?
 }
 
 # ps on a Duo Mac can sit for minutes inside a wedged simulator process
@@ -365,12 +368,43 @@ group_has_live() {
   printf '%s\n' "$raw" | awk -v g="$g" '$2==g && $1 !~ /Z/ { found=1 } END { exit found ? 0 : 1 }'
 }
 
+# True when $1 is a decimal integer greater than 1. 0, 1, 01, and anything
+# that is not all digits are rejected. kill -- 0 or -- 1 is not a single
+# child: 0 is this process group, 1 is init.
+pid_above_one() {
+  local n=$1
+  case $n in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  while [[ $n == 0* ]]; do
+    n=${n#0}
+  done
+  [[ -n $n && $n != 1 ]]
+}
+
+# sig is TERM or KILL. kind is pid or pgid. id is the number, without the
+# leading dash. A target that is not an integer above 1 is not signalled;
+# the skip is logged. -- keeps a negative pgid from being parsed as a flag.
+signal_checked() {
+  local sig=$1 kind=$2 id=$3 target
+  if [[ $kind == pgid ]]; then
+    target="-$id"
+  else
+    target=$id
+  fi
+  if pid_above_one "$id"; then
+    kill "-$sig" -- "$target" 2>/dev/null || true
+    return 0
+  fi
+  echo "ui-launch-watchdog: skip $sig ($kind), target is not a pid above 1 (${id:-empty})" >&2
+}
+
 # TERM, then KILL after KILL_WAIT, every live member of the command's group.
 # Called when the copier is gone or a recovery ends, including after the
 # leader has exited: `sleep 300 &` outlives `exec yes` and holds the fifo.
 # Never signals pgid 0 or the watchdog's own group.
 stop_command_tree() {
-  local pgid self_pgid
+  local pgid self_pgid signal_pid
   [[ -n $cmd_pid ]] || return 0
   # getpgrp, not ps. A timed-out ps used to leave the shell group empty,
   # and stop then ran `kill -TERM -- -$pgid` on the command pid fallback
@@ -383,21 +417,31 @@ stop_command_tree() {
   if [[ -z $pgid ]]; then
     pgid=$cmd_pid
   fi
+  signal_pid=$cmd_pid
+  # Test hooks, unset in production. They do not change which process
+  # cmd_alive sees; they only change the kill target.
+  if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PID:-} ]]; then
+    signal_pid=$DUO_LAUNCH_FORCE_SIGNAL_PID
+    self_pgid=
+  fi
+  if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PGID:-} ]]; then
+    pgid=$DUO_LAUNCH_FORCE_SIGNAL_PGID
+  fi
   # pgid 0 is every process in the session. Our own group is the step shell.
   if [[ -z $self_pgid || $pgid == "0" || $pgid == "$self_pgid" ]]; then
     if cmd_alive; then
-      kill -TERM "$cmd_pid" 2>/dev/null || true
+      signal_checked TERM pid "$signal_pid"
       wait_kill
       if cmd_alive; then
-        kill -KILL "$cmd_pid" 2>/dev/null || true
+        signal_checked KILL pid "$signal_pid"
       fi
     fi
     return 0
   fi
-  kill -TERM -- "-$pgid" 2>/dev/null || true
+  signal_checked TERM pgid "$pgid"
   if group_has_live "$pgid"; then
     wait_kill
-    kill -KILL -- "-$pgid" 2>/dev/null || true
+    signal_checked KILL pgid "$pgid"
   fi
 }
 
@@ -424,7 +468,7 @@ bounded() {
   local seconds=$1
   shift
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    local start nowv pid spins
+    local start nowv pid spins line
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
     case $start in
       ''|*[!0-9]*) start=0 ;;
@@ -433,16 +477,26 @@ bounded() {
     pid=$!
     spins=0
     while kill -0 "$pid" 2>/dev/null; do
+      # macOS kill -0 stays true for a zombie. The jobs table already says
+      # Done. Reap that immediately. Waiting out 200 sleep 0.01 yields made
+      # the first hang 142s and simctl-delay 66s on hosted run 47907844191
+      # (each yield was scheduled late). A child that is still Running is
+      # not reaped here.
+      line=$(jobs -l 2>/dev/null | awk -v p="$pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+      case $line in
+        *Done*|*Exit*|*Killed*|*Terminated*)
+          wait "$pid" 2>/dev/null
+          return $?
+          ;;
+      esac
       nowv=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
       case $nowv in
         ''|*[!0-9]*) nowv=$start ;;
       esac
       spins=$((spins + 1))
       # No ps in this loop: on the Duo runner that is seconds per call.
-      # kill -0 stays true for a macOS zombie, so a finished child is
-      # reaped after 200 yields (~2s) instead of on the first look.
-      # A child that is still running then is killed. 200 yields is above
-      # the 1.2s simctl delay in the test and below the step timeout.
+      # A child that is still running is killed when the injected clock
+      # has moved by the bound, or after 200 yields. The cap stays 200.
       if (( nowv - start >= seconds || spins >= 200 )); then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
@@ -553,7 +607,11 @@ monitor() {
         # (SIGPIPE, or `sleep 300 & exec yes`). A natural EOF with no
         # survivors is stop_command_tree's no-op; the killed-copier hook
         # still marks the log lost.
-        if [[ -e $work/copier_killed ]] || cmd_alive; then
+        # cmd_alive_real, not cmd_alive. Under the fake clock cmd_alive is
+        # kill -0 only, and macOS kill -0 succeeds on an unreaped zombie,
+        # so a natural EOF before the reap was "command log was lost".
+        # ps state Z is gone. The monitor cannot see the parent's jobs table.
+        if [[ -e $work/copier_killed ]] || cmd_alive_real; then
           stop_lost_logger
         else
           stop_command_tree
@@ -750,7 +808,9 @@ while true; do
   sleep 0.05
 done
 if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
-  if [[ -e $work/copier_killed ]] || cmd_alive; then
+  # Same zombie rule as the monitor. The parent could use the jobs table
+  # here; cmd_alive_real (ps state Z) matches the monitor, which cannot.
+  if [[ -e $work/copier_killed ]] || cmd_alive_real; then
     stop_lost_logger
   else
     stop_command_tree
@@ -760,6 +820,13 @@ elif ! cmd_alive; then
 fi
 wait "$cmd_pid" 2>/dev/null
 status=$?
+# The INT/TERM trap signals cmd_pid. After this wait the pid is no longer
+# our child and the kernel may reuse it. Clearing it keeps a late signal
+# from reaching whatever now owns that number.
+cmd_pid=
+if [[ -n ${DUO_LAUNCH_AFTER_WAIT_PID:-} ]]; then
+  printf '%s' "$cmd_pid" > "$DUO_LAUNCH_AFTER_WAIT_PID"
+fi
 # Reap the log copier so stdout and wlog are complete before we decide the
 # status and the EXIT trap removes the temp dir.
 log_status=0
