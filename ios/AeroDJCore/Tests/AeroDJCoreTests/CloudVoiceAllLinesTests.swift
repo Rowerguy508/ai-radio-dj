@@ -383,10 +383,16 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         let flag = try XCTUnwrap(lines.firstIndex {
             $0.trimmingCharacters(in: .whitespaces) == "#if AERODJ_TESTER_VOICE || AERODJ_OWNER_AB"
         })
-        XCTAssertEqual(lines[flag + 1].trimmingCharacters(in: .whitespaces), "age: PaidVoiceAgeStore.live,")
+        XCTAssertEqual(lines[flag + 1].trimmingCharacters(in: .whitespaces),
+                       "let cloudVoiceAge: (any PaidVoiceAgeProviding)? = PaidVoiceAgeStore.live")
         XCTAssertEqual(lines[flag + 2].trimmingCharacters(in: .whitespaces), "#else")
-        XCTAssertEqual(lines[flag + 3].trimmingCharacters(in: .whitespaces), "age: nil,")
+        XCTAssertEqual(lines[flag + 3].trimmingCharacters(in: .whitespaces),
+                       "let cloudVoiceAge: (any PaidVoiceAgeProviding)? = nil")
         XCTAssertEqual(lines[flag + 4].trimmingCharacters(in: .whitespaces), "#endif")
+        XCTAssertTrue(deps.contains("age: cloudVoiceAge,"))
+        let call = try XCTUnwrap(deps.range(of: "let preparer = DJBreakPreparer(renderer: voice"))
+        let callEnd = try XCTUnwrap(deps.range(of: "bundledClips: bundledClips)", range: call.lowerBound..<deps.endIndex))
+        XCTAssertFalse(deps[call.lowerBound..<callEnd.upperBound].contains("#if"))
     }
 
     private func appSource(_ name: String) throws -> String { try repoFile("ios/AeroDJ/\(name)") }

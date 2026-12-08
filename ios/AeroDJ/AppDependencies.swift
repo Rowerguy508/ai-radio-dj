@@ -96,17 +96,20 @@ struct AppDependencies {
             access: .buildDefault)
         // The 4 s closing cap applies only while talk-over is on: the same flag the coordinator
         // reads (the Settings toggle, else ON on a live station). P0 build 26, -Fry.
+        // #719: tester and owner builds pass the live 18+ store. Other builds pass nil.
+        // The flag wraps a statement, not an argument: Swift rejects #if inside a call.
+        #if AERODJ_TESTER_VOICE || AERODJ_OWNER_AB
+        let cloudVoiceAge: (any PaidVoiceAgeProviding)? = PaidVoiceAgeStore.live
+        #else
+        let cloudVoiceAge: (any PaidVoiceAgeProviding)? = nil
+        #endif
         let preparer = DJBreakPreparer(renderer: voice, userID: "listener", stationID: "default", cadence: DJCadence(),
                                        talkOverEnabled: {
                                            // #525: on AirPlay (remote flag on) breaks are prepared on the gap-break path.
                                            DJLongFormRouteState.shared.preparerTalkOverEnabled(talkoverFlag: DJTalkoverFlag.isEnabled())
                                        },
                                        cloudVoiceConsent: TesterCloudVoiceConsentHooks.preparerConsent,
-                                       #if AERODJ_TESTER_VOICE || AERODJ_OWNER_AB
-                                       age: PaidVoiceAgeStore.live,
-                                       #else
-                                       age: nil,
-                                       #endif
+                                       age: cloudVoiceAge,
                                        bundledClips: bundledClips)
         // Tester and owner A/B builds (Echo's N2 on #395, #433): a decline drops prepared cloud breaks and cached cloud clips.
         TesterCloudVoiceConsentHooks.attach(preparer: preparer, renderer: voice)
