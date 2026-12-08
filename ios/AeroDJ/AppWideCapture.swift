@@ -43,7 +43,8 @@ enum AppWideCaptureScenario: String, CaseIterable {
 
     var input: AppWideLayout.Input {
         switch self {
-        case .duoWideLibrary, .duoWideStations, .duoWideStationsFold, .duoWideSettings, .duoWideLocalArea, .cloudVoiceConsent: AppWideLayout.duoWide
+        case .duoWideLibrary, .duoWideStations, .duoWideStationsFold, .duoWideSettings, .duoWideLocalArea: AppWideLayout.duoWide
+        case .cloudVoiceConsent: AppWideLayout.Input(hasRegularWidth: false, containerWidth: 374, containerHeight: 760)
         case .duoLandscapeLocalArea, .duoLandscapeLibrary: AppWideLayout.Input(hasRegularWidth: false, containerWidth: 820, containerHeight: 640, hasRegularHeight: true)
         case .splitNarrowLibrary, .splitNarrowStations, .splitNarrowSettings: AppWideLayout.splitNarrow
         }

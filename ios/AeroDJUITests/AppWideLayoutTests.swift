@@ -225,6 +225,8 @@ final class AppWideLayoutTests: XCTestCase {
     /// AX3 uses the repo's `UICTContentSizeCategoryAccessibilityXL` (`accessibilityExtraLarge`),
     /// the same launch argument as `RailDLayoutTests`. The sheet is the real
     /// `CloudVoiceConsentSheet`, drawn only when studio capture asks for `cloudVoiceConsent`.
+    /// The container fits the Studio UI iPhone window (390 × 844). The 640 × 820 Duo
+    /// container skips there, so these shots would never be taken on that step.
     @MainActor
     func testCloudVoiceConsentSheetShowsTheV4CopyAtLarge() throws {
         try showCloudVoiceConsent(contentSize: "UICTContentSizeCategoryL", shot: "cloud-voice-consent-v4-large")
@@ -236,10 +238,13 @@ final class AppWideLayoutTests: XCTestCase {
                                   shot: "cloud-voice-consent-v4-ax3")
     }
 
+    /// Inside the 390 × 844 iPhone window, and inside an iPad window.
+    private static let consentSheet = CGSize(width: 374, height: 760)
+
     @MainActor
     private func showCloudVoiceConsent(contentSize: String, shot: String) throws {
         let sentence = "We don't send your Apple ID, contacts, or precise location, but lines can name your city or places from your events and notes."
-        let (app, box) = try launch("cloudVoiceConsent", size: Self.duo, contentSize: contentSize)
+        let (app, box) = try launch("cloudVoiceConsent", size: Self.consentSheet, contentSize: contentSize)
         let copy = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", sentence)).firstMatch
         XCTAssertTrue(copy.waitForExistence(timeout: 10),
                       "\(shot): v4 never-sent sentence missing\n\(app.debugDescription)")
