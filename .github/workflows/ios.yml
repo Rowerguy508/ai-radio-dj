@@ -1135,10 +1135,8 @@ jobs:
       - name: Collect filtered simulator logs (failure or cancel)
         # The repo is public, so artifacts are downloadable: no full `log collect` archive.
         # Only SpringBoard, testmanagerd and our own subsystem, last 2 h, as text. No secrets
-        # are in this job's env. Each `log show` is capped at 120 s. The step stays non-fatal
-        # so the artifact uploads below still run; the closing step fails the job if this
-        # step's outcome is failure. A wedged simulator can't hang cleanup (#577). -Atlas
-        id: sim_logs
+        # are in this job's env. Each `log show` is capped at 120 s and never fails the job,
+        # so a wedged simulator can't hang cleanup (#577's SpringBoard idle stall). -Atlas
         if: (failure() || cancelled()) && runner.environment != 'self-hosted'
         timeout-minutes: 6
         continue-on-error: true
@@ -1181,15 +1179,6 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         timeout-minutes: 3
         run: ios/scripts/ci-selfhosted-cleanup.sh
-      - name: Fail the job if required steps failed
-        if: always()
-        run: |
-          outcome="${{ steps.sim_logs.outcome }}"
-          echo "sim_logs outcome: ${outcome:-unset}"
-          if [ "$outcome" = "failure" ]; then
-            echo "::error::Collect filtered simulator logs failed"
-            exit 1
-          fi
 
   # Hosted Duo UI, separate from the Studio UI job above. Fry owns ios.yml; Orion
   # assigned this job. runs-on is the literal GitHub-hosted label xcode-27 (image
