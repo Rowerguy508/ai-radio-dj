@@ -203,7 +203,13 @@ final class AppWideLayoutTests: XCTestCase {
         XCTAssertEqual(approximate.label, "Use approximate location")
         XCTAssertEqual(app.buttons["localArea.manual"].label, "Enter a city or ZIP instead")
         XCTAssertEqual(app.buttons["localArea.notNow"].label, "Not now")
-        XCTAssertTrue(app.staticTexts["Local weather and news?"].exists)
+        XCTAssertTrue(app.staticTexts["Local weather?"].exists)
+        // #625: store build (UI tests are not AERODJ_TESTER_VOICE). The existing attachment
+        // path records this prompt for the owner to OK the copy.
+        let disclosure = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Apple's geocoding service")).firstMatch
+        XCTAssertTrue(disclosure.waitForExistence(timeout: 5), "store prompt must name Apple geocoding\n\(app.debugDescription)")
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "sent to the news source")).firstMatch.exists)
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "cloud voice")).firstMatch.exists)
         // 40 pt inset plus the prompt's own 24 pt padding on each side.
         for id in ["localArea.approximate", "localArea.manual", "localArea.notNow"] {
             let button = app.buttons[id]
@@ -212,9 +218,10 @@ final class AppWideLayoutTests: XCTestCase {
             XCTAssertTrue(box.contains(button.frame), "\(id) left the container")
             assertTarget(button, in: box, id) // #515 N1 (Fry): 44 pt minimum height
         }
-        let title = app.staticTexts["Local weather and news?"]
+        let title = app.staticTexts["Local weather?"]
         XCTAssertGreaterThanOrEqual(title.frame.minX, box.minX + 63, "title \(title.frame)")
         save(app, "duo-wide-localarea")
+        save(app, "local-area-store-consent")
     }
 
     /// #461 PR 3 (-Nova): Open-Duo Landscape (`820 × 640 pt`) horizontal two-pane Library picker.
@@ -281,7 +288,7 @@ final class AppWideLayoutTests: XCTestCase {
                       "expected copy and actions panes\n\(app.debugDescription)")
 
         // Verbatim copy and labels (locked by LocalAreaPromptCopyTests).
-        let title = app.staticTexts["Local weather and news?"]
+        let title = app.staticTexts["Local weather?"]
         let approximate = app.buttons["localArea.approximate"]
         let manual = app.buttons["localArea.manual"]
         let notNow = app.buttons["localArea.notNow"]

@@ -1,26 +1,75 @@
 import XCTest
 @testable import AeroDJCore
 
-/// #465 item 10 (onboarding, -Nova). Sentinel's rule for the layout pass on `LocalAreaPrompt`:
-/// layout only. The copy, the consent version and the actions stay byte-identical, because
-/// #509 and the v3 notice quote this copy word for word. These pins fail on any wording change.
+/// #465 item 10 (onboarding, -Nova) pinned the prompt view's own literals. #625 changes
+/// `LocalAreaConsentCopy` (and the Tune card title) per build. The view still only references
+/// that copy; its own literals stay the layout-pass strings.
 final class LocalAreaPromptCopyTests: XCTestCase {
-    func testConsentCopyAndVersionAreUnchanged() {
-        XCTAssertEqual(LocalAreaConsentCopy.version, 1)
-        XCTAssertEqual(LocalAreaConsentCopy.title, "Local weather and news?")
-        XCTAssertEqual(LocalAreaConsentCopy.body,
-                       "OnAirly can mention your local weather and headlines between songs. It uses your approximate "
-                       + "location only, while the app is open. Your city or region is sent to the news source, and "
-                       + "Apple Weather gets an approximate point. Your coordinates and your location itself are never "
-                       + "sent to the voice service. If you turn on the cloud voice, the words of weather and news "
-                       + "lines are sent to it, and a local headline can name your city or area.")
+    /// privacy.md line 41, the geocoding sentence, word for word.
+    private let appleGeocodingSentence = "To find the name of your city or region, OnAirly uses Apple's geocoding service, which works over the network: it sends Apple the rounded coordinate when you allow approximate location, or the city or ZIP you type."
+    /// The next sentence. privacy.md's markdown link is spelled out for a prompt.
+    private let appleHandlesSentence = "Apple handles WeatherKit and geocoding data under Apple's Privacy Policy (https://www.apple.com/legal/privacy/)."
+    private let nothingElse = "Nothing else leaves your device for this feature."
+    private let newsSentence = "Your city or region is sent to the news source."
+    private let cloudVoiceSentences = "Your coordinates and your location itself are never sent to the voice service. If you turn on the cloud voice, the words of weather and news lines are sent to it, and a local headline can name your city or area."
+    private let weatherLeadIn = "OnAirly can mention your local weather between songs. It uses your approximate location only, while the app is open."
+    private let newsLeadIn = "OnAirly can mention your local weather and headlines between songs. It uses your approximate location only, while the app is open."
+
+    func testConsentCopyForThisBuild() {
+        XCTAssertEqual(LocalAreaConsentCopy.version, 2)
         XCTAssertEqual(LocalAreaConsentCopy.useApproximate, "Use approximate location")
         XCTAssertEqual(LocalAreaConsentCopy.enterPlace, "Enter a city or ZIP instead")
         XCTAssertEqual(LocalAreaConsentCopy.notNow, "Not now")
         XCTAssertEqual(LocalAreaConsentCopy.placeFieldPrompt, "City or ZIP")
-        XCTAssertEqual(LocalAreaConsentCopy.usageDescription,
-                       "OnAirly uses your approximate location, only while the app is open, to mention local weather "
-                       + "and news between songs. Your location itself is never sent to the voice service.")
+        XCTAssertEqual(LocalAreaConsentCopy.usageDescription, appleGeocodingSentence + " " + appleHandlesSentence)
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains(appleGeocodingSentence))
+        XCTAssertTrue(LocalAreaConsentCopy.usageDescription.contains(appleGeocodingSentence))
+
+        #if AERODJ_TESTER_VOICE && !AERODJ_OWNER_AB
+        XCTAssertEqual(LocalAreaConsentCopy.title, "Local weather and news?")
+        XCTAssertEqual(LocalFactsCopy.title, "Local weather & news")
+        XCTAssertEqual(LocalAreaConsentCopy.body, [newsLeadIn, appleGeocodingSentence, appleHandlesSentence, newsSentence, cloudVoiceSentences].joined(separator: " "))
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains(newsSentence))
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains(cloudVoiceSentences))
+        XCTAssertFalse(LocalAreaConsentCopy.body.contains(nothingElse))
+        #elseif AERODJ_OWNER_AB || AERODJ_TESTER_VOICE
+        // Owner A/B, including both flags: news is not compiled; this build can offer a cloud voice.
+        XCTAssertEqual(LocalAreaConsentCopy.title, "Local weather?")
+        XCTAssertEqual(LocalFactsCopy.title, "Local weather")
+        XCTAssertEqual(LocalAreaConsentCopy.body, [weatherLeadIn, appleGeocodingSentence, appleHandlesSentence, cloudVoiceSentences].joined(separator: " "))
+        XCTAssertFalse(LocalAreaConsentCopy.body.contains(newsSentence))
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains(cloudVoiceSentences))
+        XCTAssertFalse(LocalAreaConsentCopy.body.contains(nothingElse))
+        #else
+        XCTAssertEqual(LocalAreaConsentCopy.title, "Local weather?")
+        XCTAssertEqual(LocalFactsCopy.title, "Local weather")
+        XCTAssertEqual(LocalAreaConsentCopy.body, [weatherLeadIn, appleGeocodingSentence, appleHandlesSentence, nothingElse].joined(separator: " "))
+        #endif
+    }
+
+    /// Version 2, and the App Store compilation names Apple geocoding and does not mention
+    /// news or the cloud voice. Other compilations are pinned above.
+    func testVersionIs2AndStoreVariantNamesAppleGeocodingNotNewsOrCloudVoice() throws {
+        XCTAssertEqual(LocalAreaConsentCopy.version, 2)
+        let privacy = try privacyPolicy()
+        XCTAssertTrue(privacy.contains(appleGeocodingSentence), "privacy.md geocoding sentence drifted")
+        XCTAssertTrue(privacy.contains("Apple handles WeatherKit and geocoding data under [Apple's Privacy Policy](https://www.apple.com/legal/privacy/)."))
+        #if !AERODJ_OWNER_AB && !AERODJ_TESTER_VOICE
+        let store = [LocalAreaConsentCopy.title, LocalAreaConsentCopy.body, LocalAreaConsentCopy.usageDescription, LocalFactsCopy.title].joined(separator: "\n")
+        XCTAssertTrue(store.contains("Apple's geocoding service"))
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains(appleGeocodingSentence))
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains(nothingElse))
+        XCTAssertFalse(store.localizedCaseInsensitiveContains("news"))
+        XCTAssertFalse(store.localizedCaseInsensitiveContains("cloud voice"))
+        XCTAssertFalse(store.localizedCaseInsensitiveContains("voice service"))
+        XCTAssertFalse(LocalAreaConsentCopy.usageDescription.localizedCaseInsensitiveContains("news"))
+        #endif
+    }
+
+    private func privacyPolicy() throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent("docs/site/privacy.md"), encoding: .utf8)
     }
 
     /// The app view's own string literals, read from the source: exactly the strings and

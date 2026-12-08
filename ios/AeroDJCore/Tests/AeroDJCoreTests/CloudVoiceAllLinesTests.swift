@@ -314,10 +314,24 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         XCTAssertTrue(never.contains("your coordinates or your location itself"))
         XCTAssertTrue(never.contains("a local news line can name your city or area"))
         XCTAssertFalse(never.contains("your location or coordinates,"))
+        // #625: the location prompt names Apple geocoding. The news and cloud-voice sentences
+        // stay only in the builds that compile or offer those features.
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains(LocalAreaConsentCopy.appleGeocodingDisclosure))
+        XCTAssertTrue(LocalAreaConsentCopy.usageDescription.contains(LocalAreaConsentCopy.appleGeocodingDisclosure))
+        XCTAssertFalse(LocalAreaConsentCopy.body.contains("on-device voice only"), "v2 sends news and weather lines")
+        #if AERODJ_OWNER_AB || AERODJ_TESTER_VOICE
         XCTAssertTrue(LocalAreaConsentCopy.body.contains("Your coordinates and your location itself are never"))
         XCTAssertTrue(LocalAreaConsentCopy.body.contains("a local headline can name your city or area"))
-        XCTAssertFalse(LocalAreaConsentCopy.body.contains("on-device voice only"), "v2 sends news and weather lines")
-        XCTAssertTrue(LocalAreaConsentCopy.usageDescription.contains("Your location itself is never sent"))
+        #else
+        XCTAssertFalse(LocalAreaConsentCopy.body.contains("cloud voice"))
+        XCTAssertFalse(LocalAreaConsentCopy.body.contains("news source"))
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains(LocalAreaConsentCopy.nothingElseLeaves))
+        #endif
+        #if AERODJ_TESTER_VOICE && !AERODJ_OWNER_AB
+        XCTAssertTrue(LocalAreaConsentCopy.body.contains("sent to the news source"))
+        #else
+        XCTAssertFalse(LocalAreaConsentCopy.body.contains("sent to the news source"))
+        #endif
 
         let refined = "Your coordinates and your location itself are never sent, but a local news line can name your city or area."
         let privacy = try repoFile("docs/site/privacy.md")

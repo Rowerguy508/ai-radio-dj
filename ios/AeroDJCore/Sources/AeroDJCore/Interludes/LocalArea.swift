@@ -4,13 +4,19 @@ import Foundation
 //
 // Collected only with opt-in consent: the device's approximate (reduced-accuracy, when-in-use)
 // location, or a city or ZIP the listener types instead. Where it goes:
+// - Apple's geocoding service (`CLGeocoder` in `CoarseLocation+App`): the rounded coordinate
+//   when approximate location is allowed, or the city or ZIP that was typed. Every build.
 // - WeatherKit (on the device, Apple's service): the coarse coordinate, rounded to 0.1 degree.
-// - A news provider: city and region only (`newsQuery`), never a coordinate or a ZIP.
-// - Never a voice route or the TTS proxy: no voice request has a location field
+// - A news provider, only where `TesterLocalNews.isCompiledIn` (`AERODJ_TESTER_VOICE &&
+//   !AERODJ_OWNER_AB`): city and region only (`newsQuery`), never a coordinate or a ZIP.
+//   Every other build compiles a null provider and shows no news toggle.
+// - A voice route only in a build that offers the cloud voice (`AERODJ_TESTER_VOICE` or
+//   `AERODJ_OWNER_AB`), and only after that consent. No voice request has a location field
 //   (`ProxyVoiceProvider`). Lines say "here", not the place name. A fact line carries a
 //   provenance, which keeps it on the device (`VoiceRenderer.mayLeaveDevice`) unless the
-//   listener accepted cloud-voice copy v2 (`CloudVoiceScope.allLines`): then the line's words
-//   (weather, a headline) go to the voice service, still with no location field.
+//   listener accepted the current cloud-voice copy (`CloudVoiceScope.allLines`): then the
+//   line's words (weather, and a headline where news is compiled) go to the voice service,
+//   still with no location field. The App Store build does not offer this.
 // - Never a log: diagnostics are kind, code and counts.
 // Kept: the consent answer and a typed place in UserDefaults until the listener withdraws or a
 // purge-all runs (`LocalAreaStore.listen(to:)`); a resolved device area in memory only.
@@ -200,21 +206,76 @@ public final class LocalAreaStore: @unchecked Sendable {
     }
 }
 
-/// Copy for the opt-in prompt (`LocalAreaPrompt` in the app). Versioned like the cloud-voice copy.
+/// Copy for the opt-in prompt (`LocalAreaPrompt` in the app).
+///
+/// `version` is 2 (#625). Nothing reads it. `LocalAreaStore` persists `LocationConsentState`
+/// alone (`consentKey`), with no copy version, so a listener who already answered is not asked
+/// again when this number changes. Cloud-voice consent is a different store
+/// (`CloudVoiceConsentStore.decode`) and does re-ask when its own copy version changes.
 public enum LocalAreaConsentCopy {
-    public static let version = 1
-    public static let title = "Local weather and news?"
-    public static let body = """
-        OnAirly can mention your local weather and headlines between songs. It uses your approximate \
-        location only, while the app is open. Your city or region is sent to the news source, and \
-        Apple Weather gets an approximate point. Your coordinates and your location itself are never \
-        sent to the voice service. If you turn on the cloud voice, the words of weather and news \
-        lines are sent to it, and a local headline can name your city or area.
-        """
+    public static let version = 2
+
+    /// "and news" only where local news is compiled (`TesterLocalNews.isCompiledIn`).
+    public static var title: String {
+        includesLocalNews ? "Local weather and news?" : "Local weather?"
+    }
+
+    /// privacy.md, "Local news and weather", the geocoding sentence, word for word.
+    /// That service is `CLGeocoder`.
+    public static let appleGeocodingDisclosure = "To find the name of your city or region, OnAirly uses Apple's geocoding service, which works over the network: it sends Apple the rounded coordinate when you allow approximate location, or the city or ZIP you type."
+
+    /// The next sentence of that paragraph. privacy.md writes
+    /// `[Apple's Privacy Policy](https://www.apple.com/legal/privacy/)`. A prompt cannot render
+    /// the markdown link, so the URL is in parentheses. Every other word matches.
+    public static let appleHandlesData = "Apple handles WeatherKit and geocoding data under Apple's Privacy Policy (https://www.apple.com/legal/privacy/)."
+
+    /// App Store (and any build with neither news nor a cloud voice): nothing else for this
+    /// feature leaves the device.
+    public static let nothingElseLeaves = "Nothing else leaves your device for this feature."
+
+    /// Copy v1's news sentence. Shown only where local news is compiled in.
+    public static let newsSentence = "Your city or region is sent to the news source."
+
+    /// Copy v1's cloud-voice sentences. Shown only in a build that offers a cloud voice.
+    public static let cloudVoiceSentences = "Your coordinates and your location itself are never sent to the voice service. If you turn on the cloud voice, the words of weather and news lines are sent to it, and a local headline can name your city or area."
+
     public static let useApproximate = "Use approximate location"
     public static let enterPlace = "Enter a city or ZIP instead"
     public static let notNow = "Not now"
     public static let placeFieldPrompt = "City or ZIP"
-    /// NSLocationWhenInUseUsageDescription (app Info.plist).
-    public static let usageDescription = "OnAirly uses your approximate location, only while the app is open, to mention local weather and news between songs. Your location itself is never sent to the voice service."
+
+    /// NSLocationWhenInUseUsageDescription. One string for every archive: `project.yml`
+    /// generates the plist, and tester archives use that same file. It is the geocoding
+    /// disclosure, which is true in every build. It does not say that nothing else leaves,
+    /// because a tester build can also send a city to the news provider; the in-app body
+    /// says that, and only in the store build.
+    public static let usageDescription = appleGeocodingDisclosure + " " + appleHandlesData
+
+    /// Same condition as `TesterLocalNews.isCompiledIn` (`AERODJ_TESTER_VOICE && !AERODJ_OWNER_AB`).
+    public static var includesLocalNews: Bool { TesterLocalNews.isCompiledIn }
+
+    /// The builds where `CloudVoiceConsentPrompt.isCloudVoiceOfferedInThisBuild` can return
+    /// true: `AERODJ_TESTER_VOICE` (always) or `AERODJ_OWNER_AB` (when a voice is selected).
+    /// The location prompt does not know the selection, so the owner build includes the sentence.
+    public static var includesCloudVoice: Bool {
+        OwnerVoiceTrial.paidProvidersEnabled || TesterVoice.enabled
+    }
+
+    public static var leadIn: String {
+        if includesLocalNews {
+            return "OnAirly can mention your local weather and headlines between songs. It uses your approximate location only, while the app is open."
+        }
+        return "OnAirly can mention your local weather between songs. It uses your approximate location only, while the app is open."
+    }
+
+    public static var body: String {
+        var parts = [leadIn, appleGeocodingDisclosure, appleHandlesData]
+        if includesLocalNews { parts.append(newsSentence) }
+        if includesCloudVoice {
+            parts.append(cloudVoiceSentences)
+        } else if !includesLocalNews {
+            parts.append(nothingElseLeaves)
+        }
+        return parts.joined(separator: " ")
+    }
 }

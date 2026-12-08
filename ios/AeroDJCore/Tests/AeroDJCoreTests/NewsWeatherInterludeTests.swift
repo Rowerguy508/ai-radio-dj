@@ -529,7 +529,7 @@ final class NewsWeatherInterludeTests: XCTestCase {
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let project = try String(contentsOf: ios.appendingPathComponent("project.yml"), encoding: .utf8)
-        XCTAssertTrue(project.contains("INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: \(LocalAreaConsentCopy.usageDescription)\n"))
+        XCTAssertTrue(project.contains("INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: \"\(LocalAreaConsentCopy.usageDescription)\"\n"))
         XCTAssertFalse(project.contains("NSLocationAlwaysAndWhenInUseUsageDescription"), "never Always")
         let data = try Data(contentsOf: ios.appendingPathComponent("AeroDJ/Info.plist"))
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
