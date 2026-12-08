@@ -216,7 +216,7 @@ final class CloudVoiceAllLinesTests: XCTestCase {
                                                       leavesDevice: true),
                                            VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
                                   budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
-                                  revocations: NarrationRevocations()).gated(by: store)
+                                  revocations: NarrationRevocations()).gated(by: store, age: FixedAge(.adult))
         let all = l.personal + l.news + l.library + [l.transition]
         XCTAssertEqual(store.state, .undecided)
         var used = await providers(owner, all)
@@ -247,8 +247,8 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         let owner = try XCTUnwrap(trial.range(of: "#if AERODJ_OWNER_AB\n        let composition"))
         let tester = try XCTUnwrap(trial.range(of: "#elseif AERODJ_TESTER_VOICE", range: owner.upperBound..<trial.endIndex))
         let end = try XCTUnwrap(trial.range(of: "#else\n        return base", range: tester.upperBound..<trial.endIndex))
-        XCTAssertTrue(trial[owner.upperBound..<tester.lowerBound].contains(".gated(by: OwnerCloudVoice.consentStore)"))
-        XCTAssertTrue(trial[tester.upperBound..<end.lowerBound].contains(".gated(by: TesterCloudVoice.consentStore)"))
+        XCTAssertTrue(trial[owner.upperBound..<tester.lowerBound].contains(".gated(by: OwnerCloudVoice.consentStore, age: PaidVoiceAgeStore.live)"))
+        XCTAssertTrue(trial[tester.upperBound..<end.lowerBound].contains(".gated(by: TesterCloudVoice.consentStore, age: PaidVoiceAgeStore.live)"))
         XCTAssertFalse(trial.contains("cloudScope:"), "no hand-rolled scope in the app")
 
         let consent = try appSource("TesterVoiceConsent+App.swift")
@@ -360,6 +360,33 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         ] {
             XCTAssertTrue(privacy.contains(required), "privacy.md must mention: \(required)")
         }
+    }
+
+    /// #719: tester and owner `liveDefault()` and the app preparer pass the live age store.
+    /// The build with no cloud voice returns the on-device renderer and passes a nil age.
+    func testCloudVoiceSitesPassTheLiveAgeStore() throws {
+        let trial = try appSource("OwnerVoiceTrial+App.swift")
+        let owner = try XCTUnwrap(trial.range(of: "#if AERODJ_OWNER_AB\n        let composition"))
+        let tester = try XCTUnwrap(trial.range(of: "#elseif AERODJ_TESTER_VOICE", range: owner.upperBound..<trial.endIndex))
+        let end = try XCTUnwrap(trial.range(of: "#else\n        return base", range: tester.upperBound..<trial.endIndex))
+        XCTAssertTrue(trial[owner.upperBound..<tester.lowerBound].contains(".gated(by: OwnerCloudVoice.consentStore, age: PaidVoiceAgeStore.live)"))
+        XCTAssertTrue(trial[tester.upperBound..<end.lowerBound].contains(".gated(by: TesterCloudVoice.consentStore, age: PaidVoiceAgeStore.live)"))
+        let afterElse = trial[end.lowerBound...]
+        let endif = try XCTUnwrap(afterElse.range(of: "#endif"))
+        let nonCloud = String(afterElse[..<endif.lowerBound])
+        XCTAssertTrue(nonCloud.contains("return base"))
+        XCTAssertFalse(nonCloud.contains("PaidVoiceAgeStore"))
+        XCTAssertFalse(nonCloud.contains("gated"))
+
+        let deps = try appSource("AppDependencies.swift")
+        let lines = deps.components(separatedBy: "\n")
+        let flag = try XCTUnwrap(lines.firstIndex {
+            $0.trimmingCharacters(in: .whitespaces) == "#if AERODJ_TESTER_VOICE || AERODJ_OWNER_AB"
+        })
+        XCTAssertEqual(lines[flag + 1].trimmingCharacters(in: .whitespaces), "age: PaidVoiceAgeStore.live,")
+        XCTAssertEqual(lines[flag + 2].trimmingCharacters(in: .whitespaces), "#else")
+        XCTAssertEqual(lines[flag + 3].trimmingCharacters(in: .whitespaces), "age: nil,")
+        XCTAssertEqual(lines[flag + 4].trimmingCharacters(in: .whitespaces), "#endif")
     }
 
     private func appSource(_ name: String) throws -> String { try repoFile("ios/AeroDJ/\(name)") }

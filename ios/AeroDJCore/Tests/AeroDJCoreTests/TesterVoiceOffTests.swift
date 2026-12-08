@@ -84,7 +84,8 @@ final class TesterVoiceOffTests: XCTestCase {
                                               VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
                                      budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache())
         let reader: (@Sendable () -> Bool)? = checksConsent ? { @Sendable in store.isGranted } : nil
-        let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", cloudVoiceConsent: reader)
+        let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", cloudVoiceConsent: reader,
+                                       age: checksConsent ? FixedAge(.adult) : nil)
         let events = DJEventLog()
         await preparer.observe { events.add($0) }
         return Rig(preparer: preparer, consent: store, cloud: cloud, events: events)

@@ -167,9 +167,14 @@ public actor DJBreakPreparer {
     /// break rendered in a cloud voice never plays after a decline. Nil: no cloud-consent check
     /// (every build without the tester voice, and tests whose renderer has no cloud route). -Nova
     private let cloudVoiceConsent: (@Sendable () -> Bool)?
-    /// Optional 18+ answer (#267). `nil` (the default) is no age gate: prepare, take and
-    /// drop behave as on 9a1e0242. A store is opt-in; never defaulted to `NoPaidVoiceAgeAnswer`.
+    /// Optional 18+ answer (#267, #719). A store is asked at prepare and again before a
+    /// denied break may be prepared on the cloud voice. A nil age denies only on a
+    /// cloud-voice preparer (`nilAgeDeniesCloud`): consent is wired and a route leaves the
+    /// device. A preparer with no cloud-voice check keeps a nil age as no gate, so Debug,
+    /// Release and App Store builds that do not offer a cloud voice stay as they are.
     private let paidVoiceAge: (any PaidVoiceAgeProviding)?
+    /// True when a nil age must keep breaks on-device. See `paidVoiceAge`.
+    private let nilAgeDeniesCloud: Bool
     /// The renderer's routes that are not on-device and free (cloud or paid), and those that
     /// are, worked out once in `init` (Fry's nit 3 on #398: no set rebuilt per call). -Nova
     private let cloudProviderIDs: Set<String>
@@ -275,6 +280,7 @@ public actor DJBreakPreparer {
         self.bundledClips = bundledClips
         self.cloudVoiceConsent = cloudVoiceConsent
         self.paidVoiceAge = age
+        self.nilAgeDeniesCloud = cloudVoiceConsent != nil && renderer.routes.contains(where: \.leavesDevice)
         self.now = now
         // Nil default, filled in here: an async function value in a default argument is emitted
         // into every client object, and Swift 6.3.3 gives those copies a smaller async context
@@ -360,11 +366,11 @@ public actor DJBreakPreparer {
         emit(.preparing(afterTrack: k, includesBriefing: djBreak.hasBriefing))
         // Owner, Nov 9 2026: with consent to copy v2 (`.allLines`) a library station's lines may use
         // the cloud voice too; each cue is still checked by `mayLeaveDevice` as it renders. -Fry
-        // #267: if an age provider is wired and it has no yes at the start of this render,
-        // the whole break stays on-device, so a later yes cannot switch voices mid-break.
-        // `nil` age (the default) does not snapshot: existing consent/scope paths stay live,
-        // as on 9a1e0242. Consent withdrawal is a different check (`cloudVoiceWithdrawn`).
-        let deniedAtStart = paidVoiceAge.map { !PaidVoiceAgeGate.allowsCloudVoice($0) } ?? false
+        // #267 / #719: no stored yes at the start of this render keeps the whole break
+        // on-device, so a later yes cannot switch voices mid-break. A nil age does the same
+        // on a cloud-voice preparer, and is not a denial otherwise. Consent withdrawal is a
+        // different check (`cloudVoiceWithdrawn`).
+        let deniedAtStart = paidVoiceAge.map { !PaidVoiceAgeGate.allowsCloudVoice($0) } ?? nilAgeDeniesCloud
         let renderer: VoiceRenderer?
         if deniedAtStart {
             renderer = self.renderer.onDeviceOnly
@@ -913,7 +919,7 @@ public actor DJBreakPreparer {
     /// is cleared (no skip is reported) and `true` is returned so the session can prepare it
     /// again. Anything else: `false`, and the on-device break stays.
     public func releaseBreakPreparedWhileDenied(afterTrack k: Int) -> Bool {
-        let ageAllows = paidVoiceAge.map { PaidVoiceAgeGate.allowsCloudVoice($0) } ?? true
+        let ageAllows = paidVoiceAge.map { PaidVoiceAgeGate.allowsCloudVoice($0) } ?? !nilAgeDeniesCloud
         guard eligibleForUpgrade(k), !cloudVoiceWithdrawn, ageAllows, eligibleForUpgrade(k) else { return false }
         preparedWhileDenied.remove(k)
         tasks[k] = nil      // finished (its result is set); `prepare` needs the slot free

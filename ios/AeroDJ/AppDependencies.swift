@@ -102,6 +102,11 @@ struct AppDependencies {
                                            DJLongFormRouteState.shared.preparerTalkOverEnabled(talkoverFlag: DJTalkoverFlag.isEnabled())
                                        },
                                        cloudVoiceConsent: TesterCloudVoiceConsentHooks.preparerConsent,
+                                       #if AERODJ_TESTER_VOICE || AERODJ_OWNER_AB
+                                       age: PaidVoiceAgeStore.live,
+                                       #else
+                                       age: nil,
+                                       #endif
                                        bundledClips: bundledClips)
         // Tester and owner A/B builds (Echo's N2 on #395, #433): a decline drops prepared cloud breaks and cached cloud clips.
         TesterCloudVoiceConsentHooks.attach(preparer: preparer, renderer: voice)

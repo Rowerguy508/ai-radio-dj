@@ -8,9 +8,9 @@ import XCTest
 // 18+ gate for the cloud voice (Orion + owner, 2026-10-29: Pro voice is 18+, the app stays 13+).
 // Re-cut of #267's intent onto current integration: the Keychain store, ProVoiceAccess.requiringAdult,
 // compose's `.ageNotConfirmed`, the preparer's drop/take/re-prepare path, and one voice per break.
-// The live app is not wired (no age on the tester/owner renderer or preparerConsent) until #281's
-// age step lands; nil age is no gate, not `NoPaidVoiceAgeAnswer`. All providers and storage are
-// in-process fakes: no network, no proxy, no Keychain writes. -Atlas
+// #719: a nil age on a cloud-voice path is a denial. The tester and owner live renderers and the
+// app preparer pass PaidVoiceAgeStore.live. Builds with no cloud voice leave the age nil.
+// All providers and storage are in-process fakes: no network, no proxy, no Keychain writes. -Atlas
 
 struct FixedAge: PaidVoiceAgeProviding {
     let answer: PaidVoiceAgeAnswer
@@ -428,32 +428,122 @@ final class PaidVoiceAgeGateTests: XCTestCase {
         XCTAssertEqual(renderer.cloudScope(), .noLines)
     }
 
-    /// The gate is opt-in and unwired until #281's age step lands. `gated(by:)`, compose,
-    /// and a preparer with no age argument must keep the 9a1e0242 consent-only rule when
-    /// consent is granted. This would fail if the default age were `NoPaidVoiceAgeAnswer`
-    /// (unanswered), which would pin the scope at `.noLines` and keep the break on-device.
-    func testExistingConsentPathWithNoAgeProviderStillAllowsTheCloudVoice() async {
+    /// Replaces `testExistingConsentPathWithNoAgeProviderStillAllowsTheCloudVoice`, which expected
+    /// a nil age to allow the cloud voice. A nil age is a denial even when consent is accepted
+    /// and a cloud route is present: the gated scope is `.noLines`. A cloud-voice preparer
+    /// (consent wired, route leaves the device) whose renderer would otherwise send a presenter
+    /// line off-device prepares that break on-device.
+    func testNilAgeIsDeniedEvenWithConsentAcceptedAndACloudRoute() async {
         let store = CloudVoiceConsentStore.inMemory(.accepted)
-        let cloud = AgeCloudFake()
-        let renderer = VoiceRenderer(
-            routes: [VoiceRoute(providerID: "cloud", provider: cloud, voice: djVoice, leavesDevice: true),
+        XCTAssertEqual(store.scope, .allLines, "consent itself is still a grant")
+        let gatedCloud = AgeCloudFake()
+        let gated = VoiceRenderer(
+            routes: [VoiceRoute(providerID: "cloud", provider: gatedCloud, voice: djVoice, leavesDevice: true),
                      VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
             budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache())
             .gated(by: store)
-        XCTAssertEqual(renderer.cloudScope(), store.scope)
-        XCTAssertNotEqual(renderer.cloudScope(), .noLines, "consent granted, no age wired")
+        XCTAssertEqual(gated.cloudScope(), .noLines)
+        XCTAssertEqual(gatedCloud.calls, 0)
 
-        let decision = await ProVoiceAccess(entitlement: FixedEntitlement(pro), consent: FixedConsent(true)).decision()
-        XCTAssertEqual(decision, .allowed)
-        let composition = compose(decision)
-        XCTAssertEqual(composition.decision, .included(catalogIndex: 0), "compose has no implicit age omit")
-        XCTAssertEqual(composition.routes.first?.providerID, PremiumVoiceRoutes.providerID)
-
-        let p = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { false },
+        let cloud = AgeCloudFake()
+        let open = VoiceRenderer(
+            routes: [VoiceRoute(providerID: "cloud", provider: cloud, voice: djVoice, leavesDevice: true),
+                     VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
+            budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache())
+        XCTAssertEqual(open.cloudScope(), .transitionsOnly, "without the age gate this renderer would use the cloud route")
+        let p = DJBreakPreparer(renderer: open, userID: "u", stationID: "s", talkOverEnabled: { false },
                                 cloudVoiceConsent: { store.isGranted })
+        await p.prepare(presenterBreak(afterTrack: 0), deadline: .seconds(10), onDeviceOnly: false)
+        let used = providers(await readyOutcome(p, 0))
+        XCTAssertEqual(used, ["device"])
+        XCTAssertEqual(cloud.calls, 0)
+    }
+
+    func testStoredNoIsDeniedAndConsentAndProAreNotRead() async {
+        let age = store(.notAdult)
+        let consent = CountingConsent(true)
+        let entitlement = CountingEntitlementForAge(pro)
+        let decision = await ProVoiceAccess(entitlement: entitlement, consent: consent).requiringAdult(age).decision()
+        XCTAssertEqual(decision, .denied(.ageNotConfirmed))
+        XCTAssertEqual(consent.reads, 0, "consent is not read")
+        XCTAssertEqual(entitlement.reads, 0, "Pro is not read")
+        let accepted = CloudVoiceConsentStore.inMemory(.accepted)
+        let renderer = VoiceRenderer(routes: device(), budget: VoiceBudget(dailyCapMicrodollars: 0),
+                                     cache: InMemoryAudioCache()).gated(by: accepted, age: age)
+        XCTAssertEqual(renderer.cloudScope(), .noLines)
+    }
+
+    func testStoredYesPlusConsentIsAllowed() async {
+        let age = store(.adult)
+        let accepted = CloudVoiceConsentStore.inMemory(.accepted)
+        let allowed = VoiceRenderer(routes: device(), budget: VoiceBudget(dailyCapMicrodollars: 0),
+                                    cache: InMemoryAudioCache()).gated(by: accepted, age: age)
+        XCTAssertEqual(allowed.cloudScope(), .allLines)
+        let declined = CloudVoiceConsentStore.inMemory(.declined)
+        let refused = VoiceRenderer(routes: device(), budget: VoiceBudget(dailyCapMicrodollars: 0),
+                                    cache: InMemoryAudioCache()).gated(by: declined, age: age)
+        XCTAssertEqual(refused.cloudScope(), .noLines, "a yes without consent stays off")
+        let (p, cloud) = rig(age: age)
         await p.prepare(presenterBreak(afterTrack: 0), deadline: .seconds(10), onDeviceOnly: false)
         let used = providers(await readyOutcome(p, 0))
         XCTAssertEqual(used, ["cloud"])
         XCTAssertEqual(cloud.calls, 1)
+    }
+
+    func testUnansweredAgeIsDenied() async {
+        let age = store(.unanswered)
+        XCTAssertFalse(PaidVoiceAgeGate.allowsCloudVoice(age))
+        XCTAssertFalse(PaidVoiceAgeGate.allowsCloudVoice(NoPaidVoiceAgeAnswer()))
+        let consent = CountingConsent(true)
+        let entitlement = CountingEntitlementForAge(pro)
+        let decision = await ProVoiceAccess(entitlement: entitlement, consent: consent).requiringAdult(age).decision()
+        XCTAssertEqual(decision, .denied(.ageNotConfirmed))
+        XCTAssertEqual(consent.reads, 0)
+        XCTAssertEqual(entitlement.reads, 0)
+        let accepted = CloudVoiceConsentStore.inMemory(.accepted)
+        let renderer = VoiceRenderer(routes: device(), budget: VoiceBudget(dailyCapMicrodollars: 0),
+                                     cache: InMemoryAudioCache()).gated(by: accepted, age: age)
+        XCTAssertEqual(renderer.cloudScope(), .noLines)
+        let (p, cloud) = rig(age: age)
+        await p.prepare(presenterBreak(afterTrack: 0), deadline: .seconds(10), onDeviceOnly: false)
+        let used = providers(await readyOutcome(p, 0))
+        XCTAssertEqual(used, ["device"])
+        XCTAssertEqual(cloud.calls, 0)
+    }
+
+    func testPersistedYesSurvivesANewStoreInstance() {
+        let storage = InMemoryPaidVoiceAgeStorage()
+        let first = PaidVoiceAgeStore(storage: storage)
+        XCTAssertEqual(first.answer, .unanswered)
+        first.record(isAdult: true)
+        let second = PaidVoiceAgeStore(storage: storage)
+        XCTAssertEqual(second.answer, .adult)
+        XCTAssertTrue(second.isAdultConfirmed)
+        XCTAssertTrue(PaidVoiceAgeGate.allowsCloudVoice(second))
+    }
+
+    /// The owner trial is not exempt. The skip lived in this file; a stored yes is required
+    /// on every build, and this build's unanswered answer is a denial.
+    func testOwnerTrialWithNoAnswerIsDenied() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("Sources/AeroDJCore/Purchases/PaidVoiceAgeGate.swift"),
+                                encoding: .utf8)
+        XCTAssertFalse(source.contains("." + "owner" + "Trial"), "the owner trial must not skip the age check")
+        XCTAssertFalse(source.contains("isRequiredInThisBuild"), "the age check is not switched off per build")
+        XCTAssertFalse(PaidVoiceAgeGate.allowsCloudVoice(store(.unanswered)))
+        XCTAssertFalse(PaidVoiceAgeGate.allowsCloudVoice(store(.notAdult)))
+        let consent = CountingConsent(true)
+        let entitlement = CountingEntitlementForAge(pro)
+        let decision = await ProVoiceAccess(entitlement: entitlement, consent: consent)
+            .requiringAdult(store(.unanswered)).decision()
+        XCTAssertEqual(decision, .denied(.ageNotConfirmed))
+        XCTAssertEqual(consent.reads, 0)
+        XCTAssertEqual(entitlement.reads, 0)
+        #if AERODJ_OWNER_AB
+        let trial = await ProVoiceAccess.ownerTrial.requiringAdult(FixedAge(.unanswered)).decision()
+        XCTAssertEqual(trial, .denied(.ageNotConfirmed))
+        let yes = await ProVoiceAccess.ownerTrial.requiringAdult(FixedAge(.adult)).decision()
+        XCTAssertEqual(yes, .ownerTrial)
+        #endif
     }
 }
