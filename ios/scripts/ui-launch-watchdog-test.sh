@@ -1265,4 +1265,84 @@ set -e
 [[ -f $tmp/after-pid ]] || fail "cmd_pid was not recorded after the final wait"
 [[ ! -s $tmp/after-pid ]] || fail "cmd_pid still set after the final wait: $(cat "$tmp/after-pid")"
 
+# The three hooks above (signal-pid, signal-pgid, cmd-pid-cleared) run with
+# the fake clock and must still take effect. Without the clock they are
+# ignored: one skip line, and the real kill target / no pid file.
+# A reverted gate honors FORCE_SIGNAL_*=bogus, does not signal the sleep,
+# and the exit is not a signal death.
+skip_count() {
+  printf '%s\n' "$1" | grep -c -F "$2" || true
+}
+printf 'CASE force-pid-no-clock\n' >&2
+fpid_t0=$SECONDS
+set +e
+fpid=$(perl -e 'alarm 15; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_FORCE_SIGNAL_PID=bogus \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 2>&1)
+fpid_code=$?
+set -e
+printf 'CASE force-pid-no-clock done %ss exit %s\n' "$((SECONDS - fpid_t0))" "$fpid_code" >&2
+[[ $fpid_code -gt 128 ]] \
+  || fail "FORCE_SIGNAL_PID was honored without the fake clock: exited $fpid_code"
+[[ $(skip_count "$fpid" 'ui-launch-watchdog: skip DUO_LAUNCH_FORCE_SIGNAL_PID, fake clock is unset') -eq 1 ]] \
+  || fail "FORCE_SIGNAL_PID was honored without the fake clock"
+[[ $fpid != *'not a pid above 1 (bogus)'* ]] \
+  || fail "FORCE_SIGNAL_PID was honored without the fake clock"
+
+printf 'CASE force-pgid-no-clock\n' >&2
+fpg_t0=$SECONDS
+set +e
+fpg=$(perl -e 'alarm 15; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_FORCE_SIGNAL_PGID=bogus \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 2>&1)
+fpg_code=$?
+set -e
+printf 'CASE force-pgid-no-clock done %ss exit %s\n' "$((SECONDS - fpg_t0))" "$fpg_code" >&2
+[[ $fpg_code -gt 128 ]] \
+  || fail "FORCE_SIGNAL_PGID was honored without the fake clock: exited $fpg_code"
+[[ $(skip_count "$fpg" 'ui-launch-watchdog: skip DUO_LAUNCH_FORCE_SIGNAL_PGID, fake clock is unset') -eq 1 ]] \
+  || fail "FORCE_SIGNAL_PGID was honored without the fake clock"
+[[ $fpg != *'not a pid above 1 (bogus)'* ]] \
+  || fail "FORCE_SIGNAL_PGID was honored without the fake clock"
+
+printf 'CASE after-wait-no-clock\n' >&2
+rm -f "$tmp/after-pid-noclock"
+set +e
+anoc=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_AFTER_WAIT_PID="$tmp/after-pid-noclock" \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+anoc_code=$?
+set -e
+[[ $anoc_code -eq 0 ]] || fail "AFTER_WAIT_PID no-clock run exited $anoc_code, want 0"
+[[ $(skip_count "$anoc" 'ui-launch-watchdog: skip DUO_LAUNCH_AFTER_WAIT_PID, fake clock is unset') -eq 1 ]] \
+  || fail "AFTER_WAIT_PID was honored without the fake clock"
+[[ ! -e $tmp/after-pid-noclock ]] \
+  || fail "AFTER_WAIT_PID was honored without the fake clock"
+
 echo "OK: UI launch watchdog script tests"
