@@ -108,11 +108,17 @@
 #                                   A poll does not start the next tick until this catches up
 #                                   or the command has exited, so the result does not depend on
 #                                   how slow the runner is to schedule either process.
-#   DUO_LAUNCH_FORCE_SIGNAL_PID     test-only. The pid-only kill signals this instead of
-#                                   cmd_pid, and takes that path. Unset in production.
-#   DUO_LAUNCH_FORCE_SIGNAL_PGID    test-only. The group kill uses this pgid. Unset in production.
-#   DUO_LAUNCH_AFTER_WAIT_PID       test-only file. After the final wait, the (cleared)
-#                                   cmd_pid is written here. Unset in production.
+#   DUO_LAUNCH_FORCE_SIGNAL_PID     test-only, and only when DUO_LAUNCH_FAKE_CLOCK is set.
+#                                   The pid-only kill signals this instead of cmd_pid.
+#                                   Without the fake clock it is ignored and one skip line
+#                                   is logged. Unset in production.
+#   DUO_LAUNCH_FORCE_SIGNAL_PGID    test-only, and only when DUO_LAUNCH_FAKE_CLOCK is set.
+#                                   The group kill uses this pgid. Without the fake clock
+#                                   it is ignored and one skip line is logged.
+#   DUO_LAUNCH_AFTER_WAIT_PID       test-only file, and only when DUO_LAUNCH_FAKE_CLOCK is
+#                                   set. After the final wait, the cleared cmd_pid is
+#                                   written here. Without the fake clock it is ignored and
+#                                   one skip line is logged. Unset in production.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -399,6 +405,22 @@ signal_checked() {
   echo "ui-launch-watchdog: skip $sig ($kind), target is not a pid above 1 (${id:-empty})" >&2
 }
 
+# 0 when a test hook may change behavior. These three hooks are ignored
+# unless the fake clock is set, so a real run that inherited one of them
+# keeps the real kill target and does not write the pid file. One skip
+# line per hook, even if stop_command_tree runs more than once.
+fake_clock_hook() {
+  local name=$1
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    return 0
+  fi
+  if [[ ! -e $work/ignored-$name ]]; then
+    : > "$work/ignored-$name"
+    echo "ui-launch-watchdog: skip $name, fake clock is unset" >&2
+  fi
+  return 1
+}
+
 # TERM, then KILL after KILL_WAIT, every live member of the command's group.
 # Called when the copier is gone or a recovery ends, including after the
 # leader has exited: `sleep 300 &` outlives `exec yes` and holds the fifo.
@@ -418,13 +440,14 @@ stop_command_tree() {
     pgid=$cmd_pid
   fi
   signal_pid=$cmd_pid
-  # Test hooks, unset in production. They do not change which process
-  # cmd_alive sees; they only change the kill target.
-  if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PID:-} ]]; then
+  # Test hooks, unset in production, and only with the fake clock. They do
+  # not change which process cmd_alive sees; they only change the kill
+  # target. The self-group check below still runs on whatever pgid we keep.
+  if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PID:-} ]] && fake_clock_hook DUO_LAUNCH_FORCE_SIGNAL_PID; then
     signal_pid=$DUO_LAUNCH_FORCE_SIGNAL_PID
     self_pgid=
   fi
-  if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PGID:-} ]]; then
+  if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PGID:-} ]] && fake_clock_hook DUO_LAUNCH_FORCE_SIGNAL_PGID; then
     pgid=$DUO_LAUNCH_FORCE_SIGNAL_PGID
   fi
   # pgid 0 is every process in the session. Our own group is the step shell.
@@ -824,7 +847,7 @@ status=$?
 # our child and the kernel may reuse it. Clearing it keeps a late signal
 # from reaching whatever now owns that number.
 cmd_pid=
-if [[ -n ${DUO_LAUNCH_AFTER_WAIT_PID:-} ]]; then
+if [[ -n ${DUO_LAUNCH_AFTER_WAIT_PID:-} ]] && fake_clock_hook DUO_LAUNCH_AFTER_WAIT_PID; then
   printf '%s' "$cmd_pid" > "$DUO_LAUNCH_AFTER_WAIT_PID"
 fi
 # Reap the log copier so stdout and wlog are complete before we decide the
