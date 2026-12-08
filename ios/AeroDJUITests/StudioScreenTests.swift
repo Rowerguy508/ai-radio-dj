@@ -165,8 +165,7 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertFalse(any["folded.outer.upNext"].exists, "#537: no NEXT row when closed")
         XCTAssertFalse(shows(app, "Playing from"), "#537: no Playing-from row when closed")
         // Mockup D (-Nova): Queue moved from ⋯ to the rail; Tune stays in ⋯.
-        XCTAssertTrue(app.buttons["queue.affordance"].isHittable, "D: Queue is a rail button")
-        XCTAssertTrue(any["folded.closedRail"].buttons["queue.affordance"].exists, "D: Queue on the rail")
+        XCTAssertTrue(app.buttons["queue.affordance"].isHittable, "Queue stays reachable")
         XCTAssertFalse(app.buttons["transport.tune"].exists, "#537: Tune is in ⋯, not on the closed screen")
         XCTAssertFalse(any["dj.micDown"].exists, "#537: no Mic down chip")
         XCTAssertTrue(any["station.title"].exists, "the header still names the station")
@@ -1295,13 +1294,12 @@ final class StudioScreenTests: XCTestCase {
                            "a phone-width layout does not show the up-next timeline")
             let play = app.buttons["transport.playPause"]
             let ready = app.descendants(matching: .any)["dj.ready"]
-            // Mockup D (-Nova): Play/Pause is on the full-height trailing rail, so it is beside
-            // the DJ line, never over it: the line sits in the column leading of the rail.
-            let rail = app.descendants(matching: .any)["folded.closedRail"]
-            XCTAssertTrue(rail.exists, "D: the closed rail\n\(app.debugDescription)")
-            XCTAssertTrue(rail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY)), "D: play on the rail")
-            XCTAssertLessThanOrEqual(ready.frame.maxX, rail.frame.minX + 1,
-                                     "the DJ line stays in the column, clear of the rail")
+            // The J rail holds Play. The DJ line stays above that button.
+            let rail = app.descendants(matching: .any)["jrail.container"]
+            XCTAssertTrue(rail.waitForExistence(timeout: 5), "the J rail\n\(app.debugDescription)")
+            XCTAssertTrue(rail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY)), "play is on the J")
+            XCTAssertLessThanOrEqual(ready.frame.maxY, play.frame.minY + 1,
+                                     "the DJ line stays above Pause")
         }
         XCTAssertTrue(app.buttons["transport.playPause"].exists)
         save(app, isOpenLayout ? "open-ready-no-break" : "closed-ready-line")
@@ -1364,13 +1362,12 @@ final class StudioScreenTests: XCTestCase {
         let frames = "window \(window) onAir \(pill) scrubber \(scrubber.frame) play \(play.frame)"
         XCTAssertGreaterThanOrEqual(pill.minY, window.minY, "ON AIR on screen without scrolling: \(frames)")
         XCTAssertLessThanOrEqual(pill.maxY, window.maxY, "ON AIR on screen without scrolling: \(frames)")
-        // Mockup D (-Nova): the scrubber and the transport are on the trailing rail, so ON AIR
-        // is pinned in the column leading of them rather than above them.
-        let rail = any["folded.closedRail"]
-        XCTAssertTrue(rail.exists, "D: the closed rail\n\(app.debugDescription)")
+        // The J holds the scrubber. ON AIR stays above Pause.
+        let rail = any["jrail.container"]
+        XCTAssertTrue(rail.exists, "the J rail\n\(app.debugDescription)")
         XCTAssertTrue(rail.frame.contains(CGPoint(x: scrubber.frame.midX, y: scrubber.frame.midY)),
-                      "D: the scrubber is on the rail: \(frames)")
-        XCTAssertLessThanOrEqual(pill.maxX, rail.frame.minX + 1, "ON AIR clear of the rail's scrubber and transport: \(frames)")
+                      "the scrubber is on the J: \(frames)")
+        XCTAssertLessThanOrEqual(pill.maxY, play.frame.minY + 1, "ON AIR stays above Pause: \(frames)")
         XCTAssertTrue(play.isHittable, "Play/pause stays reachable at AX5")
         // #345 review: the pinned pill must not cover the TEST STATION tag (capture mode
         // always shows it; a real station has none, so only check it when it exists).
@@ -2059,9 +2056,14 @@ final class StudioScreenTests: XCTestCase {
         // Mockup D (-Nova): the closed screen's full-height `folded.closedRail` (sort priority 0
         // after the column) is the same case.
         let openRail = app.descendants(matching: .any)["folded.systemBar"]
+        let jRail = app.descendants(matching: .any)["jrail.container"]
         let rail = openRail.exists ? openRail : app.descendants(matching: .any)["folded.closedRail"]
+        let onJRail = jRail.exists && jRail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY))
         let onRail = rail.exists && rail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY))
-        if onRail {
+        if onJRail {
+            XCTAssertLessThanOrEqual(titleEl.frame.maxX, play.frame.minX + 1,
+                                     "\(title) is left of Pause on the J")
+        } else if onRail {
             XCTAssertLessThanOrEqual(titleEl.frame.maxX, rail.frame.minX + 1, "\(title) is in a column read before the rail transport")
         } else {
             XCTAssertLessThan(titleEl.frame.minY, play.frame.minY, "\(title) is read before the transport")
@@ -2069,10 +2071,13 @@ final class StudioScreenTests: XCTestCase {
         if let status {
             let statusEl = tightest(app, status)
             XCTAssertTrue(statusEl.exists, status)
-            XCTAssertLessThanOrEqual(titleEl.frame.minY, statusEl.frame.minY, "\(title) is read before \(status)")
-            if onRail {
+            if onJRail {
+                XCTAssertFalse(statusEl.frame.intersects(play.frame), "\(status) overlaps Pause")
+            } else if onRail {
+                XCTAssertLessThanOrEqual(titleEl.frame.minY, statusEl.frame.minY, "\(title) is read before \(status)")
                 XCTAssertLessThanOrEqual(statusEl.frame.maxX, rail.frame.minX + 1, "\(status) is in a column read before the rail transport")
             } else {
+                XCTAssertLessThanOrEqual(titleEl.frame.minY, statusEl.frame.minY, "\(title) is read before \(status)")
                 XCTAssertLessThanOrEqual(statusEl.frame.minY, play.frame.minY, "\(status) is read before the transport")
             }
         }

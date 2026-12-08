@@ -72,7 +72,8 @@ final class LiquidGlassTransportTests: XCTestCase {
         let skipWidth = app.buttons["transport.skip"].frame.width
         let openRail = app.descendants(matching: .any)["folded.systemBar"]
         let onOpenRail = openRail.exists && openRail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY))
-        if onOpenRail || app.descendants(matching: .any)["folded.closedRail"].exists {
+        let onJRail = app.descendants(matching: .any)["jrail.container"].exists
+        if onOpenRail || app.descendants(matching: .any)["folded.closedRail"].exists || onJRail {
             // Both rails (#542 open rail, #545 closed rail) draw the transport on a 44 pt plate
             // (DuoVerticalRail). The glass must not grow it, and it never drops below 44.
             XCTAssertEqual(play.frame.width, 44, accuracy: 1, "Play/Pause size on rail (\(mode.rawValue))")

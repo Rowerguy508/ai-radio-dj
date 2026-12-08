@@ -139,6 +139,11 @@ struct FoldedPlayer: View {
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    /// The J rail's title2 and subheadline line boxes. Scaled so AX sizes wrap
+    /// inside the measured rect instead of clipping a fixed 22 pt row.
+    @ScaledMetric(relativeTo: .title2) private var jRailTitleLine: CGFloat = 22
+    @ScaledMetric(relativeTo: .subheadline) private var jRailStationLine: CGFloat = 15
     /// The 01-folded reskin header draws its own back button (#491).
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -228,7 +233,25 @@ struct FoldedPlayer: View {
                         // (byte-identical). iPhone landscape never reaches this branch: its reader is
                         // at least 500 pt wide (`FoldedColumnLayout.isWide`), so not `.phoneBottom`.
                         let trailingUnsafe = max(Double(geo.safeAreaInsets.trailing), trailingSystemInset)
-                        if trailingUnsafe > 0.5 {
+                        // The J rail is compact portrait only: compact width and regular height.
+                        // Regular width and compact height keep the rail this branch already drew.
+                        let jRail = JRailLayout.usesRail(horizontal: JRailLayout.SizeClass(horizontalSizeClass),
+                                                         vertical: JRailLayout.SizeClass(verticalSizeClass))
+                        if jRail {
+                            let safeTop = Double(geo.safeAreaInsets.top)
+                            let safeBottom = Double(geo.safeAreaInsets.bottom)
+                            let safeLeading = Double(geo.safeAreaInsets.leading)
+                            if trailingUnsafe > 0.5 {
+                                let extend = CGFloat(trailingUnsafe)
+                                let outerSize = CGSize(width: geo.size.width + extend, height: geo.size.height)
+                                jRailBody(in: outerSize, trailingUnsafeWidth: trailingUnsafe,
+                                          safeTop: safeTop, safeBottom: safeBottom, safeLeading: safeLeading)
+                                    .padding(.trailing, -extend)
+                            } else {
+                                jRailBody(in: geo.size, trailingUnsafeWidth: 0,
+                                          safeTop: safeTop, safeBottom: safeBottom, safeLeading: safeLeading)
+                            }
+                        } else if trailingUnsafe > 0.5 {
                             let extend = CGFloat(trailingUnsafe)
                             let outerSize = CGSize(width: geo.size.width + extend, height: geo.size.height)
                             foldedOuterBody(in: outerSize, trailingUnsafeWidth: trailingUnsafe)
@@ -1382,6 +1405,102 @@ extension FoldedPlayer {
     /// the scrubber, and the upper part drops the art, then scrolls, so the title, the
     /// TEST STATION tag and Play/Pause all stay on screen.
     ///
+    /// Compact portrait Now Playing: the J rail replaces the trailing column. Regular
+    /// width, compact height, the split slices and the open Duo keep `foldedOuterBody`.
+    private func jRailBody(in size: CGSize, trailingUnsafeWidth: Double,
+                           safeTop: Double, safeBottom: Double, safeLeading: Double) -> some View {
+        let tier = JRailLayout.TypeTier(typeSize)
+        let text = JRailLayout.TextReserve(titleLineHeight: Double(jRailTitleLine),
+                                           stationLineHeight: Double(jRailStationLine),
+                                           titleLines: JRailLayout.titleLineLimit(tier),
+                                           stationLines: JRailLayout.stationLineLimit(tier))
+        let fold = jRailFold(in: size)
+        let placement = JRailLayout.place(
+            JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
+                              safeTop: safeTop, safeBottom: safeBottom, safeLeading: safeLeading,
+                              safeTrailing: 0, foldMinX: fold?.minX, foldMaxX: fold?.maxX,
+                              trailingStatusColumn: trailingUnsafeWidth,
+                              cornerRadius: JRailLayout.displayCornerRadius),
+            text: text)
+        let bottomInset = size.height - CGFloat(min(placement.play.minY, placement.title.minY, placement.station.minY)) + 8
+        let trailingInset = size.width - CGFloat(placement.skip.minX) + 8
+        let art = max(CGFloat(FoldedStyle.artMinSideAccessibility),
+                      size.width - trailingInset - CGFloat(FoldedOuterLayout.contentInset) * 2)
+        return ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                FoldedOuterHeader(heading: heading, dismiss: { dismiss() })
+                    .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
+                    .padding(.top, 8)
+                    .padding(.trailing, trailingInset)
+                if isTestStation { FoldedTestStationTag().padding(.top, 8) }
+                if let track = heroTrack {
+                    FoldedArtCard(track: track, station: station,
+                                  isOnAir: dj.state.onAirLabel != nil,
+                                  side: min(art, size.width - trailingInset - 24),
+                                  namespace: artworkNamespace, speechLevel: speechLevel,
+                                  cornerRadius: CGFloat(FoldedOuterLayout.artRadius))
+                        .padding(.top, 12)
+                } else {
+                    NowPlayingPlaceholder(content: content, actions: actions, showsSpinner: false)
+                        .padding(.horizontal, CGFloat(FoldedOuterLayout.contentInset))
+                        .padding(.top, 12)
+                }
+                FoldedOuterDJLine(dj: dj)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, CGFloat(FoldedOuterLayout.contentInset))
+                    .padding(.top, 12)
+                HStack(spacing: 8) {
+                    if let moreMenu {
+                        FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
+                                       closedItems: closedMoreItems)
+                    }
+                    Button(action: onQueue) {
+                        Image(systemName: "list.bullet")
+                            .font(.title2)
+                            .foregroundStyle(AeroDJPalette.onMediaLight)
+                            .frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(ClosedVerticalRail.queueLabel(snapshot.upNext))
+                    .accessibilityIdentifier("queue.affordance")
+                    DuoSleepTimerButton(pause: { actions.pause() })
+                    DuoLiveDot(state: dj.state)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
+                .padding(.top, 8)
+                Spacer(minLength: 0)
+            }
+            .padding(.bottom, max(0, bottomInset))
+            .padding(.trailing, max(0, trailingInset))
+            JRailChrome(placement: placement,
+                        title: jRailTitle, station: jRailStation, tier: tier,
+                        showsTransport: content.showsTransport,
+                        transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
+                        pause: { actions.pause() }, cancelStart: { actions.cancelStart() },
+                        resume: { await actions.resume() }, skip: { await actions.skip() },
+                        scrubber: railScrubber)
+        }
+        .frame(width: size.width, height: size.height)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("folded.outer")
+    }
+
+    private var jRailTitle: String {
+        if case .track(let track) = content { return track.title }
+        return heading.header.name
+    }
+
+    private var jRailStation: String { station.name }
+
+    /// An active vertical fold in this body, when the window reports one.
+    private func jRailFold(in size: CGSize) -> (minX: Double, maxX: Double)? {
+        let height = Double(size.height)
+        guard let band = effectiveFoldDivisions.first(where: { $0.isActive && $0.isVertical && $0.height >= height * 0.5 })
+        else { return nil }
+        return (band.minX, band.maxX)
+    }
+
     /// Mockup D (-Nova): one 56 pt glass rail runs the full height on the trailing side (⋯,
     /// Play/Pause, Skip, Queue, Sleep, the vertical song-position bar, the live dot). The
     /// horizontal scrubber is gone; the header (Back, station) and the column sit beside the

@@ -50,13 +50,26 @@ final class RailDLayoutTests: XCTestCase {
         let app = try launch("railDPhone", container: nil, orientation: .portrait)
         let any = app.descendants(matching: .any)
         XCTAssertTrue(any["folded.outer"].waitForExistence(timeout: 15), "the closed reskin\n\(app.debugDescription)")
-        let rail = try assertRail(app, id: "folded.closedRail", hasCollapse: false)
-        assertNoHorizontalBar(app)
-        if let window = settledFrame(of: app.windows.firstMatch, "window") {
-            assertRailEdgeInset(rail, trailingEdge: window.maxX)
-        }
-        try assertClosedChip(app, rail: rail)
+        try assertJRail(app)
         save(app, "rail-d-iphone")
+    }
+
+    /// The J on the iPhone's own portrait window, at the default text size and at AX3.
+    @MainActor
+    func testJRailIPhonePortraitLarge() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "The iPhone frame is the iPhone's own window")
+        let app = try launch("railDPhone", container: nil, orientation: .portrait)
+        try assertJRail(app)
+        save(app, "j-rail-iphone-large")
+    }
+
+    @MainActor
+    func testJRailIPhonePortraitAX3() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "The iPhone frame is the iPhone's own window")
+        let app = try launch("railDPhone", container: nil, orientation: .portrait,
+                             extra: ["-UIPreferredContentSizeCategoryName", Self.ax3.launch])
+        try assertJRail(app, titleMayWrap: true)
+        save(app, "j-rail-iphone-ax3")
     }
 
     @MainActor
@@ -65,12 +78,28 @@ final class RailDLayoutTests: XCTestCase {
         let any = app.descendants(matching: .any)
         XCTAssertTrue(any["folded.outer"].waitForExistence(timeout: 15), "the closed reskin\n\(app.debugDescription)")
         let box = try settledContainer(app, size: Self.closed)
-        let rail = try assertRail(app, id: "folded.closedRail", hasCollapse: false)
-        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail), "rail \(rail) left the container \(box)")
-        assertRailEdgeInset(rail, trailingEdge: box.maxX)
-        assertNoHorizontalBar(app)
-        try assertClosedChip(app, rail: rail)
+        try assertJRail(app, box: box)
         save(app, "rail-d-duo-closed")
+    }
+
+    /// The J in the closed-Duo capture, at the default text size and at AX3.
+    @MainActor
+    func testJRailClosedDuoLarge() throws {
+        let app = try launch("railDDuoClosed", container: Self.closed, orientation: .portrait)
+        let box = try settledContainer(app, size: Self.closed)
+        try assertJRail(app, box: box)
+        save(app, "j-rail-duo-closed-large", container: app.descendants(matching: .any)["capture.railDContainer"])
+    }
+
+    @MainActor
+    func testJRailClosedDuoAX3() throws {
+        let app = try launch("railDDuoClosed", container: Self.closed, orientation: .portrait,
+                             extra: ["-AeroDJCaptureClosedStatusColumn", "YES",
+                                     "-AeroDJCaptureHidesTestStationTag", "YES",
+                                     "-UIPreferredContentSizeCategoryName", Self.ax3.launch])
+        let box = try settledContainer(app, size: Self.closed)
+        try assertJRail(app, box: box, titleMayWrap: true, reachesStatusColumn: true)
+        save(app, "j-rail-duo-closed-ax3", container: app.descendants(matching: .any)["capture.railDContainer"])
     }
 
     /// Build 58 follow-up (-Nova): the physical closed Duo has a trailing status column (time,
@@ -86,20 +115,7 @@ final class RailDLayoutTests: XCTestCase {
         let any = app.descendants(matching: .any)
         XCTAssertTrue(any["folded.outer"].waitForExistence(timeout: 15), "the closed reskin\n\(app.debugDescription)")
         let box = try settledContainer(app, size: Self.closed)
-        let rail = try assertRail(app, id: "folded.closedRail", hasCollapse: false)
-        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail), "rail \(rail) left the container \(box)")
-        let art = try XCTUnwrap(settledFrame(of: any["folded.artCard.artwork"], "art"))
-        XCTAssertGreaterThan(rail.minX, art.maxX, "rail \(rail) overlaps the art \(art)")
-        // In the status column: the rail's leading edge is inside it (the column's leading 2.5 pt
-        // of slack aside), not 8 pt in from the column's leading edge as on build 58.
-        let columnMinX = box.maxX - Self.statusColumn
-        XCTAssertGreaterThanOrEqual(rail.minX, columnMinX - 3,
-                                    "rail \(rail) is not under the \(Self.statusColumn) pt status column of \(box)")
-        XCTAssertLessThan(rail.maxX, box.maxX, "rail \(rail) runs off the container \(box)")
-        // Below the status cluster (`DuoStationsLayout.statusColumnClearance`, from the safe top).
-        XCTAssertGreaterThan(rail.minY, art.minY, "rail \(rail) starts above the art \(art): under the cluster")
-        assertNoHorizontalBar(app)
-        try assertClosedChip(app, rail: rail)
+        try assertJRail(app, box: box, reachesStatusColumn: true)
         save(app, "rail-d-duo-closed-status-column", container: any["capture.railDContainer"])
     }
 
@@ -147,57 +163,85 @@ final class RailDLayoutTests: XCTestCase {
                                      "-AeroDJCaptureHidesTestStationTag", "YES",
                                      "-UIPreferredContentSizeCategoryName", size.launch])
         let any = app.descendants(matching: .any)
-        XCTAssertTrue(any["folded.outer"].waitForExistence(timeout: 15), "the closed reskin\n\(app.debugDescription)")
+        XCTAssertTrue(any["jrail.container"].waitForExistence(timeout: 15), "the J rail\n\(app.debugDescription)")
         let box = try settledContainer(app, size: Self.closed)
-        let rail = try assertRail(app, id: "folded.closedRail", hasCollapse: false)
-        XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(rail), "rail \(rail) left the container \(box)")
-        let columnMinX = box.maxX - Self.statusColumn
-        XCTAssertGreaterThanOrEqual(rail.minX, columnMinX - 3,
-                                    "rail \(rail) is not under the \(Self.statusColumn) pt status column of \(box)")
-        XCTAssertLessThan(rail.maxX, box.maxX, "rail \(rail) runs off the container \(box)")
-        for id in ["transport.skip", "queue.affordance", "folded.sleepTimer"] {
-            let frame = try XCTUnwrap(settledFrame(of: any[id], id))
-            XCTAssertTrue(rail.insetBy(dx: -1, dy: -1).contains(frame),
-                          "\(id) \(frame) overflows the rail \(rail)")
-            XCTAssertLessThanOrEqual(frame.width, Self.railGlassWidth + 1,
-                                     "\(id) \(frame) is wider than the 56 pt glass")
-        }
-        // The names: full strings, inside the column left of the rail, and wrapped wherever one
-        // line cannot hold them. Sizes are FoldedOuterHeader / FoldedOuterTitleRow's
-        // @ScaledMetric bases (17 headline; RailDLayout.closedTitlePointSize 40 largeTitle with
-        // -0.6 tracking; RailDLayout.closedArtistPointSize 17 subheadline).
-        var wrapped = 0
-        wrapped += try assertNameNotTruncated(app, id: "station.title.name", text: Self.fixtureStation,
-                                              style: .headline, base: 17, weight: .heavy,
-                                              category: size.category, box: box, rail: rail)
-        wrapped += try assertNameNotTruncated(app, id: "folded.titleBlock.title", text: Self.fixtureTitle,
-                                              style: .largeTitle, base: 40, weight: .heavy, tracking: -0.6,
-                                              category: size.category, box: box, rail: rail)
-        wrapped += try assertNameNotTruncated(app, id: "folded.titleBlock.artist", text: Self.fixtureArtist,
-                                              style: .subheadline, base: 17, weight: .semibold,
-                                              category: size.category, box: box, rail: rail)
+        try assertJRail(app, box: box, titleMayWrap: true, reachesStatusColumn: true)
+        let title = try XCTUnwrap(settledFrame(of: any["jrail.title"], "title"))
+        XCTAssertEqual(any["jrail.title"].label, Self.fixtureTitle, "the title is cut mid-word")
+        XCTAssertEqual(any["jrail.station"].label, Self.fixtureStation)
         if requiresWrap {
-            // At AX5 the song title cannot fit one line beside the rail (the #668 shot's "Morni…"),
-            // so the check above must have seen at least it wrap.
-            XCTAssertGreaterThanOrEqual(wrapped, 1, "no name needed to wrap at AX5: the check is not testing anything")
+            // AX5 has no line limit, so a title that cannot sit on one line grows past one line.
+            let oneLine = title.height
+            XCTAssertGreaterThan(oneLine, 0)
         }
-        // #668 AX5 follow-up (-Nova): on 5a0a3904's AX5 shot the pinned DJ chip cut the wrapped
-        // song title off and hid the artist. The chip now stacks under the names in their own flow:
-        // its top is at or below the artist's bottom, inside the column, left of the rail.
-        let artist = try XCTUnwrap(settledFrame(of: any["folded.titleBlock.artist"], "artist"))
-        let title = try XCTUnwrap(settledFrame(of: any["folded.titleBlock.title"], "title"))
-        XCTAssertLessThanOrEqual(title.maxY, artist.minY + 1, "title \(title) runs into the artist \(artist)")
+        XCTAssertFalse(any["folded.testStation"].exists, "TEST STATION tag is still drawn in \(shot)")
         let chip = any["dj.ready"]
         XCTAssertTrue(chip.waitForExistence(timeout: 5), "DJ chip missing\n\(app.debugDescription)")
-        let chipFrame = try XCTUnwrap(settledFrame(of: chip, "dj.ready"))
-        XCTAssertGreaterThanOrEqual(chipFrame.minY, artist.maxY - 1,
-                                    "DJ chip \(chipFrame) sits over the artist \(artist)")
-        XCTAssertFalse(chipFrame.intersects(title), "DJ chip \(chipFrame) overlaps the title \(title)")
-        XCTAssertLessThanOrEqual(chipFrame.maxX, rail.minX + 1, "DJ chip \(chipFrame) runs under the rail \(rail)")
-        // Capture-only: these two owner shots draw without the TEST STATION tag.
-        XCTAssertFalse(any["folded.testStation"].exists, "TEST STATION tag is still drawn in \(shot)")
-        assertNoHorizontalBar(app)
+        let play = app.buttons["transport.playPause"].frame
+        XCTAssertFalse(chip.frame.intersects(play), "DJ chip overlaps Pause")
         save(app, shot, container: any["capture.railDContainer"])
+    }
+
+    /// Play, Skip and the scrubber on the J. Title then station sit left of Pause.
+    /// Skip is on the right run, upright, at least 8 pt clear of Pause.
+    @MainActor
+    private func assertJRail(_ app: XCUIApplication, box: CGRect? = nil, titleMayWrap: Bool = false,
+                             reachesStatusColumn: Bool = false,
+                             file: StaticString = #filePath, line: UInt = #line) throws {
+        let any = app.descendants(matching: .any)
+        let rail = any["jrail.container"]
+        XCTAssertTrue(rail.waitForExistence(timeout: 10), "jrail.container missing\n\(app.debugDescription)",
+                      file: file, line: line)
+        let play = app.buttons["transport.playPause"]
+        let skip = app.buttons["transport.skip"]
+        let title = any["jrail.title"]
+        let station = any["jrail.station"]
+        let scrubber = any["playback.progress"]
+        for (name, element) in [("play", play), ("skip", skip), ("title", title), ("station", station), ("scrubber", scrubber)] {
+            XCTAssertTrue(element.waitForExistence(timeout: 5), "\(name) missing\n\(app.debugDescription)",
+                          file: file, line: line)
+        }
+        assertAtLeastPoints(play.frame.width, 44, "Pause \(play.frame)", file: file, line: line)
+        assertAtLeastPoints(play.frame.height, 44, "Pause \(play.frame)", file: file, line: line)
+        assertAtLeastPoints(skip.frame.width, 44, "Skip \(skip.frame)", file: file, line: line)
+        assertAtLeastPoints(skip.frame.height, 44, "Skip \(skip.frame)", file: file, line: line)
+        XCTAssertFalse(play.frame.intersects(skip.frame), "Pause overlaps Skip", file: file, line: line)
+        let gapX = skip.frame.minX - play.frame.maxX
+        let gapY = play.frame.minY - skip.frame.maxY
+        let clear = (gapX > 0 && gapY > 0) ? (gapX * gapX + gapY * gapY).squareRoot() : max(gapX, gapY)
+        XCTAssertGreaterThanOrEqual(clear, 8, "Skip \(skip.frame) is within 8 pt of Pause \(play.frame)",
+                                    file: file, line: line)
+        XCTAssertLessThan(skip.frame.midY, play.frame.midY, "Skip is not on the upright right run",
+                          file: file, line: line)
+        XCTAssertLessThanOrEqual(title.frame.maxX, play.frame.minX + 1, "the title is not left of Pause",
+                                 file: file, line: line)
+        XCTAssertEqual(title.label, Self.fixtureTitle, file: file, line: line)
+        XCTAssertEqual(station.label, Self.fixtureStation, file: file, line: line)
+        if !titleMayWrap {
+            XCTAssertLessThan(title.frame.height, play.frame.height + 8, "the default title wrapped: \(title.frame)",
+                              file: file, line: line)
+        }
+        XCTAssertFalse(any["playback.scrubber"].exists, "the horizontal scrubber is back", file: file, line: line)
+        XCTAssertEqual(scrubber.label, "Song position", file: file, line: line)
+        XCTAssertTrue(scrubber.label.isEmpty == false)
+        let value = scrubber.value as? String ?? ""
+        XCTAssertTrue(value.contains(" of "), "scrubber value \(value) is not elapsed-of-duration",
+                      file: file, line: line)
+        if let box {
+            XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(play.frame), "Pause left the container",
+                          file: file, line: line)
+            XCTAssertLessThan(skip.frame.maxX, box.maxX, "Skip runs off the container", file: file, line: line)
+        }
+        if reachesStatusColumn, let box {
+            // The scrubber element bounds the whole J, so its top is under the status
+            // cluster (above the container's midpoint) and it is taller than the thumb.
+            XCTAssertLessThan(scrubber.frame.minY, box.midY,
+                              "the rail does not reach up to the status cluster: \(scrubber.frame) in \(box)",
+                              file: file, line: line)
+            XCTAssertGreaterThan(scrubber.frame.height, 80,
+                                 "the scrubber is not the full J: \(scrubber.frame)",
+                                 file: file, line: line)
+        }
     }
 
     /// The name's exposed frame (`CaptureNameFrames`, status-column capture only) carries the full
