@@ -1384,9 +1384,10 @@ jobs:
           xcrun simctl boot "$DUO_UDID"
           xcrun simctl bootstatus "$DUO_UDID" -b
       - name: Launch watchdog and retry script tests (no simulator)
-        # Fake xcodebuild and simctl. The script tests take a few minutes, with slow cases such as
-        # 3f and the hang case running in real time. The 10-minute timeout gives headroom. Fails the
-        # job before the simulator is used if the watchdog or the retry classifier it relies on regress.
+        # Fake xcodebuild and simctl. The script tests take a few minutes; most cases run on the
+        # fake clock, and the slowest is `healthy`, which waits on real ps calls. The 10-minute
+        # timeout gives headroom. Fails the job before the simulator is used if the watchdog or
+        # the retry classifier it relies on regress.
         timeout-minutes: 10
         run: |
           ios/scripts/ui-launch-watchdog-test.sh
