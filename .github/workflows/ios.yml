@@ -53,6 +53,7 @@ jobs:
     # every output to true, so every job runs. -Atlas
     if: github.event_name != 'workflow_dispatch' || inputs.full_run == true
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       ios: ${{ steps.filter.outputs.ios || steps.force.outputs.ios }}
       core: ${{ steps.filter.outputs.core || steps.force.outputs.core }}
@@ -187,6 +188,7 @@ jobs:
     needs: [changes, mini-route]
     if: needs.changes.outputs.core == 'true'
     runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
@@ -256,6 +258,7 @@ jobs:
     if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     container: swift:6.2
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
       - name: TestFlight voice gate refuses a default device-speech upload
@@ -277,6 +280,7 @@ jobs:
     # fails with SKInternalErrorDomain Code=3 and the StoreKit tests get 0 products, wherever
     # DerivedData lives (run 41543137869). Back on the Mac only once that is fixed; see #383.
     runs-on: macos-latest
+    timeout-minutes: 100
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData
@@ -432,6 +436,7 @@ jobs:
     needs: [changes, mini-route]
     if: needs.changes.outputs.app == 'true'
     runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
+    timeout-minutes: 40
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-device
@@ -610,7 +615,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ios == 'true'
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 20
     env:
       XCODEGEN_VERSION: 2.46.0
       # sha256 of XcodeGen 2.46.0 xcodegen.zip (same pin as testflight.yml).
@@ -701,7 +706,7 @@ jobs:
     needs: [changes, mini-route]
     if: needs.changes.outputs.ios == 'true'
     runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    timeout-minutes: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 360 }}
+    timeout-minutes: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 50 }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-runtime
@@ -827,7 +832,7 @@ jobs:
     # Mini when AERODJ_SELF_HOSTED=1 (all-mini) or AERODJ_MINI_STUDIO=1 (this job only),
     # and only on a same-repo pull_request. Otherwise macos-latest.
     runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 150 }}
+    timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 240 }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-ui
@@ -1130,8 +1135,10 @@ jobs:
       - name: Collect filtered simulator logs (failure or cancel)
         # The repo is public, so artifacts are downloadable: no full `log collect` archive.
         # Only SpringBoard, testmanagerd and our own subsystem, last 2 h, as text. No secrets
-        # are in this job's env. Each `log show` is capped at 120 s and never fails the job,
-        # so a wedged simulator can't hang cleanup (#577's SpringBoard idle stall). -Atlas
+        # are in this job's env. Each `log show` is capped at 120 s. The step stays non-fatal
+        # so the artifact uploads below still run; the closing step fails the job if this
+        # step's outcome is failure. A wedged simulator can't hang cleanup (#577). -Atlas
+        id: sim_logs
         if: (failure() || cancelled()) && runner.environment != 'self-hosted'
         timeout-minutes: 6
         continue-on-error: true
@@ -1174,6 +1181,15 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         timeout-minutes: 3
         run: ios/scripts/ci-selfhosted-cleanup.sh
+      - name: Fail the job if required steps failed
+        if: always()
+        run: |
+          outcome="${{ steps.sim_logs.outcome }}"
+          echo "sim_logs outcome: ${outcome:-unset}"
+          if [ "$outcome" = "failure" ]; then
+            echo "::error::Collect filtered simulator logs failed"
+            exit 1
+          fi
 
   # Hosted Duo UI, separate from the Studio UI job above. Fry owns ios.yml; Orion
   # assigned this job. runs-on is the literal GitHub-hosted label xcode-27 (image
