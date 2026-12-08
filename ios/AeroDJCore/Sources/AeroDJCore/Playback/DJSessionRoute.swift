@@ -17,7 +17,8 @@ import FoundationNetworking
 //   policy." So a long-form session can neither mix (`.mixWithOthers`) nor duck (`.duckOthers`),
 //   and activating it interrupts other audio (Build 10 P0). Hence the narrow design below:
 //   long-form ONLY for a gap break (music already paused) and ONLY while the long-form route is
-//   AirPlay and the remote flag is on. Everything else is exactly the session it was before.
+//   AirPlay and the remote flag is on. Every other gap break plays with no mix options (#377);
+//   `endGapBreak` puts `.normal` back before music. Music playback and talk-over are unchanged.
 
 /// One output port type of the long-form route, reduced from `AVAudioSession.Port` in the app.
 /// Types only: never a port or device name.
@@ -87,10 +88,17 @@ public struct DJSessionConfig: Equatable, Sendable {
     /// The caller asked for a talk-over and got the gap break instead.
     public var fellBackToGap: Bool
 
-    /// Today's normal session (`AppAudioSessionConfig.mixesWithOthers`). Unchanged by #525.
+    /// Today's normal session (`AppAudioSessionConfig.mixesWithOthers`). Unchanged by #525 and #377.
+    /// Music playback uses this, and `endGapBreak` restores it before music resumes.
     public static let normal = DJSessionConfig(category: .playback, mode: .default, policy: .default,
                                                options: AppAudioSessionConfig.mixesWithOthers ? [.mixWithOthers] : [],
                                                shape: .mixDefault, talkoverAllowed: true, fellBackToGap: false)
+    /// #377: a gap break that is not the AirPlay long-form session. `.playback`, `.default`,
+    /// default policy, no options, so the clip's session is not mixable. Shape stays `.mixDefault`
+    /// (the DIAG code already names that raw value). `endGapBreak` restores `.normal`.
+    public static let phoneGap = DJSessionConfig(category: .playback, mode: .default, policy: .default,
+                                                 options: [], shape: .mixDefault,
+                                                 talkoverAllowed: true, fellBackToGap: false)
     /// Today's talk-over duck (`TalkoverSessionStep.setDuckCategory`). Unchanged by #525.
     public static let talkoverDuck = DJSessionConfig(category: .playback, mode: .default, policy: .default,
                                                      options: [.duckOthers], shape: .duckDefault,
@@ -101,11 +109,12 @@ public struct DJSessionConfig: Equatable, Sendable {
                                                    options: [], shape: .longFormAirPlay,
                                                    talkoverAllowed: false, fellBackToGap: false)
 
-    /// The one decision. Off AirPlay, or with the flag off, the result is today's session.
+    /// The one decision. AirPlay with the flag on keeps the long-form gap. Every other gap is
+    /// `phoneGap` (#377). Talk-over off that route is unchanged.
     public static func resolve(route: LongFormRouteKind, kind: DJBreakSessionKind, airPlayFlag: Bool) -> DJSessionConfig {
         let airPlay = airPlayFlag && route == .airPlay
         switch (kind, airPlay) {
-        case (.gap, false): return .normal
+        case (.gap, false): return .phoneGap
         case (.talkover, false): return .talkoverDuck
         case (.gap, true): return .airPlayGap
         case (.talkover, true):
