@@ -180,6 +180,84 @@ final class JRailLayoutTests: XCTestCase {
         assertTargets(placed)
     }
 
+    /// AX5 does not lift the track, grow the thumb, or reorder the column.
+    /// A drag that starts up the column still maps onto the bottom run and the arc.
+    func testAX5KeepsTheThumbOnTheArcAndTheColumnOrderOnEveryDevice() {
+        let ax5 = JRailLayout.TextReserve(titleLineHeight: 53, stationLineHeight: 38,
+                                         titleLines: nil, stationLines: nil)
+        let ax3 = JRailLayout.TextReserve(titleLineHeight: 34, stationLineHeight: 26,
+                                         titleLines: 2, stationLines: 2)
+        let devices: [(String, JRailLayout.Frame)] = [
+            ("iPhone", JRailLayout.Frame(width: 402, height: 874, safeTop: 62, safeBottom: 34,
+                                        safeLeading: 0, safeTrailing: 0, foldMinX: nil, foldMaxX: nil,
+                                        trailingStatusColumn: 0, cornerRadius: corner)),
+            ("closed Duo", JRailLayout.Frame(width: 466, height: 678, safeTop: 0, safeBottom: 21,
+                                            safeLeading: 0, safeTrailing: 0, foldMinX: nil, foldMaxX: nil,
+                                            trailingStatusColumn: 84, cornerRadius: corner)),
+            ("open Duo", JRailLayout.Frame(width: 820, height: 640, safeTop: 0, safeBottom: 0,
+                                          safeLeading: 0, safeTrailing: 0, foldMinX: 396, foldMaxX: 424,
+                                          trailingStatusColumn: 0, cornerRadius: corner)),
+        ]
+        for (name, frame) in devices {
+            let standard = JRailLayout.place(frame)
+            let placed = JRailLayout.place(frame, text: ax5, contentTopInset: 64)
+            let atAX3 = JRailLayout.place(frame, text: ax3, contentTopInset: 64)
+            XCTAssertEqual(placed.path, standard.path, "\(name): AX5 moved the scrubber")
+            XCTAssertEqual(placed.column, standard.column, "\(name): AX5 moved the column")
+            XCTAssertEqual(atAX3.path, standard.path, "\(name): AX3 moved the scrubber")
+            XCTAssertEqual(atAX3.column, standard.column, "\(name): AX3 moved the column")
+
+            let path = placed.path
+            let end = placed.thumb(at: 1)
+            XCTAssertEqual(end.midY, path.junctionY, accuracy: 0.001, "\(name): thumb centre left the arc end")
+            XCTAssertGreaterThanOrEqual(end.midY, path.junctionY - 0.001, "\(name)")
+            for progress in [0.0, 0.5, 1.0, -0.25, 1.5] {
+                let centre = path.point(at: progress)
+                XCTAssertGreaterThanOrEqual(centre.y, path.junctionY - 0.001,
+                                            "\(name): progress \(progress) is above the arc")
+                XCTAssertGreaterThanOrEqual(placed.thumb(at: progress).midY, path.junctionY - 0.001, name)
+            }
+
+            let dragged = JRailLayout.Point(x: path.rightX, y: path.topY + 30)
+            let mapped = path.progress(near: dragged)
+            let onPath = path.point(at: mapped)
+            XCTAssertGreaterThanOrEqual(onPath.y, path.junctionY - 0.001,
+                                        "\(name): a drag up the column left the arc")
+            XCTAssertGreaterThanOrEqual(placed.thumb(at: mapped).midY, path.junctionY - 0.001, name)
+            XCTAssertLessThanOrEqual(onPath.y, path.bottomY + 0.001, name)
+
+            assertColumnOrder(placed)
+            let slots = [placed.column.shuffle, placed.column.repeatMode, placed.column.next,
+                         placed.column.play, placed.column.previous]
+            XCTAssertEqual(JRailLayout.columnOrder.map { placed.column.rect(for: $0).midY },
+                           slots.map(\.midY), name)
+
+            let rail = JRailLayout.Rect(x: path.rightX - JRailLayout.columnWidth / 2, y: path.topY,
+                                       width: JRailLayout.columnWidth,
+                                       height: max(0, path.junctionY - path.topY))
+            for (label, rect) in [("title", placed.title), ("station", placed.station),
+                                  ("art", placed.art), ("heart", placed.heart), ("more", placed.more),
+                                  ("elapsed", placed.elapsed), ("duration", placed.duration)] {
+                XCTAssertFalse(rect.intersects(rail), "\(name): \(label) spills into the column")
+            }
+            let hits = slots + [placed.heart, placed.more, placed.thumb(at: 0),
+                                placed.thumb(at: 0.5), placed.thumb(at: 1)]
+            for rect in hits {
+                XCTAssertGreaterThanOrEqual(rect.width, 44, "\(name) \(rect)")
+                XCTAssertGreaterThanOrEqual(rect.height, 44, "\(name) \(rect)")
+            }
+            for left in 0..<hits.count {
+                for right in (left + 1)..<hits.count where hits[left].intersects(hits[right]) {
+                    XCTFail("\(name): \(hits[left]) overlaps \(hits[right])")
+                }
+            }
+            XCTAssertLessThanOrEqual(JRailLayout.glyphPointSize(scaled: 80, play: false),
+                                    JRailLayout.controlSide - 16, name)
+            XCTAssertLessThanOrEqual(JRailLayout.glyphPointSize(scaled: 80, play: true),
+                                    JRailLayout.playDisc - 16, name)
+        }
+    }
+
     func testTheApprovedGeometryFallsOutOfTheColumnRule() {
         let iphone = JRailLayout.Frame(width: 402, height: 874, safeTop: 62, safeBottom: 0,
                                       safeLeading: 0, safeTrailing: 0, foldMinX: nil, foldMaxX: nil,
