@@ -867,9 +867,19 @@ mono_now() {
   '
 }
 
-# 0 when $2 is at least $3 seconds after $1 on that clock.
+# 0 when the same clock is at least $2 seconds after $1. One perl. The reap
+# loop calls this only once fake_cmd_gone is true, so a live command's
+# 50ms poll does not fork. bash SECONDS follows wall-clock jumps, the same
+# stall the grace clock ignores, so this compare stays CLOCK_MONOTONIC.
 mono_deadline() {
-  perl -e 'exit((($ARGV[1] - $ARGV[0]) >= $ARGV[2]) ? 0 : 1)' "$1" "$2" "$3"
+  perl -e '
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    exit((($now->() - $ARGV[0]) >= $ARGV[1]) ? 0 : 1);
+  ' "$1" "$2"
 }
 
 reap_spins=0
@@ -882,9 +892,15 @@ while true; do
   # a deferred SIGALRM made the no-clock FORCE_SIGNAL_PID case exit 142
   # before the skip line.
   # kill -0 is not an exit for a macOS zombie: it stays true until this
-  # shell reaps. A wedged ps makes cmd_alive stay true too, so the loop
-  # had no exit of its own (Echo on #776). DUO_LAUNCH_REAP_HOLD is that
-  # pair, for the self-test. The deadline below is the exit either way.
+  # shell reaps. A wedged ps makes cmd_alive stay true too, so a leader
+  # the jobs table already calls gone had no exit (Echo on #776).
+  # DUO_LAUNCH_REAP_HOLD is that pair, for the self-test.
+  # This loop is entered while the command is still running (it is started
+  # at the setpgrp exec above, then this loop polls until the copier or the
+  # leader dies). The 2s deadline is not that poll. It runs only when
+  # fake_cmd_gone is true. A live leader stays here and keeps the copier
+  # kill -0 check. Breaking on the deadline while cmd_alive was true dropped
+  # that check and blocked in wait (Echo/Fry on #779).
   if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
     break
   fi
@@ -894,8 +910,8 @@ while true; do
     fi
     reap_spins=$((reap_spins + 1))
     # 15s. A fake-clock command still running here is stuck. Production
-    # uses the monotonic deadline below, then wait, so a live command's
-    # status does not change.
+    # keeps this loop for a live leader; the deadline below is only for
+    # one the jobs table already says is gone.
     if (( reap_spins >= 300 )); then
       echo "::error::ui-launch-watchdog: fake-clock command still alive after 15s" >&2
       stop_command_tree
@@ -903,7 +919,7 @@ while true; do
     fi
   elif [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && ! cmd_alive; then
     break
-  elif [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]] && mono_deadline "$reap_start" "$(mono_now)" 2; then
+  elif [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]] && fake_cmd_gone && mono_deadline "$reap_start" 2; then
     echo "ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing" >&2
     reap_deadline=1
     break

@@ -1378,4 +1378,36 @@ printf 'CASE reap-deadline done %ss exit %s\n' "$reap_elapsed" "$reap_code" >&2
 [[ $(skip_count "$reap" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
   || fail "reap deadline diagnostic missing"
 
+# The deadline must not fire while the leader is still running. Copier dies
+# at 4s, after the 2s bound, during sleep 30. The loop has to keep the
+# kill -0 poll, take the lost-log path, and kill the command (exit > 128).
+# Without the fake_cmd_gone gate the loop breaks at 2s and wait sits out
+# the sleep (or the outer alarm).
+printf 'CASE reap-live-copier\n' >&2
+live_t0=$SECONDS
+set +e
+live=$(perl -e 'alarm 15; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=4 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 30 2>&1)
+live_code=$?
+set -e
+live_elapsed=$((SECONDS - live_t0))
+printf 'CASE reap-live-copier done %ss exit %s\n' "$live_elapsed" "$live_code" >&2
+[[ $live_code -gt 128 && $live_code -ne 142 ]] \
+  || fail "live copier death exited $live_code, want a signal death short of the alarm"
+[[ $live_elapsed -ge 3 && $live_elapsed -lt 12 ]] \
+  || fail "live copier death took ${live_elapsed}s, want the 4s copier kill, not sleep 30"
+[[ $live == *'::error::ui-launch-watchdog: command log was lost'* ]] \
+  || fail "live copier death missed the lost-log path"
+[[ $live != *'2s monotonic deadline'* ]] \
+  || fail "live command hit the reap deadline"
+
 echo "OK: UI launch watchdog script tests"
