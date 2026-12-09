@@ -78,9 +78,12 @@ struct StationListView: View {
         .appWideScreen(.stations)
         .task(id: "playback-session") { await PlaybackSessionBinder.bind(dependencies) }
         .sheet(isPresented: $showSettings) {
+            let djSession = dependencies.djSession
             SettingsView(isPresented: $showSettings, isTestStation: dependencies.mode == .testStation,
                          // Sentinel's #410 n4: the app's one purge-all.
-                         personalDataReset: dependencies.purger)
+                         personalDataReset: dependencies.purger,
+                         paidVoiceAge: dependencies.paidVoiceAge,
+                         onAgeCleared: { await djSession.paidVoiceAccessChanged() })
                 // #465 item 10: readable rows on the Duo and wide windows; untouched on phones.
                 .appWideScreen(.settings, formMargins: true)
         }

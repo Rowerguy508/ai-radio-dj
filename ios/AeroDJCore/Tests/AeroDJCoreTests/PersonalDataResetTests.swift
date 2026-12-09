@@ -12,7 +12,7 @@ final class PersonalDataResetTests: XCTestCase {
 
     func testTheRowRunsThePurgeAllOnce() async {
         let reset = CountingReset()
-        await PersonalDataReset.run(reset)
+        await PersonalDataReset.run(reset, age: PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage()))
         XCTAssertEqual(reset.calls, 1)
     }
 
@@ -29,7 +29,8 @@ final class PersonalDataResetTests: XCTestCase {
         let listening = store.listen(to: feed)
         defer { listening.cancel() }
         await PersonalDataReset.run(NarrationPurger(cache: cache, preparer: nil, revocations: NarrationRevocations(),
-                                                    feed: feed))
+                                                    feed: feed),
+                                    age: PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage()))
         for _ in 0..<500 where store.consent != .declined { await Task.yield() }
         let personal = await cache.audio(for: "personal")
         let generic = await cache.audio(for: "generic")
@@ -50,22 +51,211 @@ final class PersonalDataResetTests: XCTestCase {
         XCTAssertTrue(PersonalDataReset.footer.contains("can't be undone"))
     }
 
+    /// A stored yes is removed by the reset, and the cloud voice stays off afterwards.
+    func testResetClearsTheStoredAgeAnswer() async {
+        let storage = InMemoryPaidVoiceAgeStorage()
+        let age = PaidVoiceAgeStore(storage: storage)
+        age.record(isAdult: true)
+        XCTAssertEqual(storage.readAnswer(), "yes")
+        XCTAssertTrue(PaidVoiceAgeGate.allowsCloudVoice(age))
+        let reset = CountingReset()
+        await PersonalDataReset.run(reset, age: age)
+        XCTAssertEqual(reset.calls, 1, "the purge-all still runs")
+        XCTAssertNil(storage.readAnswer(), "the stored 18+ answer is cleared")
+        XCTAssertEqual(age.answer, .unanswered)
+        XCTAssertFalse(PaidVoiceAgeGate.allowsCloudVoice(age))
+        let renderer = VoiceRenderer(routes: [], budget: VoiceBudget(dailyCapMicrodollars: 0),
+                                     cache: InMemoryAudioCache())
+            .gated(by: CloudVoiceConsentStore.inMemory(.accepted), age: age)
+        XCTAssertEqual(renderer.cloudScope(), .noLines)
+    }
+
+    /// A ready cloud break is dropped when the reset clears the answer and tells the session.
+    /// Consent stays accepted, matching the app's separate consent closure.
+    @MainActor
+    func testResetDropsAPreparedCloudBreakAndNotifiesAccess() async {
+        let storage = InMemoryPaidVoiceAgeStorage()
+        let age = PaidVoiceAgeStore(storage: storage)
+        age.record(isAdult: true)
+        let cloud = DJFakeVoice(id: "cloud")
+        let renderer = VoiceRenderer(
+            routes: [VoiceRoute(providerID: "cloud", provider: cloud, voice: djVoice, leavesDevice: true),
+                     VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
+            budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
+            cloudScope: { PaidVoiceAgeGate.allowsCloudVoice(age) ? .transitionsOnly : .noLines })
+        let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { false },
+                                       cloudVoiceConsent: { true }, age: age,
+                                       now: { Date(timeIntervalSince1970: 1_000_000) },
+                                       sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
+        let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Line of break 0.",
+                               estimatedSeconds: 3, maxSeconds: 20, sourceItemID: nil, source: nil, provenance: nil)
+        await preparer.prepare(DJBreak(afterTrack: 0, cues: [cue], attributions: [cue.id: .presenter]),
+                               deadline: .seconds(10), onDeviceOnly: false)
+        let ready = await readyBreak(preparer, 0)
+        guard case .ready(let prepared) = ready else { return XCTFail("break should prepare: \(String(describing: ready))") }
+        XCTAssertEqual(prepared.clips.map(\.audio.providerID), ["cloud"])
+        let station = StationConfigurationModel(
+            store: InMemoryStationConfigurationStore(snapshot: .init(state: .init(active: StationConfiguration(commentary: .frequent)))),
+            consent: StaticIntegrationConsent([:]))
+        await station.load()
+        let session = DJBreakSession(preparer: preparer, station: station, dj: DJPresentationStore(), seed: 1, hour: { 14 })
+        let calls = AccessCalls()
+        await PersonalDataReset.run(CountingReset(), age: age, onAgeCleared: {
+            calls.bump()
+            await session.paidVoiceAccessChanged()
+        })
+        XCTAssertEqual(calls.calls, 1)
+        let taken = await preparer.takeBreak(afterTrack: 0)
+        if case .ready(let played) = taken {
+            XCTAssertFalse(played.clips.contains { $0.audio.providerID == "cloud" }, "a prepared cloud break played after the reset")
+        } else {
+            XCTAssertEqual(taken, .skipped(.paidVoiceRevoked))
+        }
+    }
+
+    /// A cloud render still in flight when Delete runs is not stored as a cloud break when it
+    /// finishes. Consent stays accepted. The held provider is inside the cloud call, so the route
+    /// was already chosen before the answer is cleared.
+    @MainActor
+    func testResetRevokesACloudRenderThatFinishesAfterTheAgeIsCleared() async {
+        let storage = InMemoryPaidVoiceAgeStorage()
+        let age = PaidVoiceAgeStore(storage: storage)
+        age.record(isAdult: true)
+        let cloud = HeldVoice()
+        let renderer = VoiceRenderer(
+            routes: [VoiceRoute(providerID: "cloud", provider: cloud, voice: djVoice, leavesDevice: true),
+                     VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
+            budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
+            cloudScope: { .transitionsOnly })
+        let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { false },
+                                       cloudVoiceConsent: { true }, age: age,
+                                       now: { Date(timeIntervalSince1970: 1_000_000) },
+                                       sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
+        await preparer.prepare(presenterAgeBreak(0), deadline: .seconds(10), onDeviceOnly: false)
+        for _ in 0..<500 where !cloud.hasEntered() { try? await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(cloud.hasEntered(), "the cloud render should be held")
+        let station = StationConfigurationModel(
+            store: InMemoryStationConfigurationStore(snapshot: .init(state: .init(active: StationConfiguration(commentary: .frequent)))),
+            consent: StaticIntegrationConsent([:]))
+        await station.load()
+        let session = DJBreakSession(preparer: preparer, station: station, dj: DJPresentationStore(), seed: 1, hour: { 14 })
+        await PersonalDataReset.run(CountingReset(), age: age, onAgeCleared: {
+            await session.paidVoiceAccessChanged()
+        })
+        cloud.releaseHold()
+        let finished = await readyBreak(preparer, 0)
+        XCTAssertEqual(finished, .skipped(.paidVoiceRevoked), "a late cloud render was stored after the reset")
+        let taken = await preparer.takeBreak(afterTrack: 0)
+        XCTAssertEqual(taken, .skipped(.paidVoiceRevoked))
+        if case .ready(let played) = taken {
+            XCTAssertFalse(played.clips.contains { $0.audio.providerID == "cloud" })
+        }
+    }
+
+    /// A cloud break that finished while the answer was yes is refused at the take after the
+    /// answer is cleared, even when nothing called the access hook.
+    func testTakeRefusesAReadyCloudBreakAfterTheAgeIsClearedWithoutTheHook() async {
+        let storage = InMemoryPaidVoiceAgeStorage()
+        let age = PaidVoiceAgeStore(storage: storage)
+        age.record(isAdult: true)
+        let renderer = VoiceRenderer(
+            routes: [VoiceRoute(providerID: "cloud", provider: DJFakeVoice(id: "cloud"), voice: djVoice, leavesDevice: true),
+                     VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
+            budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
+            cloudScope: { .transitionsOnly })
+        let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { false },
+                                       cloudVoiceConsent: { true }, age: age,
+                                       now: { Date(timeIntervalSince1970: 1_000_000) },
+                                       sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
+        await preparer.prepare(presenterAgeBreak(0), deadline: .seconds(10), onDeviceOnly: false)
+        let ready = await readyBreak(preparer, 0)
+        guard case .ready(let prepared) = ready else { return XCTFail("break should prepare: \(String(describing: ready))") }
+        XCTAssertEqual(prepared.clips.map(\.audio.providerID), ["cloud"])
+        age.clear()
+        let taken = await preparer.takeBreak(afterTrack: 0)
+        XCTAssertEqual(taken, .skipped(.paidVoiceRevoked))
+        if case .ready(let played) = taken {
+            XCTAssertFalse(played.clips.contains { $0.audio.providerID == "cloud" }, "take played a cloud break after the answer was cleared")
+        }
+    }
+
     // App wiring (source checks).
 
     func testSettingsHasTheRowAndTheAppPassesTheProductionPurger() throws {
         let settings = try appSource("SettingsView.swift")
-        XCTAssertTrue(settings.contains("PersonalDataResetSection(purger: personalDataReset)"))
+        XCTAssertTrue(settings.contains("PersonalDataResetSection(purger: personalDataReset, paidVoiceAge: paidVoiceAge,\n                                                 onAgeCleared: onAgeCleared)"))
         let section = try body(settings, "struct PersonalDataResetSection: View {")
         XCTAssertTrue(section.contains("confirmationDialog("), "one tap never deletes: it confirms first")
-        XCTAssertTrue(section.contains("await PersonalDataReset.run(purger)"))
+        XCTAssertTrue(section.contains("await PersonalDataReset.run(purger, age: paidVoiceAge, onAgeCleared: onAgeCleared)"))
         XCTAssertTrue(section.contains("role: .destructive"))
         let list = try appSource("StationListView.swift")
         XCTAssertTrue(list.contains("personalDataReset: dependencies.purger"))
+        XCTAssertTrue(list.contains("paidVoiceAge: dependencies.paidVoiceAge"))
+        XCTAssertTrue(list.contains("await djSession.paidVoiceAccessChanged()"))
         let deps = try appSource("AppDependencies.swift")
         XCTAssertTrue(deps.contains("let purger: NarrationPurger"))
-        XCTAssertTrue(deps.contains("localFacts: localFacts,\n            purger: purger)"), "live hands its purger to the app")
-        XCTAssertTrue(deps.contains("in the test station\n            purger: purger)"), "and so does the test station")
+        XCTAssertTrue(deps.contains("let paidVoiceAge: PaidVoiceAgeStore"))
+        XCTAssertTrue(deps.contains("localFacts: localFacts,\n            purger: purger,\n            paidVoiceAge: PaidVoiceAgeStore.live)"),
+                      "live hands its purger and the age store to the app")
+        XCTAssertTrue(deps.contains("in the test station\n            purger: purger,\n            paidVoiceAge: PaidVoiceAgeStore.live)"),
+                      "and so does the test station")
     }
+}
+
+private func presenterAgeBreak(_ k: Int) -> DJBreak {
+    let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Line of break \(k).",
+                           estimatedSeconds: 3, maxSeconds: 20, sourceItemID: nil, source: nil, provenance: nil)
+    return DJBreak(afterTrack: k, cues: [cue], attributions: [cue.id: .presenter])
+}
+
+/// Cloud provider that blocks inside `synthesize` until `releaseHold`.
+private final class HeldVoice: VoiceProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+    private var entered = false
+
+    func hasEntered() -> Bool { lock.withLock { entered } }
+
+    func releaseHold() {
+        lock.lock()
+        released = true
+        let waiter = self.waiter
+        self.waiter = nil
+        lock.unlock()
+        waiter?.resume()
+    }
+
+    func synthesize(_ text: String, voice: VoiceProfile, context: RequestContext) async throws -> VoiceArtifact {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            entered = true
+            if released {
+                lock.unlock()
+                cont.resume()
+                return
+            }
+            waiter = cont
+            lock.unlock()
+        }
+        return VoiceArtifact(data: Data("cloud:\(text)".utf8), durationSeconds: 1, billableUnits: text.count,
+                             provider: "cloud", cacheKey: nil)
+    }
+}
+
+private final class AccessCalls: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    var calls: Int { lock.withLock { n } }
+    func bump() { lock.withLock { n += 1 } }
+}
+
+private func readyBreak(_ preparer: DJBreakPreparer, _ k: Int) async -> DJBreakOutcome? {
+    for _ in 0..<500 {
+        if let result = await preparer.testResult(afterTrack: k) { return result }
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    return nil
 }
 
 // MARK: Helpers

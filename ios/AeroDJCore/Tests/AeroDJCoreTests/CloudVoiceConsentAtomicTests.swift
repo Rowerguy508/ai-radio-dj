@@ -73,7 +73,7 @@ final class CloudVoiceConsentAtomicTests: XCTestCase {
         let r = VoiceRenderer(routes: [VoiceRoute(providerID: "cloud", provider: spy, voice: djVoice, leavesDevice: true),
                                        VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
                               budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
-                              revocations: NarrationRevocations()).gated(by: store)
+                              revocations: NarrationRevocations()).gated(by: store, age: FixedAge(.adult))
         let event = UUID()
         _ = await r.render(cue("From your calendar: dentist at 3.", item: event), userID: "u", stationID: "s",
                            attribution: .personalContext(itemID: event, source: .calendar, provenance: "calendar:1"))
