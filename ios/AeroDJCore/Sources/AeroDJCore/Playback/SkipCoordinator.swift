@@ -83,7 +83,12 @@ extension SkipTerminalFailure {
 /// follow-up. An ambiguous MusicKit clear of the song being loaded, while our own `play()` is
 /// awaiting, recovers that song; it is not another Next. #444 build 43 (-Atlas): a clear seen
 /// after our `play()` returned is MusicKit's own Next (`noteCutAsNext`), and a step that throws
-/// after a cut was seen during it advances once instead of reloading the song the user left. A later Pause, route loss, interruption, or queue replacement
+/// after a cut was seen during it advances once instead of reloading the song the user left.
+/// A reload scheduled because of that cut (the previous step had `cutDuringStep`, or it returned
+/// `.loadCut`) is the same Next: if the reload throws, or its one recovery is already spent when
+/// another cut arrives, the chain advances once instead of surfacing a pause. The reloaded index
+/// is marked skipped before that advance, so a Play that cancels the advance does not reload it.
+/// A later Pause, route loss, interruption, or queue replacement
 /// invalidates the chain so the follow-up and any reload cannot call `userPlay()` over the hold.
 @MainActor
 public final class SkipCoordinator {
@@ -121,6 +126,10 @@ public final class SkipCoordinator {
     private var terminalSurfaced = false
     /// #444 build 43: a MusicKit cut (ambiguous or a Next) was observed during the running step.
     private var cutDuringStep = false
+    /// The reload about to run was scheduled because the previous step was cut (`cutDuringStep`
+    /// or a `.loadCut` result), not because an advance threw. Cleared when that reload starts,
+    /// so a later step cannot spend it again.
+    private var reloadScheduledFromCut = false
     /// #444 build 43: the index a cut-as-Next was observed on, until an advance selects a later one.
     private var skippedFrom: Int?
     /// #459 B1 (Sentinel): the chain about to start was opened by a MusicKit cut, not by the user's
@@ -299,6 +308,11 @@ public final class SkipCoordinator {
             let fresh = openingAdvance && !cutOpened
             opening = false
             stepIsFresh = fresh
+            // Captured before this step clears `cutDuringStep`. Only this reload may turn a
+            // failure or a spent budget into one advance.
+            let cutDrivenReload = job == .reload && reloadScheduledFromCut
+            reloadScheduledFromCut = false
+            let reloadedIndex = cutDrivenReload ? pendingCutTarget : nil
             if openingAdvance && cutOpened {
                 // Gated like a stored follow-up. Still a new Next to a new song: the budget starts over.
                 guard allowsStep() else { break }
@@ -333,9 +347,10 @@ public final class SkipCoordinator {
                 // #444 build 43: MusicKit cut this load and then it threw. The cut was the user's
                 // Next: one stored follow-up advance, never a reload of the song they left. A hold
                 // still cancels it (`takeFollowUp` checks the gate), and a sealed chain falls through.
-                if cutDuringStep, !sealed, !invalidated {
-                    queued = true
-                    if takeFollowUp() {
+                // A reload scheduled from the previous step's cut is the same Next even when this
+                // step itself saw no new cut (`cutDuringStep` was cleared at the step start).
+                if (cutDuringStep || cutDrivenReload), !sealed, !invalidated {
+                    if takeCutRecoveryAdvance(markSkipped: cutDrivenReload ? reloadedIndex : nil) {
                         job = .advance
                         continue
                     }
@@ -368,6 +383,13 @@ public final class SkipCoordinator {
                 }()
                 guard let target = cut else { break }
                 guard budgetAllows(target) else {
+                    // The one recovery of this cut-driven reload is spent. Advance once instead
+                    // of pausing on the song the cut already left.
+                    if cutDrivenReload, !sealed, !invalidated,
+                       takeCutRecoveryAdvance(markSkipped: reloadedIndex) {
+                        job = .advance
+                        continue
+                    }
                     if !terminalSurfaced {
                         terminalSurfaced = true
                         surface?(.couldNotStart)
@@ -376,6 +398,7 @@ public final class SkipCoordinator {
                 }
                 pendingCutTarget = target
                 job = .reload
+                reloadScheduledFromCut = true
                 continue
             }
             break
@@ -386,6 +409,7 @@ public final class SkipCoordinator {
         queued = false
         sealed = false
         loadCut = false
+        reloadScheduledFromCut = false
         ending = true
         let owed = resumeOwed
         resumeOwed = false
@@ -402,6 +426,18 @@ public final class SkipCoordinator {
             openingFromCut = freshFromCut
             await runChain(first: .advance, surface: surface, resume: resume, body)
         }
+    }
+
+    /// One advance in place of a cut-driven recovery that failed or spent its budget. Marks the
+    /// reloaded index skipped first, so a Play that cancels the advance cannot reload it.
+    /// A hold, a sealed chain, or an invalidation leaves the mark as it was.
+    private func takeCutRecoveryAdvance(markSkipped index: Int?) -> Bool {
+        let previous = skippedFrom
+        if let index { skippedFrom = index }
+        queued = true
+        if takeFollowUp() { return true }
+        skippedFrom = previous
+        return false
     }
 
     /// A Next stored during this chain. It runs only while the hold still allows it, and it does

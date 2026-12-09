@@ -208,14 +208,15 @@ final class SkipCoordinatorStepGatingTests: XCTestCase {
         XCTAssertEqual(r.jobs, [.advance], "a reload must not run over a hold")
     }
 
-    func testACutSeenDuringAnEarlierStepDoesNotTurnALaterThrowIntoAnAdvance() async {
+    func testACutDrivenReloadThatThrowsAdvancesOnceInsteadOfSurfacing() async {
         let r = ChainRig()
         r.onStep = { n, _ in if n == 0 { _ = r.c.noteLoadCut(target: 0) } }
         r.results = [.playing, .failed(.couldNotStart, target: 0)]
         XCTAssertEqual(r.c.requestAdvance(), .begin)
         await r.chain()
-        XCTAssertEqual(r.jobs, [.advance, .reload], "the cut belonged to the first step, and no Next is stored")
-        XCTAssertEqual(r.surfaced, [.couldNotStart])
+        XCTAssertEqual(r.jobs, [.advance, .reload, .advance], "the cut-driven reload's throw is one advance")
+        XCTAssertEqual(r.surfaced, [])
+        XCTAssertEqual(r.c.skippedPastIndex, 0, "the reloaded index is skipped before that advance")
     }
 
     func testAFollowUpTheHoldCancelledStaysCancelledWhenTheHoldLifts() async {
