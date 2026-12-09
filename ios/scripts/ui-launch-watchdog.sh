@@ -173,6 +173,12 @@ if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
       ;;
   esac
   unset fake_raw
+  # Latched only after the file is accepted. Kill-target hooks read this,
+  # not the environment again, so they stay off unless the fake clock was
+  # explicitly enabled here.
+  fake_clock_on=1
+else
+  fake_clock_on=0
 fi
 
 work=$(mktemp -d)
@@ -340,22 +346,54 @@ cmd_alive_real() {
 
 # ps on a Duo Mac can sit for minutes inside a wedged simulator process
 # (job 146812023333: CASE healthy, then the 5 minute step timeout, awk
-# still alive). The child is killed from the parent: alarm-then-exec is
+# still alive). The child is killed from the parent. alarm-then-exec is
 # not enough, because a shell ps wrapper (and some execs) clear the alarm.
-# alarm 0 runs as soon as waitpid returns, so a ps that beat the alarm
-# cannot still fire and signal a pid that has already been reused.
+# $SIG{ALRM} around waitpid is not enough either: the hosted macOS perl
+# defers that handler until waitpid returns, so a wedged ps runs on past
+# 2s. Nightly 48142643560 then hit the self-test's own alarm 15. This
+# script's EXIT trap turns that SIGALRM into exit 142 before
+# fake_clock_hook runs, and the skip-count check reads it as
+# FORCE_SIGNAL_PID being honored. Poll with WNOHANG instead. The pid stays
+# our child until we reap it, so the timeout kill cannot hit a reused pid.
 ps_bounded() {
   # The child is its own process group so a wedged ps, and anything it
   # forks, dies with it. kill of the pid alone leaves a grandchild
   # (a shell wrapper's sleep) and a command substitution waits it out.
   perl -e '
+    use POSIX qw(WNOHANG);
     my $pid = fork();
     exit 127 unless defined $pid;
     if ($pid == 0) { setpgrp(0, 0); exec @ARGV; exit 127; }
-    $SIG{ALRM} = sub { kill 9, -$pid; kill 9, $pid; exit 142; };
-    alarm 2;
-    waitpid($pid, 0);
-    alarm 0;
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    my $start = $now->();
+    my $got = 0;
+    while (1) {
+      my $w = waitpid($pid, WNOHANG);
+      if ($w == $pid) { $got = 1; last; }
+      last if $w < 0;
+      last if ($now->() - $start) >= 2;
+      select(undef, undef, undef, 0.05);
+    }
+    if (!$got) {
+      kill 9, -$pid;
+      kill 9, $pid;
+      # Do not block in waitpid. A ps inside a wedged simulator is
+      # uninterruptible and would sit here until that call returns,
+      # which is the hang this bound exists to avoid. Exiting reparents
+      # it; the pid cannot be reused until it is reaped.
+      my $i = 0;
+      while ($i < 5) {
+        my $w = waitpid($pid, WNOHANG);
+        last if $w == $pid || $w < 0;
+        select(undef, undef, undef, 0.02);
+        $i++;
+      }
+      exit 142;
+    }
     my $st = $?;
     if ($st & 127) { exit 142; }
     exit($st >> 8);
@@ -411,7 +449,9 @@ signal_checked() {
 # line per hook, even if stop_command_tree runs more than once.
 fake_clock_hook() {
   local name=$1
-  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+  # 1 only after startup accepted the clock file. A DUO_LAUNCH_FAKE_CLOCK
+  # that shows up later does not enable the hook.
+  if [[ ${fake_clock_on:-0} -eq 1 ]]; then
     return 0
   fi
   if [[ ! -e $work/ignored-$name ]]; then
@@ -810,6 +850,14 @@ fake_cmd_gone() {
 
 reap_spins=0
 while true; do
+  # Copier death is a kill -0. cmd_alive is a ps. Check the copier first so
+  # a wedged ps cannot sit in front of the lost-copier path (and in front of
+  # fake_clock_hook) for the whole ps. Nightly 48142643560: that order plus
+  # a deferred SIGALRM made the no-clock FORCE_SIGNAL_PID case exit 142
+  # before the skip line.
+  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+    break
+  fi
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     if fake_cmd_gone; then
       break
@@ -823,9 +871,6 @@ while true; do
       exit 2
     fi
   elif ! cmd_alive; then
-    break
-  fi
-  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
     break
   fi
   sleep 0.05
