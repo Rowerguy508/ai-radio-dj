@@ -182,7 +182,7 @@ final class StationQueuePlayer {
         // and when the app comes back to the foreground. A new day part re-plans the DJ's breaks
         // (same day part: nothing changes). Never captured at launch or station start.
         music.onUserResumed = { [weak self] in self?.djSession.timeOfDayMayHaveChanged() }
-        // #217 (-Atlas): an explicit Pause cancels any in-flight station start.
+        // An explicit Pause (#217 still cancels a start that has not begun; #454 keeps the fill).
         music.onUserPaused = { [weak self] in self?.pauseCreatedStationStart() }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
