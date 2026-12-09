@@ -227,9 +227,53 @@ public enum JRailLayout {
         case next
         case play
         case previous
+
+        public var control: Control {
+            switch self {
+            case .shuffle: .shuffle
+            case .repeatMode: .repeatMode
+            case .next: .next
+            case .play: .play
+            case .previous: .previous
+            }
+        }
     }
 
     public static let columnOrder: [ColumnSlot] = [.shuffle, .repeatMode, .next, .play, .previous]
+
+    /// What the column and the row under the title can do. Shuffle, Repeat and
+    /// Previous are drawn but unavailable until a later change owns their behavior.
+    /// Next, Play/Pause, heart, More and the scrubber stay active.
+    public enum Control: String, Equatable, Sendable, CaseIterable {
+        case shuffle
+        case repeatMode
+        case next
+        case play
+        case previous
+        case heart
+        case more
+        case scrubber
+
+        public var isEnabled: Bool {
+            switch self {
+            case .shuffle, .repeatMode, .previous:
+                return false
+            case .next, .play, .heart, .more, .scrubber:
+                return true
+            }
+        }
+
+        /// VoiceOver value for a control that is shown and not active.
+        public static let unavailableValue = "Unavailable"
+    }
+
+    public static func isEnabled(_ control: Control) -> Bool {
+        control.isEnabled
+    }
+
+    public static func isEnabled(_ slot: ColumnSlot) -> Bool {
+        isEnabled(slot.control)
+    }
 
     /// The scrubber centreline. `point(at:)` walks the bottom run and the corner
     /// arc only. `topY` is where the column starts, under the status icons. It is

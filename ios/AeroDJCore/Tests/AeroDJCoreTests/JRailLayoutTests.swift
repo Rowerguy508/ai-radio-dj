@@ -239,6 +239,31 @@ final class JRailLayoutTests: XCTestCase {
         XCTAssertEqual(JRailLayout.glyphPointSize(scaled: 12, play: true), 12)
     }
 
+    func testShuffleRepeatAndPreviousAreUnavailable() throws {
+        XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.shuffle))
+        XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.repeatMode))
+        XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.previous))
+        XCTAssertFalse(JRailLayout.ColumnSlot.shuffle.control.isEnabled)
+        XCTAssertFalse(JRailLayout.ColumnSlot.repeatMode.control.isEnabled)
+        XCTAssertFalse(JRailLayout.ColumnSlot.previous.control.isEnabled)
+        for control in [JRailLayout.Control.next, .play, .heart, .more, .scrubber] {
+            XCTAssertTrue(control.isEnabled, "\(control) stays enabled")
+        }
+        XCTAssertEqual(JRailLayout.Control.unavailableValue, "Unavailable")
+        let placed = JRailLayout.place(closedDuo)
+        let again = JRailLayout.place(closedDuo)
+        XCTAssertEqual(placed.column, again.column, "availability does not move the column")
+        for rect in [placed.column.shuffle, placed.column.repeatMode, placed.column.previous] {
+            XCTAssertEqual(rect.width, 44, accuracy: 0.001)
+            XCTAssertEqual(rect.height, 44, accuracy: 0.001)
+        }
+        let source = try String(contentsOf: viewSource, encoding: .utf8)
+        XCTAssertFalse(source.contains("shuffleOn"))
+        XCTAssertFalse(source.contains("repeatMode ="))
+        XCTAssertTrue(source.contains(".disabled(true)"))
+        XCTAssertTrue(source.contains("unavailableValue"))
+    }
+
     func testTheColumnOrderIsShuffleRepeatNextPlayPrevious() {
         let placed = JRailLayout.place(closedDuo)
         XCTAssertEqual(JRailLayout.columnOrder, [.shuffle, .repeatMode, .next, .play, .previous])
@@ -324,5 +349,12 @@ final class JRailLayoutTests: XCTestCase {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/AeroDJCore/Studio/JRailLayout.swift")
+    }
+
+    private var viewSource: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("AeroDJ/JRailView.swift")
     }
 }

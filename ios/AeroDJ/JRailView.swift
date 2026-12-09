@@ -19,8 +19,6 @@ struct JRailChrome: View {
     var scrubber: RailScrubberInput?
 
     @ScaledMetric(relativeTo: .body) private var glyph = 17.0
-    @State private var shuffleOn = false
-    @State private var repeatMode = 0
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -37,32 +35,10 @@ struct JRailChrome: View {
                      color: AeroDJPalette.slabSecondary, box: placement.station,
                      identifier: "jrail.station", priority: 7)
             if showsTransport {
-                columnButton(placement.column.shuffle, priority: 6) {
-                    Button {
-                        shuffleOn.toggle()
-                    } label: {
-                        Image(systemName: "shuffle")
-                            .font(.system(size: cappedGlyph(play: false)))
-                            .foregroundStyle(shuffleOn ? AeroDJPalette.teal : AeroDJPalette.onMediaLight)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .accessibilityLabel("Shuffle")
-                    .accessibilityValue(shuffleOn ? "On" : "Off")
-                    .accessibilityIdentifier("transport.shuffle")
-                }
-                columnButton(placement.column.repeatMode, priority: 5) {
-                    Button {
-                        repeatMode = (repeatMode + 1) % 3
-                    } label: {
-                        Image(systemName: repeatMode == 2 ? "repeat.1" : "repeat")
-                            .font(.system(size: cappedGlyph(play: false)))
-                            .foregroundStyle(repeatMode == 0 ? AeroDJPalette.onMediaLight : AeroDJPalette.teal)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .accessibilityLabel("Repeat")
-                    .accessibilityValue(repeatMode == 0 ? "Off" : (repeatMode == 1 ? "All" : "One"))
-                    .accessibilityIdentifier("transport.repeat")
-                }
+                unavailableButton(placement.column.shuffle, priority: 6, systemImage: "shuffle",
+                                  label: "Shuffle", identifier: "transport.shuffle")
+                unavailableButton(placement.column.repeatMode, priority: 5, systemImage: "repeat",
+                                  label: "Repeat", identifier: "transport.repeat")
                 columnButton(placement.column.next, priority: 4) {
                     Button {
                         Task { await skip() }
@@ -80,19 +56,8 @@ struct JRailChrome: View {
                                    side: placement.play.width, glyph: cappedGlyph(play: true),
                                    pause: pause, cancelStart: cancelStart, resume: resume)
                 }
-                columnButton(placement.column.previous, priority: 2) {
-                    Button {
-                        // No previous path exists. The lock-screen command stays disabled.
-                    } label: {
-                        Image(systemName: "backward.fill")
-                            .font(.system(size: cappedGlyph(play: false)))
-                            .foregroundStyle(AeroDJPalette.onMediaLight.opacity(0.45))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .accessibilityLabel("Previous track")
-                    .accessibilityHint("Previous is not available.")
-                    .accessibilityIdentifier("transport.previous")
-                }
+                unavailableButton(placement.column.previous, priority: 2, systemImage: "backward.fill",
+                                  label: "Previous track", identifier: "transport.previous")
             }
         }
         .frame(width: CGFloat(placement.frame.width), height: CGFloat(placement.frame.height),
@@ -113,6 +78,24 @@ struct JRailChrome: View {
             .position(x: box.midX, y: box.midY)
             .accessibilityHidden(true)
             .accessibilityIdentifier(identifier)
+    }
+
+    /// Shown in the column, 44 pt, and not tappable. SwiftUI's disabled style dims
+    /// the glyph. VoiceOver keeps the label and reads the control as unavailable.
+    private func unavailableButton(_ box: JRailLayout.Rect, priority: Double, systemImage: String,
+                                   label: String, identifier: String) -> some View {
+        columnButton(box, priority: priority) {
+            Button(action: {}) {
+                Image(systemName: systemImage)
+                    .font(.system(size: cappedGlyph(play: false)))
+                    .foregroundStyle(AeroDJPalette.onMediaLight)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .disabled(true)
+            .accessibilityLabel(label)
+            .accessibilityValue(JRailLayout.Control.unavailableValue)
+            .accessibilityIdentifier(identifier)
+        }
     }
 
     private func columnButton<Label: View>(_ box: JRailLayout.Rect, priority: Double,
