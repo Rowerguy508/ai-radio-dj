@@ -282,6 +282,13 @@ pace() {
 wait_kill() {
   local i t
   if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    # The line is the test's proof that this sleep ran. Wall time is not:
+    # on a booted Duo, ps_bounded's 2s cap plus the monitor's poll add up
+    # past KILL_WAIT even when the group check skips this function
+    # (iOS run 48285078140, CASE term-clears-group, 8s, exit 0, no ::error).
+    if (( KILL_WAIT > 0 )); then
+      echo "ui-launch-watchdog: waiting ${KILL_WAIT}s before KILL" >&2
+    fi
     sleep "$KILL_WAIT"
     return
   fi

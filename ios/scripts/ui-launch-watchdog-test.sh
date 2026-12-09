@@ -1190,11 +1190,14 @@ fi
 assert_gc_gone "wedged-ps-ax" "$gc_ax_pid"
 
 # TERM already cleared the group. KILL must be ESRCH, not ::error, and
-# must not pay the production 3s KILL_WAIT. Exit stays 0.
+# wait_kill must not run. The proof is the line wait_kill prints, not wall
+# time: iOS run 48285078140 logged this case at 8s with exit 0 and no
+# ::error, which is ps_bounded's 2s cap and the monitor poll, not the 3s
+# sleep. Alarm 20 still fails a hang. Exit stays 0.
 printf 'CASE term-clears-group\n' >&2
 tcg_start=$(date +%s)
 set +e
-tcg=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+tcg=$(perl -e 'alarm 20; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
@@ -1211,7 +1214,8 @@ tcg_elapsed=$(( $(date +%s) - tcg_start ))
 printf 'CASE term-clears-group done %ss exit %s\n' "$tcg_elapsed" "$tcg_code" >&2
 [[ $tcg_code -eq 0 ]] || fail "TERM-cleared group exited $tcg_code, want 0"
 [[ $tcg != *'::error::'* ]] || fail "TERM-cleared group printed ::error::"
-[[ $tcg_elapsed -lt 3 ]] || fail "TERM-cleared group paid wait_kill (${tcg_elapsed}s)"
+[[ $tcg != *"ui-launch-watchdog: waiting "* ]] \
+  || fail "TERM-cleared group paid wait_kill"
 
 # Fail-fast path: recoveries already used, stuck Launch, grandchild
 # ignores TERM and keeps writing. Expect exit 124 and a dead grandchild.
