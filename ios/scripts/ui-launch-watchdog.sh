@@ -407,6 +407,8 @@ ps_bounded() {
 
 # True when pgid still has a member that is not a zombie. A ps that does
 # not return is treated as live so the caller still sends KILL.
+# The pgid stop path does not call this: that ps -ax must not delay KILL
+# (iOS run 48259945022).
 group_has_live() {
   local g=$1 raw rc
   raw=$(ps_bounded -axo state=,pgid= 2>/dev/null)
@@ -507,10 +509,13 @@ stop_command_tree() {
     return 0
   fi
   signal_checked TERM pgid "$pgid"
-  if group_has_live "$pgid"; then
-    wait_kill
-    signal_checked KILL pgid "$pgid"
-  fi
+  wait_kill
+  # KILL is not gated on group_has_live. That ps -ax is the wedged Duo
+  # scan. iOS run 48259945022 job 148152388910 sat there (integration
+  # script line 405) until the copier-death grandchild's 10s alarm.
+  # The grandchild ignores TERM and holds the log fifo until KILL.
+  # A kill of a group that TERM already cleared is a no-op.
+  signal_checked KILL pgid "$pgid"
 }
 
 # The log copier is gone and no recover is in flight: stop the command
