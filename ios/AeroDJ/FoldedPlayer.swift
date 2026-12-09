@@ -138,6 +138,7 @@ struct FoldedPlayer: View {
     )
 
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.songRating) private var songRating
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// The J rail's title2 and subheadline line boxes. Scaled so AX sizes wrap
@@ -581,8 +582,8 @@ struct FoldedPlayer: View {
                               safeTop: 0, safeBottom: 0, safeLeading: 0, safeTrailing: 0,
                               foldMinX: fold.minX, foldMaxX: fold.maxX,
                               trailingStatusColumn: trailing, cornerRadius: JRailLayout.displayCornerRadius,
-                              joinsStatusCluster: true),
-            text: text)
+                              joinsStatusCluster: trailing > 0.5),
+            text: text, contentTopInset: 56)
         let orb = OnAirOrbPresentation.resolve(content: content, isOnAir: dj.state.isOnAir, pose: .openDuoSpread)
         return ZStack(alignment: .topLeading) {
             JRailChrome(placement: placement, title: jRailTitle, station: jRailStation, tier: tier,
@@ -614,37 +615,20 @@ struct FoldedPlayer: View {
                                               hint: "Shows the folded player. Music continues.",
                                               identifier: "folded.collapse", action: onCollapseRail)
                         }
-                        if let moreMenu {
-                            FoldedMoreMenu(reviewCount: moreMenu.reviewCount,
-                                           onConnections: moreMenu.onConnections,
-                                           closedItems: closedMoreItems)
-                        }
                         Spacer(minLength: 0)
                     }
                     FoldedOuterDJLine(dj: dj)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     PlaybackErrorBanner(error: snapshot.error, actions: actions)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 8) {
-                        Button(action: onQueue) {
-                            Image(systemName: "list.bullet")
-                                .font(.title2)
-                                .foregroundStyle(AeroDJPalette.onMediaLight)
-                                .frame(width: 44, height: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(ClosedVerticalRail.queueLabel(snapshot.upNext))
-                        .accessibilityIdentifier("queue.affordance")
-                        DuoSleepTimerButton(pause: { actions.pause() })
-                        DuoLiveDot(state: dj.state)
-                        Spacer(minLength: 0)
-                    }
                 }
                 .padding(.leading, CGFloat(JRailLayout.foldClearance))
                 .padding(.top, 8)
                 .padding(.trailing, 8)
                 .frame(width: max(0, size.width - CGFloat(fold.maxX)), alignment: .topLeading)
             }
+            jRailHeart(at: placement.heart)
+            jRailMore(at: placement.more)
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
@@ -1512,58 +1496,9 @@ extension FoldedPlayer {
                               safeTrailing: 0, foldMinX: fold?.minX, foldMaxX: fold?.maxX,
                               trailingStatusColumn: trailingUnsafeWidth,
                               cornerRadius: JRailLayout.displayCornerRadius),
-            text: text)
-        let bottomInset = size.height - CGFloat(min(placement.play.minY, placement.title.minY, placement.station.minY)) + 8
-        let trailingInset = size.width - CGFloat(placement.skip.minX) + 8
-        let art = max(CGFloat(FoldedStyle.artMinSideAccessibility),
-                      size.width - trailingInset - CGFloat(FoldedOuterLayout.contentInset) * 2)
+            text: text, contentTopInset: 64)
+        let artBox = placement.art
         return ZStack(alignment: .topLeading) {
-            VStack(spacing: 0) {
-                FoldedOuterHeader(heading: heading, dismiss: { dismiss() })
-                    .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
-                    .padding(.top, 8)
-                    .padding(.trailing, trailingInset)
-                if isTestStation { FoldedTestStationTag().padding(.top, 8) }
-                if let track = heroTrack {
-                    FoldedArtCard(track: track, station: station,
-                                  isOnAir: dj.state.onAirLabel != nil,
-                                  side: min(art, size.width - trailingInset - 24),
-                                  namespace: artworkNamespace, speechLevel: speechLevel,
-                                  cornerRadius: CGFloat(FoldedOuterLayout.artRadius))
-                        .padding(.top, 12)
-                } else {
-                    NowPlayingPlaceholder(content: content, actions: actions, showsSpinner: false)
-                        .padding(.horizontal, CGFloat(FoldedOuterLayout.contentInset))
-                        .padding(.top, 12)
-                }
-                FoldedOuterDJLine(dj: dj)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, CGFloat(FoldedOuterLayout.contentInset))
-                    .padding(.top, 12)
-                HStack(spacing: 8) {
-                    if let moreMenu {
-                        FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
-                                       closedItems: closedMoreItems)
-                    }
-                    Button(action: onQueue) {
-                        Image(systemName: "list.bullet")
-                            .font(.title2)
-                            .foregroundStyle(AeroDJPalette.onMediaLight)
-                            .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(ClosedVerticalRail.queueLabel(snapshot.upNext))
-                    .accessibilityIdentifier("queue.affordance")
-                    DuoSleepTimerButton(pause: { actions.pause() })
-                    DuoLiveDot(state: dj.state)
-                    Spacer(minLength: 0)
-                }
-                .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
-                .padding(.top, 8)
-                Spacer(minLength: 0)
-            }
-            .padding(.bottom, max(0, bottomInset))
-            .padding(.trailing, max(0, trailingInset))
             JRailChrome(placement: placement,
                         title: jRailTitle, station: jRailStation, tier: tier,
                         showsTransport: content.showsTransport,
@@ -1571,10 +1506,61 @@ extension FoldedPlayer {
                         pause: { actions.pause() }, cancelStart: { actions.cancelStart() },
                         resume: { await actions.resume() }, skip: { await actions.skip() },
                         scrubber: railScrubber)
+            FoldedOuterHeader(heading: heading, dismiss: { dismiss() })
+                .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
+                .padding(.top, 8)
+                .padding(.trailing, CGFloat(JRailLayout.columnWidth + 8))
+            if isTestStation {
+                FoldedTestStationTag()
+                    .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
+                    .padding(.top, 52)
+            }
+            if let track = heroTrack, artBox.width > 1 {
+                FoldedArtCard(track: track, station: station,
+                              isOnAir: dj.state.onAirLabel != nil,
+                              side: CGFloat(artBox.width),
+                              namespace: artworkNamespace, speechLevel: speechLevel,
+                              cornerRadius: CGFloat(FoldedOuterLayout.artRadius))
+                    .position(x: CGFloat(artBox.midX), y: CGFloat(artBox.midY))
+            }
+            FoldedOuterDJLine(dj: dj)
+                .position(x: CGFloat(max(placement.title.minX + 80, placement.title.maxX - 70)),
+                          y: 36)
+            jRailHeart(at: placement.heart)
+            jRailMore(at: placement.more)
         }
         .frame(width: size.width, height: size.height)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("folded.outer")
+    }
+
+    private func jRailHeart(at box: JRailLayout.Rect) -> some View {
+        Group {
+            if let songRating, songRating.isAvailable, let track = heroTrack {
+                SongRatingButton(controller: songRating, track: track, ink: FoldedStyle.secondaryInk)
+            } else {
+                Image(systemName: "heart")
+                    .foregroundStyle(AeroDJPalette.slabSecondary)
+                    .accessibilityLabel("Favourite")
+            }
+        }
+        .frame(width: CGFloat(box.width), height: CGFloat(box.height))
+        .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
+    }
+
+    private func jRailMore(at box: JRailLayout.Rect) -> some View {
+        Group {
+            if let moreMenu {
+                FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
+                               closedItems: jRailMoreItems)
+            } else {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(AeroDJPalette.onMediaLight)
+                    .accessibilityLabel("More")
+            }
+        }
+        .frame(width: CGFloat(box.width), height: CGFloat(box.height))
+        .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
     }
 
     private var jRailTitle: String {
@@ -1683,6 +1669,14 @@ extension FoldedPlayer {
                                                  containerHeight: Double(size.height),
                                                  minSide: Double(FoldedStyle.artMinSide),
                                                  maxSide: Double(FoldedStyle.artMaxSide)))
+    }
+
+    /// The J's ⋯ keeps Queue inside the menu. The column has no separate Queue button.
+    private var jRailMoreItems: FoldedClosedMoreItems {
+        FoldedClosedMoreItems(track: heroTrack, upNext: snapshot.upNext,
+                              showsWorkspaceButtons: showsWorkspaceButtons,
+                              onQueue: onQueue, onTune: onTune,
+                              queueOnRail: false)
     }
 
     /// #537: what the closed ⋯ menu adds (Queue, Tune, the star). Queue and Tune keep their

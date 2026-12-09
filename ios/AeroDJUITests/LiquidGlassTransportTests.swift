@@ -64,20 +64,22 @@ final class LiquidGlassTransportTests: XCTestCase {
         let play = app.buttons["transport.playPause"]
         XCTAssertTrue(play.waitForExistence(timeout: 15), "Play/Pause missing (\(mode.rawValue))")
         XCTAssertTrue(play.isHittable, "Play/Pause not hittable (\(mode.rawValue))")
-        XCTAssertTrue(app.buttons["transport.skip"].isHittable, "Skip not hittable (\(mode.rawValue))")
+        let advance = app.buttons["transport.skip"].exists
+            ? app.buttons["transport.skip"] : app.buttons["transport.next"]
+        XCTAssertTrue(advance.isHittable, "Next or Skip not hittable (\(mode.rawValue))")
         let tune = app.buttons["transport.tune"]
         if tune.exists {
             XCTAssertTrue(tune.isHittable, "Tune not hittable (\(mode.rawValue))")
         }
-        let skipWidth = app.buttons["transport.skip"].frame.width
         let openRail = app.descendants(matching: .any)["folded.systemBar"]
         let onOpenRail = openRail.exists && openRail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY))
         let onJRail = app.descendants(matching: .any)["jrail.container"].exists
-        if onOpenRail || app.descendants(matching: .any)["folded.closedRail"].exists || onJRail {
-            // Both rails (#542 open rail, #545 closed rail) draw the transport on a 44 pt plate
-            // (DuoVerticalRail). The glass must not grow it, and it never drops below 44.
+        if onJRail {
+            XCTAssertEqual(play.frame.width, 56, accuracy: 1, "Play disc on the J (\(mode.rawValue))")
+            XCTAssertEqual(advance.frame.width, 44, accuracy: 1, "Next on the J (\(mode.rawValue))")
+        } else if onOpenRail || app.descendants(matching: .any)["folded.closedRail"].exists {
             XCTAssertEqual(play.frame.width, 44, accuracy: 1, "Play/Pause size on rail (\(mode.rawValue))")
-            XCTAssertEqual(skipWidth, 44, accuracy: 1, "Skip size on rail (\(mode.rawValue))")
+            XCTAssertEqual(advance.frame.width, 44, accuracy: 1, "Skip size on rail (\(mode.rawValue))")
         } else {
             // The glass circles must not grow the 52 pt / 68 pt targets.
             XCTAssertEqual(play.frame.width, 68, accuracy: 1, "Play/Pause size (\(mode.rawValue))")

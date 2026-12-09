@@ -1,10 +1,9 @@
 import AeroDJCore
 import SwiftUI
 
-/// Compact-portrait Now Playing rail. A J along the bottom edge, around the
-/// bottom-right display corner, and up the right edge. The view only places
-/// what `JRailLayout` measures. Playback stays on the existing play, skip and
-/// seek actions. -Nova
+/// Integrated Now Playing J. The column is Shuffle, Repeat, Next, Play/Pause,
+/// Previous. The scrubber is the bottom run and the corner only. Title and
+/// station sit under the art, leading, clear of the column. -Nova
 struct JRailChrome: View {
     let placement: JRailLayout.Placement
     let title: String
@@ -19,25 +18,80 @@ struct JRailChrome: View {
     let skip: () async -> Void
     var scrubber: RailScrubberInput?
 
+    @ScaledMetric(relativeTo: .body) private var glyph = 17.0
+    @State private var shuffleOn = false
+    @State private var repeatMode = 0
+
     var body: some View {
         ZStack(alignment: .topLeading) {
+            JRailGlass(path: placement.path)
             JRailTrack(placement: placement, scrubber: scrubber)
+            timeLabel(PlaybackTimeFormat.label(scrubber?.time.elapsed() ?? 0), box: placement.elapsed,
+                      identifier: "jrail.elapsed")
+            timeLabel(PlaybackTimeFormat.label(scrubber?.time.duration() ?? 0), box: placement.duration,
+                      identifier: "jrail.duration")
             wordText(title, lines: JRailLayout.titleLineLimit(tier), font: .title2,
                      color: AeroDJPalette.onMediaLight, box: placement.title,
-                     identifier: "jrail.title")
+                     identifier: "jrail.title", priority: 8)
             wordText(station, lines: JRailLayout.stationLineLimit(tier), font: .subheadline,
                      color: AeroDJPalette.slabSecondary, box: placement.station,
-                     identifier: "jrail.station")
+                     identifier: "jrail.station", priority: 7)
             if showsTransport {
-                plate(placement.play, priority: 2) {
-                    DuoRailPlayPauseButton(transport: transport, startTimedOut: startTimedOut,
-                                           pause: pause, cancelStart: cancelStart, resume: resume)
+                columnButton(placement.column.shuffle, priority: 6) {
+                    Button {
+                        shuffleOn.toggle()
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: cappedGlyph(play: false)))
+                            .foregroundStyle(shuffleOn ? AeroDJPalette.teal : AeroDJPalette.onMediaLight)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .accessibilityLabel("Shuffle")
+                    .accessibilityValue(shuffleOn ? "On" : "Off")
+                    .accessibilityIdentifier("transport.shuffle")
                 }
-                plate(placement.skip, priority: 1) {
-                    DuoRailIconButton(systemImage: "forward.fill", label: "Skip",
-                                      hint: "Skips this song.",
-                                      identifier: "transport.skip",
-                                      action: { Task { await skip() } })
+                columnButton(placement.column.repeatMode, priority: 5) {
+                    Button {
+                        repeatMode = (repeatMode + 1) % 3
+                    } label: {
+                        Image(systemName: repeatMode == 2 ? "repeat.1" : "repeat")
+                            .font(.system(size: cappedGlyph(play: false)))
+                            .foregroundStyle(repeatMode == 0 ? AeroDJPalette.onMediaLight : AeroDJPalette.teal)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .accessibilityLabel("Repeat")
+                    .accessibilityValue(repeatMode == 0 ? "Off" : (repeatMode == 1 ? "All" : "One"))
+                    .accessibilityIdentifier("transport.repeat")
+                }
+                columnButton(placement.column.next, priority: 4) {
+                    Button {
+                        Task { await skip() }
+                    } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: cappedGlyph(play: false)))
+                            .foregroundStyle(AeroDJPalette.onMediaLight)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .accessibilityLabel("Next track")
+                    .accessibilityIdentifier("transport.next")
+                }
+                columnButton(placement.column.play, priority: 3) {
+                    JRailPlayPause(transport: transport, startTimedOut: startTimedOut,
+                                   side: placement.play.width, glyph: cappedGlyph(play: true),
+                                   pause: pause, cancelStart: cancelStart, resume: resume)
+                }
+                columnButton(placement.column.previous, priority: 2) {
+                    Button {
+                        // No previous path exists. The lock-screen command stays disabled.
+                    } label: {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: cappedGlyph(play: false)))
+                            .foregroundStyle(AeroDJPalette.onMediaLight.opacity(0.45))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .accessibilityLabel("Previous track")
+                    .accessibilityHint("Previous is not available.")
+                    .accessibilityIdentifier("transport.previous")
                 }
             }
         }
@@ -47,9 +101,33 @@ struct JRailChrome: View {
         .accessibilityIdentifier("jrail.container")
     }
 
+    private func cappedGlyph(play: Bool) -> CGFloat {
+        CGFloat(JRailLayout.glyphPointSize(scaled: glyph, play: play))
+    }
+
+    private func timeLabel(_ text: String, box: JRailLayout.Rect, identifier: String) -> some View {
+        Text(text)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(AeroDJPalette.slabSecondary)
+            .frame(width: CGFloat(box.width), height: CGFloat(box.height), alignment: .leading)
+            .position(x: box.midX, y: box.midY)
+            .accessibilityHidden(true)
+            .accessibilityIdentifier(identifier)
+    }
+
+    private func columnButton<Label: View>(_ box: JRailLayout.Rect, priority: Double,
+                                           @ViewBuilder label: () -> Label) -> some View {
+        label()
+            .buttonStyle(.plain)
+            .frame(width: CGFloat(box.width), height: CGFloat(box.height))
+            .contentShape(Rectangle())
+            .position(x: box.midX, y: box.midY)
+            .accessibilitySortPriority(priority)
+    }
+
     private func wordText(_ text: String, lines: Int?, font: Font, color: Color,
-                          box: JRailLayout.Rect, identifier: String) -> some View {
-        JRailWordFlow(maxLines: lines ?? 12, showsEllipsis: lines != nil) {
+                          box: JRailLayout.Rect, identifier: String, priority: Double) -> some View {
+        JRailWordFlow(maxLines: lines ?? 2, showsEllipsis: lines != nil) {
             ForEach(Array(JRailLayout.words(in: text).enumerated()), id: \.offset) { _, word in
                 Text(word)
                     .font(font)
@@ -65,21 +143,83 @@ struct JRailChrome: View {
                 .accessibilityHidden(true)
         }
         .frame(width: max(0, CGFloat(box.width)), height: max(0, CGFloat(box.height)),
-               alignment: .bottomLeading)
+               alignment: .topLeading)
         .position(x: box.midX, y: box.midY)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text)
         .accessibilityIdentifier(identifier)
-        .accessibilitySortPriority(identifier == "jrail.title" ? 4 : 3)
+        .accessibilitySortPriority(priority)
+    }
+}
+
+/// Play and Pause on the 56 pt disc. Same tap policy as the other rails.
+private struct JRailPlayPause: View {
+    let transport: TransportState
+    let startTimedOut: Bool
+    let side: Double
+    let glyph: CGFloat
+    let pause: () -> Void
+    let cancelStart: () -> Void
+    let resume: () async -> Void
+
+    private var face: TransportButtonFace {
+        TransportTapPolicy.face(transport: transport, startTimedOut: startTimedOut)
     }
 
-    private func plate<Label: View>(_ box: JRailLayout.Rect, priority: Double,
-                                    @ViewBuilder label: () -> Label) -> some View {
-        label()
-            .frame(width: CGFloat(box.width), height: CGFloat(box.height))
-            .background(Circle().fill(AeroDJPalette.slab.opacity(0.72)))
-            .position(x: box.midX, y: box.midY)
-            .accessibilitySortPriority(priority)
+    var body: some View {
+        Button {
+            switch TransportTapPolicy.decide(transport: transport, startTimedOut: startTimedOut) {
+            case .ignore: break
+            case .cancelStart: cancelStart()
+            case .pause: pause()
+            case .play: Task { await resume() }
+            }
+        } label: {
+            ZStack {
+                Circle().fill(AeroDJPalette.slab.opacity(0.72))
+                if let systemImage = face.systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: glyph))
+                        .foregroundStyle(AeroDJPalette.onMediaLight)
+                } else {
+                    ProgressView().tint(AeroDJPalette.onMediaLight)
+                }
+            }
+            .frame(width: CGFloat(side), height: CGFloat(side))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(face.accessibilityLabel)
+        .accessibilityIdentifier("transport.playPause")
+    }
+}
+
+/// The glass column and the bottom run, one stroke the width of the column.
+private struct JRailGlass: View {
+    let path: JRailLayout.Path
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        JRailGlassShape(path: path)
+            .stroke(AeroDJPalette.onMediaLight.opacity(reduceTransparency ? 0.22 : 0.14),
+                    style: StrokeStyle(lineWidth: CGFloat(JRailLayout.columnWidth), lineCap: .round, lineJoin: .round))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct JRailGlassShape: Shape {
+    var path: JRailLayout.Path
+
+    func path(in rect: CGRect) -> Path {
+        var shape = Path()
+        shape.move(to: CGPoint(x: path.rightX, y: path.topY))
+        shape.addLine(to: CGPoint(x: path.rightX, y: path.junctionY))
+        let steps = 24
+        for step in stride(from: steps, through: 0, by: -1) {
+            let point = path.point(at: Double(step) / Double(steps))
+            shape.addLine(to: CGPoint(x: point.x, y: point.y))
+        }
+        return shape
     }
 }
 
@@ -151,12 +291,11 @@ private struct JRailWordFlow: Layout {
             last.indexes = fitting
         }
         var placed = Set<Int>()
-        var y = bounds.maxY
+        var y = bounds.minY
         for (offset, row) in visible.enumerated() {
             let indexes = offset == visible.count - 1 && overflow
                 ? row.indexes.filter { keep.contains($0) }
                 : row.indexes
-            y -= row.height
             var x = bounds.minX
             for index in indexes {
                 let subview = subviews[index]
@@ -171,7 +310,7 @@ private struct JRailWordFlow: Layout {
                            proposal: ProposedViewSize(mark.sizeThatFits(.unspecified)))
                 placed.insert(ellipsis)
             }
-            y -= lineSpacing
+            y += row.height + lineSpacing
         }
         if !placed.contains(ellipsis) {
             subviews[ellipsis].place(at: bounds.origin, anchor: .topLeading, proposal: .zero)
@@ -244,12 +383,16 @@ private struct JRailTrack: View {
                 .accessibilityHidden(true)
             thumb(path.point(at: fraction))
                 .accessibilityHidden(true)
+            if scrub.isDragging {
+                timeBubble(PlaybackTimeFormat.label(shown), at: path.point(at: fraction))
+                    .accessibilityHidden(true)
+            }
             Color.clear
                 .frame(width: CGFloat(max(1, path.rightX - path.startX)),
                        height: CGFloat(max(1, path.bottomY - path.topY)))
                 .position(x: (path.startX + path.rightX) / 2, y: (path.topY + path.bottomY) / 2)
                 .accessibilityElement()
-                .accessibilityLabel("Song position")
+                .accessibilityLabel("Playback position")
                 .accessibilityValue(duration > 0
                                     ? PlaybackTimeFormat.accessibilityValue(position: shown, duration: duration)
                                     : "Unknown")
@@ -298,6 +441,17 @@ private struct JRailTrack: View {
             shape.addLine(to: CGPoint(x: point.x, y: point.y))
         }
         return shape
+    }
+
+    private func timeBubble(_ text: String, at centre: JRailLayout.Point) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(AeroDJPalette.slab)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(AeroDJPalette.onMediaLight, in: Capsule())
+            .position(x: CGFloat(centre.x), y: CGFloat(centre.y) - 36)
+            .accessibilityIdentifier("jrail.timeBubble")
     }
 
     private func thumb(_ centre: JRailLayout.Point) -> some View {

@@ -156,7 +156,8 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(shows(app, "Morning Light"), "Now Playing shows the fixture song")
         XCTAssertTrue(shows(app, "TEST STATION"), "Capture mode is always labelled")
         XCTAssertTrue(app.buttons["transport.playPause"].isHittable)
-        XCTAssertTrue(app.buttons["transport.skip"].isHittable)
+        XCTAssertTrue(app.buttons["transport.next"].isHittable, "Next is the column's forward control")
+        XCTAssertFalse(app.buttons["transport.skip"].exists, "the J has no second Skip")
         // Nothing is speaking, so nothing may say On Air.
         XCTAssertFalse(shows(app, "On Air"))
         // #537 declutter: the closed player has no NEXT row, no Playing-from row (its Queue and
@@ -164,8 +165,8 @@ final class StudioScreenTests: XCTestCase {
         let any = app.descendants(matching: .any)
         XCTAssertFalse(any["folded.outer.upNext"].exists, "#537: no NEXT row when closed")
         XCTAssertFalse(shows(app, "Playing from"), "#537: no Playing-from row when closed")
-        // Mockup D (-Nova): Queue moved from ⋯ to the rail; Tune stays in ⋯.
-        XCTAssertTrue(app.buttons["queue.affordance"].isHittable, "Queue stays reachable")
+        // The integrated J keeps Queue inside ⋯, with Tune.
+        XCTAssertFalse(app.buttons["queue.affordance"].exists, "Queue is in ⋯, not a second rail button")
         XCTAssertFalse(app.buttons["transport.tune"].exists, "#537: Tune is in ⋯, not on the closed screen")
         XCTAssertFalse(any["dj.micDown"].exists, "#537: no Mic down chip")
         XCTAssertTrue(any["station.title"].exists, "the header still names the station")
@@ -177,12 +178,9 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(closedMenuItem(app, "transport.tune", labelPrefix: "Tune station").waitForExistence(timeout: 5),
                       "Tune in ⋯\n\(app.debugDescription)")
         save(app, "closed-more-menu")
-        // Close the menu, then use the rail's Queue.
-        closeClosedMore(app, row: closedMenuItem(app, "transport.tune", labelPrefix: "Tune station"))
-        let queue = app.buttons["queue.affordance"].firstMatch
-        XCTAssertTrue(queue.waitForExistence(timeout: 5))
-        // Nothing (a sheet, the menu) may sit over the rail's Queue, or the tap goes nowhere.
-        XCTAssertTrue(queue.isHittable, "the rail's Queue is covered: \(queue.frame)\n\(app.debugDescription)")
+        // Queue lives in ⋯ on the integrated J.
+        let queue = closedMenuItem(app, "queue.affordance", labelPrefix: "Queue")
+        XCTAssertTrue(queue.waitForExistence(timeout: 5), "Queue missing from ⋯\n\(app.debugDescription)")
         queue.tap()
         XCTAssertTrue(app.segmentedControls["workspace.segment"].waitForExistence(timeout: 5),
                       "Queue did not open the queue sheet\n\(app.debugDescription)")
@@ -1294,12 +1292,11 @@ final class StudioScreenTests: XCTestCase {
                            "a phone-width layout does not show the up-next timeline")
             let play = app.buttons["transport.playPause"]
             let ready = app.descendants(matching: .any)["dj.ready"]
-            // The J rail holds Play. The DJ line stays above that button.
             let rail = app.descendants(matching: .any)["jrail.container"]
             XCTAssertTrue(rail.waitForExistence(timeout: 5), "the J rail\n\(app.debugDescription)")
             XCTAssertTrue(rail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY)), "play is on the J")
-            XCTAssertLessThanOrEqual(ready.frame.maxY, play.frame.minY + 1,
-                                     "the DJ line stays above Pause")
+            XCTAssertFalse(ready.frame.intersects(play.frame), "the DJ line overlaps Pause")
+            XCTAssertLessThanOrEqual(ready.frame.maxX, play.frame.minX + 1, "the DJ line stays leading of the column")
         }
         XCTAssertTrue(app.buttons["transport.playPause"].exists)
         save(app, isOpenLayout ? "open-ready-no-break" : "closed-ready-line")
@@ -1362,12 +1359,13 @@ final class StudioScreenTests: XCTestCase {
         let frames = "window \(window) onAir \(pill) scrubber \(scrubber.frame) play \(play.frame)"
         XCTAssertGreaterThanOrEqual(pill.minY, window.minY, "ON AIR on screen without scrolling: \(frames)")
         XCTAssertLessThanOrEqual(pill.maxY, window.maxY, "ON AIR on screen without scrolling: \(frames)")
-        // The J holds the scrubber. ON AIR stays above Pause.
+        // The J holds the scrubber. ON AIR stays leading of the column.
         let rail = any["jrail.container"]
         XCTAssertTrue(rail.exists, "the J rail\n\(app.debugDescription)")
         XCTAssertTrue(rail.frame.contains(CGPoint(x: scrubber.frame.midX, y: scrubber.frame.midY)),
                       "the scrubber is on the J: \(frames)")
-        XCTAssertLessThanOrEqual(pill.maxY, play.frame.minY + 1, "ON AIR stays above Pause: \(frames)")
+        XCTAssertFalse(pill.intersects(play.frame), "ON AIR overlaps Pause: \(frames)")
+        XCTAssertLessThanOrEqual(pill.maxX, play.frame.minX + 1, "ON AIR stays leading of the column: \(frames)")
         XCTAssertTrue(play.isHittable, "Play/pause stays reachable at AX5")
         // #345 review: the pinned pill must not cover the TEST STATION tag (capture mode
         // always shows it; a real station has none, so only check it when it exists).
@@ -2373,11 +2371,12 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertTrue(any["layout.compact"].waitForExistence(timeout: 8), app.debugDescription)
             XCTAssertFalse(any["layout.studio"].exists)
             let play = app.buttons["transport.playPause"]
-            let skip = app.buttons["transport.skip"]
+            let advance = app.buttons["jrail.container"].exists
+                ? app.buttons["transport.next"] : app.buttons["transport.skip"]
             XCTAssertTrue(play.waitForExistence(timeout: 8))
-            XCTAssertTrue(skip.waitForExistence(timeout: 8))
+            XCTAssertTrue(advance.waitForExistence(timeout: 8))
             try assertInside(play, box: box, leading: leading, trailing: trailing, name: "play")
-            try assertInside(skip, box: box, leading: leading, trailing: trailing, name: "skip")
+            try assertInside(advance, box: box, leading: leading, trailing: trailing, name: "advance")
             XCTAssertTrue(play.isHittable, "play is not hittable")
             if sideBar {
                 let bar = any["folded.systemBar"]

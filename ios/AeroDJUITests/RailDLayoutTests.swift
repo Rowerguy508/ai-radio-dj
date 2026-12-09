@@ -182,8 +182,8 @@ final class RailDLayoutTests: XCTestCase {
         save(app, shot, container: any["capture.railDContainer"])
     }
 
-    /// Play, Skip and the scrubber on the J. Title then station sit left of Pause.
-    /// Skip is on the right run, upright, at least 8 pt clear of Pause.
+    /// The integrated column, top to bottom: Shuffle, Repeat, Next, Play, Previous.
+    /// The scrubber is the bottom run. The title stays leading of Play.
     @MainActor
     private func assertJRail(_ app: XCUIApplication, box: CGRect? = nil, titleMayWrap: Bool = false,
                              reachesStatusColumn: Bool = false,
@@ -192,28 +192,30 @@ final class RailDLayoutTests: XCTestCase {
         let rail = any["jrail.container"]
         XCTAssertTrue(rail.waitForExistence(timeout: 10), "jrail.container missing\n\(app.debugDescription)",
                       file: file, line: line)
+        let shuffle = app.buttons["transport.shuffle"]
+        let repeating = app.buttons["transport.repeat"]
+        let next = app.buttons["transport.next"]
         let play = app.buttons["transport.playPause"]
-        let skip = app.buttons["transport.skip"]
+        let previous = app.buttons["transport.previous"]
         let title = any["jrail.title"]
         let station = any["jrail.station"]
         let scrubber = any["playback.progress"]
-        for (name, element) in [("play", play), ("skip", skip), ("title", title), ("station", station), ("scrubber", scrubber)] {
+        let column = [("shuffle", shuffle), ("repeat", repeating), ("next", next), ("play", play), ("previous", previous)]
+        for (name, element) in column + [("title", title), ("station", station), ("scrubber", scrubber)] {
             XCTAssertTrue(element.waitForExistence(timeout: 5), "\(name) missing\n\(app.debugDescription)",
                           file: file, line: line)
         }
-        assertAtLeastPoints(play.frame.width, 44, "Pause \(play.frame)", file: file, line: line)
-        assertAtLeastPoints(play.frame.height, 44, "Pause \(play.frame)", file: file, line: line)
-        assertAtLeastPoints(skip.frame.width, 44, "Skip \(skip.frame)", file: file, line: line)
-        assertAtLeastPoints(skip.frame.height, 44, "Skip \(skip.frame)", file: file, line: line)
-        XCTAssertFalse(play.frame.intersects(skip.frame), "Pause overlaps Skip", file: file, line: line)
-        let gapX = skip.frame.minX - play.frame.maxX
-        let gapY = play.frame.minY - skip.frame.maxY
-        let clear = (gapX > 0 && gapY > 0) ? (gapX * gapX + gapY * gapY).squareRoot() : max(gapX, gapY)
-        XCTAssertGreaterThanOrEqual(clear, 8, "Skip \(skip.frame) is within 8 pt of Pause \(play.frame)",
-                                    file: file, line: line)
-        XCTAssertLessThan(skip.frame.midY, play.frame.midY, "Skip is not on the upright right run",
-                          file: file, line: line)
-        XCTAssertLessThanOrEqual(title.frame.maxX, play.frame.minX + 1, "the title is not left of Pause",
+        XCTAssertFalse(app.buttons["transport.skip"].exists, "Skip is still on the J", file: file, line: line)
+        var lastMidY = -CGFloat.greatestFiniteMagnitude
+        for (name, element) in column {
+            assertAtLeastPoints(element.frame.width, 44, "\(name) \(element.frame)", file: file, line: line)
+            assertAtLeastPoints(element.frame.height, 44, "\(name) \(element.frame)", file: file, line: line)
+            XCTAssertGreaterThan(element.frame.midY, lastMidY, "\(name) is not below the button above it",
+                                 file: file, line: line)
+            lastMidY = element.frame.midY
+        }
+        XCTAssertLessThan(next.frame.midY, previous.frame.midY, "Next is not above Previous", file: file, line: line)
+        XCTAssertLessThanOrEqual(title.frame.maxX, play.frame.minX + 1, "the title runs into the column",
                                  file: file, line: line)
         XCTAssertEqual(title.label, Self.fixtureTitle, file: file, line: line)
         XCTAssertEqual(station.label, Self.fixtureStation, file: file, line: line)
@@ -221,25 +223,19 @@ final class RailDLayoutTests: XCTestCase {
             XCTAssertLessThan(title.frame.height, play.frame.height + 8, "the default title wrapped: \(title.frame)",
                               file: file, line: line)
         }
-        XCTAssertFalse(any["playback.scrubber"].exists, "the horizontal scrubber is back", file: file, line: line)
-        XCTAssertEqual(scrubber.label, "Song position", file: file, line: line)
-        XCTAssertTrue(scrubber.label.isEmpty == false)
+        XCTAssertEqual(scrubber.label, "Playback position", file: file, line: line)
         let value = scrubber.value as? String ?? ""
         XCTAssertTrue(value.contains(" of "), "scrubber value \(value) is not elapsed-of-duration",
                       file: file, line: line)
         if let box {
             XCTAssertTrue(box.insetBy(dx: -1, dy: -1).contains(play.frame), "Pause left the container",
                           file: file, line: line)
-            XCTAssertLessThan(skip.frame.maxX, box.maxX, "Skip runs off the container", file: file, line: line)
+            XCTAssertLessThan(previous.frame.maxX, box.maxX + 1, "Previous runs off the container",
+                              file: file, line: line)
         }
         if reachesStatusColumn, let box {
-            // The scrubber element bounds the whole J, so its top is under the status
-            // cluster (above the container's midpoint) and it is taller than the thumb.
-            XCTAssertLessThan(scrubber.frame.minY, box.midY,
-                              "the rail does not reach up to the status cluster: \(scrubber.frame) in \(box)",
-                              file: file, line: line)
-            XCTAssertGreaterThan(scrubber.frame.height, 80,
-                                 "the scrubber is not the full J: \(scrubber.frame)",
+            XCTAssertGreaterThan(shuffle.frame.minY, box.minY + 80,
+                                 "Shuffle sits in the status band: \(shuffle.frame) in \(box)",
                                  file: file, line: line)
         }
     }
@@ -358,10 +354,12 @@ final class RailDLayoutTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(frame.minX, edge - 1, "\(id) \(frame) crosses the fold",
                                         file: file, line: line)
         }
-        let play = app.buttons["transport.playPause"].frame
-        let skip = app.buttons["transport.skip"].frame
-        XCTAssertGreaterThanOrEqual(play.minX, edge - 1, "Pause \(play) crosses the fold", file: file, line: line)
-        XCTAssertGreaterThanOrEqual(skip.minX, edge - 1, "Skip \(skip) crosses the fold", file: file, line: line)
+        for identifier in ["transport.shuffle", "transport.repeat", "transport.next",
+                           "transport.playPause", "transport.previous"] {
+            let frame = app.buttons[identifier].frame
+            XCTAssertGreaterThanOrEqual(frame.minX, edge - 1, "\(identifier) \(frame) crosses the fold",
+                                        file: file, line: line)
+        }
         let track = try XCTUnwrap(settledFrame(of: any["folded.trackColumn"], "track column"),
                                   file: file, line: line)
         XCTAssertLessThanOrEqual(track.maxX, box.minX + foldMax + 1, "the art column crosses the fold",

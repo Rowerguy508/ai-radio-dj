@@ -1,21 +1,34 @@
 import Foundation
 
-/// The J-shaped Now Playing rail (owner-approved).
+/// The integrated J-shaped Now Playing rail (owner-approved).
 ///
-/// The rail runs along the bottom edge, curves around the bottom-right display
-/// corner, and climbs the right edge to the status cluster. Progress is the
-/// fraction of that path's arc length: 0 is the bottom start, 1 is the top end.
-/// The scrubber's halfway point is half the length; it is not required to sit
-/// on the curve's midpoint.
+/// One glass column on the trailing edge holds Shuffle, Repeat, Next, Play/Pause
+/// and Previous, top to bottom. It turns the display corner into a bottom
+/// scrubber. Progress is the bottom run plus that corner arc only: 0 is the
+/// left cap, 1 is the end of the arc, where the vertical run begins. The thumb
+/// never travels up the column.
 ///
 /// Layout inputs are a container size, safe-area insets, an optional vertical
 /// fold, and the horizontal and vertical size classes. There is no device or
 /// model check. Pure and UI-free so Linux can test the numbers. -Nova
 public enum JRailLayout {
-    /// One plate. Play, Skip and the scrubber thumb are this size in both directions.
+    /// The trailing glass column. Its centreline is this far in from the trailing
+    /// edge and, when the bottom safe area allows, from the bottom edge.
+    public static let columnWidth: Double = 64
+    /// Play/Pause. The other column buttons and the thumb hit target are `controlSide`.
+    public static let playDisc: Double = 56
+    /// Shuffle, Repeat, Next, Previous, the heart, More, and the scrubber thumb.
     public static let controlSide: Double = 44
-    /// Skip stays at least this far from Pause, and the title stops this far short of Pause.
+    /// Gap between column centres, on top of the two half-heights, and the gap
+    /// the title keeps from the column.
     public static let controlClearance: Double = 8
+    /// Extra gap between the packed column buttons, so the centres land 56 and 62 pt apart.
+    public static let columnGap: Double = 12
+    /// The duration label ends this far before the arc begins.
+    public static let durationLead: Double = 10
+    /// VoiceOver increment and decrement on the scrubber. Fifteen seconds, clamped
+    /// to the song. The same step `ScrubberState.accessibilityStep` already uses.
+    public static let scrubStep: Double = 15
     /// Inset from a screen edge when the safe area does not already provide it.
     public static let edgeInset: Double = 8
     /// Extra gap between a target and the home indicator, on top of the bottom safe area.
@@ -207,7 +220,20 @@ public enum JRailLayout {
         }
     }
 
-    /// The centreline. `point(at:)` walks it by arc length.
+    /// Column order, top to bottom. Next is above Previous.
+    public enum ColumnSlot: String, Equatable, Sendable, CaseIterable {
+        case shuffle
+        case repeatMode
+        case next
+        case play
+        case previous
+    }
+
+    public static let columnOrder: [ColumnSlot] = [.shuffle, .repeatMode, .next, .play, .previous]
+
+    /// The scrubber centreline. `point(at:)` walks the bottom run and the corner
+    /// arc only. `topY` is where the column starts, under the status icons. It is
+    /// not part of the progress path.
     public struct Path: Equatable, Sendable {
         public var startX: Double
         public var bottomY: Double
@@ -219,39 +245,38 @@ public enum JRailLayout {
 
         public var horizontalLength: Double { max(0, cornerCenterX - startX) }
         public var arcLength: Double { radius > 0 ? Double.pi * radius / 2 : 0 }
+        /// The straight column, from the status clamp down to where the arc ends.
+        /// Progress does not travel it.
         public var verticalLength: Double { max(0, cornerCenterY - topY) }
-        public var totalLength: Double { horizontalLength + arcLength + verticalLength }
+        /// Bottom run plus the corner arc. Progress 1 is the end of the arc.
+        public var totalLength: Double { horizontalLength + arcLength }
+        /// Where the vertical run begins. The thumb's centre never goes above this.
+        public var junctionY: Double { cornerCenterY }
 
-        /// Progress 0 is the bottom start. Progress 1 is the top end. The
-        /// parameter is arc length, so it increases monotonically.
+        /// Progress 0 is the left cap. Progress 1 is the end of the corner arc.
         public func point(at progress: Double) -> Point {
             let span = totalLength
             guard span > 0, progress.isFinite else { return Point(x: startX, y: bottomY) }
             let distance = min(max(0, progress), 1) * span
-            if distance <= horizontalLength {
-                return Point(x: startX + distance, y: bottomY)
+            if distance <= horizontalLength || radius <= 0 {
+                return Point(x: startX + min(distance, horizontalLength), y: bottomY)
             }
             let alongArc = distance - horizontalLength
-            if alongArc <= arcLength, radius > 0 {
-                let u = alongArc / arcLength
-                let theta = Double.pi / 2 * (1 - u)
-                return Point(x: cornerCenterX + radius * cos(theta),
-                             y: cornerCenterY + radius * sin(theta))
-            }
-            let climbed = min(verticalLength, distance - horizontalLength - arcLength)
-            return Point(x: rightX, y: cornerCenterY - climbed)
+            let u = min(1, alongArc / arcLength)
+            let theta = Double.pi / 2 * (1 - u)
+            return Point(x: cornerCenterX + radius * cos(theta),
+                         y: cornerCenterY + radius * sin(theta))
         }
 
-        /// Arc-length fraction of the point on the path closest to `point`.
+        /// Arc-length fraction of the closest point on the bottom run or the arc.
+        /// A point up the column maps to the end of the arc, not up the column.
         public func progress(near point: Point) -> Double {
             let span = totalLength
             guard span > 0, point.x.isFinite, point.y.isFinite else { return 0 }
-            let hx = min(max(point.x, startX), cornerCenterX)
+            let hx = min(max(point.x, startX), max(startX, cornerCenterX))
             let hDistance = JRailLayout.distance(point.x - hx, point.y - bottomY)
-            let hAlong = hx - startX
-
             var bestDistance = hDistance
-            var bestAlong = hAlong
+            var bestAlong = hx - startX
             if radius > 0 {
                 var theta = atan2(point.y - cornerCenterY, point.x - cornerCenterX)
                 if theta < 0 { theta = 0 }
@@ -265,38 +290,52 @@ public enum JRailLayout {
                     bestAlong = aAlong
                 }
             }
-            let vy = min(max(point.y, topY), cornerCenterY)
-            let vDistance = JRailLayout.distance(point.x - rightX, point.y - vy)
-            if vDistance < bestDistance {
-                bestAlong = horizontalLength + arcLength + (cornerCenterY - vy)
-            }
             return min(1, max(0, bestAlong / span))
+        }
+    }
+
+    /// Shuffle, Repeat, Next, Play, Previous. Centres increase downward.
+    public struct Column: Equatable, Sendable {
+        public var shuffle: Rect
+        public var repeatMode: Rect
+        public var next: Rect
+        public var play: Rect
+        public var previous: Rect
+
+        public var ordered: [Rect] { [shuffle, repeatMode, next, play, previous] }
+
+        public func rect(for slot: ColumnSlot) -> Rect {
+            switch slot {
+            case .shuffle: shuffle
+            case .repeatMode: repeatMode
+            case .next: next
+            case .play: play
+            case .previous: previous
+            }
         }
     }
 
     public struct Placement: Equatable, Sendable {
         public var path: Path
+        public var column: Column
         public var play: Rect
-        public var skip: Rect
         public var title: Rect
         public var station: Rect
+        public var art: Rect
+        public var heart: Rect
+        public var more: Rect
+        public var elapsed: Rect
+        public var duration: Rect
         public var frame: Frame
 
-        /// The thumb's 44 pt hit target, centred on the path and kept on screen
-        /// and off the fold.
+        /// The thumb's 44 pt hit target, centred on the scrubber. Its centre
+        /// stays on the bottom run or the arc, never up the column.
         public func thumb(at progress: Double) -> Rect {
             let centre = path.point(at: progress)
             var originX = centre.x - controlSide / 2
             var originY = centre.y - controlSide / 2
             let floorX = frame.foldMaxX.map { $0 + foldClearance } ?? 0
-            // The path ends on the clearance line. The 44 pt thumb must not
-            // extend above it, under the status icons, or above the top safe area.
-            let floorY: Double
-            if frame.trailingStatusColumn > 0.5 || frame.joinsStatusCluster {
-                floorY = statusClearance
-            } else {
-                floorY = max(0, frame.safeTop)
-            }
+            let floorY = path.junctionY - controlSide / 2
             let ceilingY = max(floorY, frame.height - controlSide)
             originX = min(max(floorX, originX), max(floorX, frame.width - controlSide))
             originY = min(max(floorY, originY), ceilingY)
@@ -304,65 +343,162 @@ public enum JRailLayout {
         }
     }
 
-    public static func place(_ frame: Frame, text: TextReserve = .standard) -> Placement {
+    /// Fifteen seconds forward or back, clamped to the song.
+    public static func position(afterAdjusting position: Double, duration: Double, direction: Int) -> Double {
+        guard duration.isFinite, duration > 0, position.isFinite else { return 0 }
+        let next = position + Double(direction) * scrubStep
+        return min(duration, max(0, next))
+    }
+
+    /// A Dynamic Type glyph, capped so it fits the button inside the 64 pt column.
+    public static func glyphPointSize(scaled: Double, play: Bool) -> Double {
+        let cap = (play ? playDisc : controlSide) - 16
+        guard scaled.isFinite else { return cap }
+        return min(max(1, scaled), cap)
+    }
+
+    public static func place(_ frame: Frame, text: TextReserve = .standard,
+                             contentTopInset: Double = 0) -> Placement {
         let width = finite(frame.width)
         let height = finite(frame.height)
         let safeTop = finite(frame.safeTop)
         let safeBottom = finite(frame.safeBottom)
         let safeLeading = finite(frame.safeLeading)
-        let column = finite(frame.trailingStatusColumn)
+        let columnWidthHere = finite(frame.trailingStatusColumn)
         let foldMax = frame.foldMaxX.flatMap { $0.isFinite ? $0 : nil }
 
-        let rightX = max(controlSide, width - edgeInset - controlSide / 2)
-        let bottomY = max(controlSide, height - max(0, safeBottom) - homeClearance - controlSide / 2)
+        let rightX = max(columnWidth / 2, width - columnWidth / 2)
+        // Half the column up from the bottom, lifted when that would put the
+        // 44 pt thumb through the home indicator.
+        let preferredBottom = height - columnWidth / 2
+        let safeLimit = height - max(0, safeBottom) - controlSide / 2
+        let bottomY = min(preferredBottom, max(controlSide, safeLimit))
         let topY: Double
-        if column > 0.5 || frame.joinsStatusCluster {
-            topY = min(statusClearance, bottomY - controlSide)
+        if columnWidthHere > 0.5 || frame.joinsStatusCluster {
+            topY = min(statusClearance, bottomY - playDisc)
         } else {
-            topY = min(max(0, safeTop), bottomY - controlSide)
+            topY = min(max(0, safeTop), bottomY - playDisc)
         }
-        let overhang = controlSide / 2
-        let foldFloor = (foldMax ?? -.greatestFiniteMagnitude) + foldClearance + overhang
-        let startX = min(rightX - controlSide, max(edgeInset + overhang, safeLeading + overhang, foldFloor))
+        let foldFloor = (foldMax ?? -.greatestFiniteMagnitude) + foldClearance
+        let startX = min(rightX - columnWidth, max(edgeInset, safeLeading, foldFloor))
 
         var radius = max(0, finite(frame.cornerRadius))
-        let roomX = rightX - startX - controlSide - controlClearance
-        let roomY = bottomY - topY - controlSide
+        let roomX = rightX - startX - playDisc
+        let roomY = bottomY - topY - playDisc
         radius = min(radius, max(0, roomX), max(0, roomY))
         let cornerX = rightX - radius
         let cornerY = bottomY - radius
-
         let path = Path(startX: startX, bottomY: bottomY, cornerCenterX: cornerX, cornerCenterY: cornerY,
                         radius: radius, rightX: rightX, topY: min(topY, cornerY))
 
-        var play = plate(centerX: cornerX - controlClearance - controlSide / 2, centerY: bottomY)
-        play.x = max(startX, play.x)
-        var skip = plate(centerX: rightX, centerY: cornerY - controlSide / 2)
-        skip.x = min(skip.x, width - controlSide)
-        var guardSteps = 0
-        while play.separation(from: skip) < controlClearance, skip.minY > path.topY, guardSteps < 40 {
-            skip.y -= 4
-            guardSteps += 1
+        let buttons = columnButtons(centerX: rightX, topY: path.topY, junctionY: cornerY, width: width)
+        let rail = Rect(x: rightX - columnWidth / 2, y: path.topY,
+                        width: columnWidth, height: max(0, bottomY - path.topY))
+
+        let contentMinX = max(edgeInset, safeLeading, foldMax.map { $0 + foldClearance } ?? 0)
+        let contentMaxX = max(contentMinX, rail.minX - controlClearance)
+        let contentWidth = max(0, contentMaxX - contentMinX)
+        let timeHeight = 16.0
+        let timeY = bottomY - controlSide / 2 - 4 - timeHeight
+        let elapsed = Rect(x: startX, y: timeY, width: min(52, max(0, contentWidth)), height: timeHeight)
+        var duration = Rect(x: 0, y: timeY, width: min(52, max(0, contentWidth)), height: timeHeight)
+        duration.x = max(contentMinX, cornerX - durationLead - duration.width)
+        if duration.minX < elapsed.maxX + 4 {
+            duration.x = elapsed.maxX + 4
+            duration.width = max(0, cornerX - durationLead - duration.x)
         }
 
-        let textMaxX = play.minX - controlClearance
-        let textMinX = max(edgeInset, foldMax.map { $0 + foldClearance } ?? 0, safeLeading)
-        let available = max(0, textMaxX - textMinX)
-        let stationWidth = min(max(0, available * 0.38), available)
-        let titleWidth = max(0, available - stationWidth - (stationWidth > 0 ? controlClearance : 0))
-        let above = max(text.titleLineHeight, bottomY - safeTop - controlSide)
-        let titleHeight = reservedHeight(lines: text.titleLines, lineHeight: text.titleLineHeight, available: above)
-        let stationHeight = reservedHeight(lines: text.stationLines, lineHeight: text.stationLineHeight, available: above)
-        let title = Rect(x: textMinX, y: bottomY - titleHeight / 2, width: titleWidth, height: titleHeight)
-        let stationX = title.maxX + (stationWidth > 0 ? controlClearance : 0)
-        let station = Rect(x: stationX, y: bottomY - stationHeight / 2, width: stationWidth, height: stationHeight)
+        let contentTop = max(path.topY, safeTop) + max(0, finite(contentTopInset))
+        let contentBottom = min(elapsed.minY, duration.minY) - controlClearance
+        let textBlock = contentBlock(minX: contentMinX, maxX: contentMaxX, top: contentTop,
+                                     bottom: max(contentTop, contentBottom), text: text, fold: foldMax != nil)
 
         let fitted = Frame(width: width, height: height, safeTop: safeTop, safeBottom: safeBottom,
                            safeLeading: safeLeading, safeTrailing: finite(frame.safeTrailing),
                            foldMinX: frame.foldMinX, foldMaxX: foldMax,
-                           trailingStatusColumn: column, cornerRadius: radius,
+                           trailingStatusColumn: columnWidthHere, cornerRadius: radius,
                            joinsStatusCluster: frame.joinsStatusCluster)
-        return Placement(path: path, play: play, skip: skip, title: title, station: station, frame: fitted)
+        return Placement(path: path, column: buttons, play: buttons.play, title: textBlock.title,
+                         station: textBlock.station, art: textBlock.art, heart: textBlock.heart,
+                         more: textBlock.more, elapsed: elapsed, duration: duration, frame: fitted)
+    }
+
+    /// Packed column, centred in the straight run from the status clamp to the arc.
+    private static func columnButtons(centerX: Double, topY: Double, junctionY: Double,
+                                      width: Double) -> Column {
+        let stepRepeat = (controlSide + controlSide) / 2 + columnGap
+        let stepNext = stepRepeat
+        let stepPlay = (controlSide + playDisc) / 2 + columnGap
+        let stepPrevious = (playDisc + controlSide) / 2 + columnGap
+        let half = (stepRepeat + stepNext + stepPlay + stepPrevious) / 2
+        let mid = (topY + junctionY) / 2
+        var shuffleY = mid - half
+        let lowest = shuffleY + stepRepeat + stepNext + stepPlay + stepPrevious
+        let lowestBottom = lowest + controlSide / 2
+        if lowestBottom > junctionY {
+            shuffleY -= lowestBottom - junctionY
+        }
+        let highestTop = shuffleY - controlSide / 2
+        if highestTop < topY {
+            shuffleY += topY - highestTop
+        }
+        func plate(_ side: Double, _ y: Double) -> Rect {
+            var rect = Rect(x: centerX - side / 2, y: y - side / 2, width: side, height: side)
+            rect.x = min(max(0, rect.x), max(0, width - side))
+            return rect
+        }
+        let shuffle = plate(controlSide, shuffleY)
+        let repeatMode = plate(controlSide, shuffleY + stepRepeat)
+        let next = plate(controlSide, shuffleY + stepRepeat + stepNext)
+        let play = plate(playDisc, shuffleY + stepRepeat + stepNext + stepPlay)
+        let previous = plate(controlSide, shuffleY + stepRepeat + stepNext + stepPlay + stepPrevious)
+        return Column(shuffle: shuffle, repeatMode: repeatMode, next: next, play: play, previous: previous)
+    }
+
+    private struct ContentBlock {
+        var art: Rect
+        var title: Rect
+        var station: Rect
+        var heart: Rect
+        var more: Rect
+    }
+
+    /// Art on top, then the title, the station and the heart/more row. The art
+    /// shrinks (to nothing, on a fold, where the leading page holds it) so the
+    /// text stays above the time labels and clear of the column.
+    private static func contentBlock(minX: Double, maxX: Double, top: Double, bottom: Double,
+                                     text: TextReserve, fold: Bool) -> ContentBlock {
+        let width = max(0, maxX - minX)
+        let gap = controlClearance
+        let titleHeight = cappedHeight(lines: text.titleLines, lineHeight: text.titleLineHeight)
+        let stationHeight = cappedHeight(lines: text.stationLines, lineHeight: text.stationLineHeight)
+        let row = controlSide
+        let textChrome = titleHeight + gap + stationHeight + gap + row
+        let room = max(0, bottom - top)
+        let artSide: Double
+        if fold {
+            artSide = 0
+        } else {
+            artSide = min(width, max(0, room - textChrome))
+        }
+        let art = Rect(x: minX, y: top, width: artSide, height: artSide)
+        var cursor = top + artSide + (artSide > 0 ? gap : 0)
+        let title = Rect(x: minX, y: cursor, width: width, height: min(titleHeight, max(0, bottom - cursor)))
+        cursor = title.maxY + gap
+        let station = Rect(x: minX, y: cursor, width: width, height: min(stationHeight, max(0, bottom - cursor)))
+        cursor = min(station.maxY + gap, max(top, bottom - row))
+        let heart = Rect(x: minX, y: cursor, width: min(controlSide, width), height: controlSide)
+        let moreX = min(minX + controlSide + gap, max(minX, maxX - controlSide))
+        let more = Rect(x: moreX, y: cursor, width: min(controlSide, width), height: controlSide)
+        return ContentBlock(art: art, title: title, station: station, heart: heart, more: more)
+    }
+
+    /// AX5 has no line cap. Two lines is enough for the overlap test and the
+    /// frame; the view wraps inside it and does not grow into the rail.
+    private static func cappedHeight(lines: Int?, lineHeight: Double) -> Double {
+        let line = max(1, finite(lineHeight))
+        let count = Double(lines ?? 2)
+        return max(line, max(1, count) * line)
     }
 
     /// Whitespace-separated words. A truncation never ends inside one of these.
@@ -391,17 +527,6 @@ public enum JRailLayout {
         if kept.isEmpty { return parts[0] }
         if kept.count == parts.count { return full }
         return kept.joined(separator: " ") + "…"
-    }
-
-    private static func plate(centerX: Double, centerY: Double) -> Rect {
-        Rect(x: centerX - controlSide / 2, y: centerY - controlSide / 2,
-             width: controlSide, height: controlSide)
-    }
-
-    private static func reservedHeight(lines: Int?, lineHeight: Double, available: Double) -> Double {
-        let line = max(1, finite(lineHeight))
-        if let lines { return max(line, Double(max(1, lines)) * line) }
-        return max(line, finite(available))
     }
 
     private static func distance(_ dx: Double, _ dy: Double) -> Double {

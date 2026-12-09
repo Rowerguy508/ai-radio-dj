@@ -18,8 +18,9 @@ final class JRailLayoutHardeningTests: XCTestCase {
                                       trailingStatusColumn: 0, cornerRadius: corner)
         let placed = JRailLayout.place(frame, text: ax5)
         XCTAssertGreaterThanOrEqual(placed.path.topY, frame.safeTop,
-                                    "the rail ends under the status bar, not through it")
-        XCTAssertEqual(placed.path.point(at: 1).y, placed.path.topY, accuracy: 0.001)
+                                    "the column starts under the status bar, not through it")
+        XCTAssertGreaterThan(placed.path.point(at: 1).y, placed.path.topY,
+                             "progress 1 is the end of the arc, not the top of the column")
         assertTargetsInside(placed, floorY: frame.safeTop)
         assertPlayAndSkipUnmovedByTheTextBox(placed)
     }
@@ -187,21 +188,27 @@ final class JRailLayoutHardeningTests: XCTestCase {
             XCTAssertLessThanOrEqual(rect.maxY, ceiling + 0.001, "\(rect) in the home indicator",
                                      file: file, line: line)
         }
-        XCTAssertFalse(placed.play.intersects(placed.skip), file: file, line: line)
-        XCTAssertGreaterThanOrEqual(placed.skip.separation(from: placed.play), 8, file: file, line: line)
+        let ordered = placed.column.ordered
+        for index in 1..<ordered.count {
+            XCTAssertFalse(ordered[index].intersects(ordered[index - 1]), file: file, line: line)
+            XCTAssertGreaterThanOrEqual(ordered[index].separation(from: ordered[index - 1]), 8,
+                                        file: file, line: line)
+        }
+        XCTAssertFalse(placed.title.intersects(placed.elapsed), "title overlaps elapsed", file: file, line: line)
+        XCTAssertFalse(placed.station.intersects(placed.duration), "station overlaps duration", file: file, line: line)
     }
 
-    /// The tall AX5 box must not shove Pause or Skip. Those frames are what the shots draw.
+    /// The tall AX5 box must not shove the column. Those frames are what the shots draw.
     private func assertPlayAndSkipUnmovedByTheTextBox(_ placed: JRailLayout.Placement,
                                                       file: StaticString = #filePath, line: UInt = #line) {
         let plain = JRailLayout.place(placed.frame)
         XCTAssertEqual(placed.play, plain.play, file: file, line: line)
-        XCTAssertEqual(placed.skip, plain.skip, file: file, line: line)
+        XCTAssertEqual(placed.column, plain.column, file: file, line: line)
         XCTAssertEqual(placed.path, plain.path, file: file, line: line)
     }
 
     private func targets(_ placed: JRailLayout.Placement) -> [JRailLayout.Rect] {
-        [placed.play, placed.skip, placed.thumb(at: 0), placed.thumb(at: 0.5), placed.thumb(at: 1)]
+        placed.column.ordered + [placed.thumb(at: 0), placed.thumb(at: 0.5), placed.thumb(at: 1)]
     }
 
     private func ipadSlice(width: Double, height: Double) -> JRailLayout.Frame {

@@ -15,7 +15,7 @@ final class JRailLayoutTests: XCTestCase {
         XCTAssertEqual(JRailLayout.controlClearance, 8)
     }
 
-    func testProgressZeroIsTheBottomStartAndOneIsTheTopEnd() {
+    func testProgressZeroIsTheLeftCapAndOneIsTheEndOfTheArc() {
         let placed = JRailLayout.place(phone)
         let path = placed.path
         let start = path.point(at: 0)
@@ -23,9 +23,9 @@ final class JRailLayoutTests: XCTestCase {
         XCTAssertEqual(start.x, path.startX, accuracy: 0.001)
         XCTAssertEqual(start.y, path.bottomY, accuracy: 0.001)
         XCTAssertEqual(end.x, path.rightX, accuracy: 0.001)
-        XCTAssertEqual(end.y, path.topY, accuracy: 0.001)
-        XCTAssertLessThan(end.y, start.y, "the top end is above the bottom start")
-        XCTAssertGreaterThan(path.totalLength, path.horizontalLength + path.verticalLength)
+        XCTAssertEqual(end.y, path.junctionY, accuracy: 0.001)
+        XCTAssertGreaterThan(end.y, path.topY, "progress 1 stays at the arc, not up the column")
+        XCTAssertEqual(path.totalLength, path.horizontalLength + path.arcLength, accuracy: 0.001)
     }
 
     func testArcLengthProgressIsMonotonic() {
@@ -56,9 +56,12 @@ final class JRailLayoutTests: XCTestCase {
     func testTheClosedDuoRailEndsAtTheStatusClearance() {
         let placed = JRailLayout.place(closedDuo)
         XCTAssertEqual(placed.path.topY, DuoStationsLayout.statusColumnClearance, accuracy: 0.001)
-        XCTAssertEqual(placed.path.point(at: 1).y, DuoStationsLayout.statusColumnClearance, accuracy: 0.001)
-        XCTAssertGreaterThan(placed.path.rightX, 466 - 84, "the vertical run is in the trailing status column")
+        XCTAssertGreaterThan(placed.path.point(at: 1).y, DuoStationsLayout.statusColumnClearance)
+        XCTAssertGreaterThan(placed.path.rightX, 466 - 84, "the column is in the trailing status column")
         XCTAssertLessThan(placed.path.rightX, 466)
+        for rect in placed.column.ordered {
+            XCTAssertGreaterThanOrEqual(rect.minY, DuoStationsLayout.statusColumnClearance)
+        }
         assertTargets(placed)
     }
 
@@ -77,12 +80,12 @@ final class JRailLayoutTests: XCTestCase {
             let point = placed.path.point(at: Double(step) / 40)
             XCTAssertGreaterThanOrEqual(point.x, limit, "the path crosses the hinge at \(step)")
         }
-        for rect in [placed.play, placed.skip, placed.title, placed.station,
-                     placed.thumb(at: 0), placed.thumb(at: 0.5), placed.thumb(at: 1)] {
+        for rect in placed.column.ordered + [placed.title, placed.station,
+                                              placed.thumb(at: 0), placed.thumb(at: 0.5), placed.thumb(at: 1)] {
             XCTAssertGreaterThanOrEqual(rect.minX, limit)
         }
-        XCTAssertEqual(placed.path.point(at: 1).y, DuoStationsLayout.statusColumnClearance, accuracy: 0.001)
-        XCTAssertGreaterThan(placed.path.rightX, 820 - 73, "the vertical run is in the open trailing column")
+        XCTAssertGreaterThan(placed.path.point(at: 1).y, DuoStationsLayout.statusColumnClearance)
+        XCTAssertGreaterThan(placed.path.rightX, 820 - 73, "the column is in the open trailing column")
         XCTAssertLessThan(placed.path.rightX, 820)
         assertTargets(placed)
     }
@@ -116,8 +119,8 @@ final class JRailLayoutTests: XCTestCase {
             let point = placed.path.point(at: Double(step) / 40)
             XCTAssertGreaterThanOrEqual(point.x, limit, "the path crosses the hinge at \(step)")
         }
-        for rect in [placed.play, placed.skip, placed.title, placed.station,
-                     placed.thumb(at: 0), placed.thumb(at: 0.5), placed.thumb(at: 1)] {
+        for rect in placed.column.ordered + [placed.title, placed.station,
+                                              placed.thumb(at: 0), placed.thumb(at: 0.5), placed.thumb(at: 1)] {
             XCTAssertGreaterThanOrEqual(rect.minX, limit, "a target crosses the hinge: \(rect)")
             XCTAssertLessThanOrEqual(rect.maxX, 820)
         }
@@ -159,13 +162,93 @@ final class JRailLayoutTests: XCTestCase {
         XCTAssertEqual(JRailLayout.words(in: "  Late\tNight  "), ["Late", "Night"])
     }
 
-    func testAnAX5ReserveGrowsTheTitleUpFromTheBottomRun() {
-        let ax5 = JRailLayout.TextReserve(titleLineHeight: 40, stationLineHeight: 28, titleLines: nil, stationLines: nil)
+    func testAnAX5TitleStaysOffTheRailAndTheTimeLabels() {
+        let ax5 = JRailLayout.TextReserve(titleLineHeight: 53, stationLineHeight: 38, titleLines: nil, stationLines: nil)
         let placed = JRailLayout.place(phone, text: ax5)
-        XCTAssertGreaterThan(placed.title.height, 44)
-        XCTAssertLessThan(placed.title.minY, placed.play.minY)
-        XCTAssertGreaterThanOrEqual(placed.play.height, 44)
+        let rail = JRailLayout.Rect(x: placed.path.rightX - JRailLayout.columnWidth / 2,
+                                    y: placed.path.topY, width: JRailLayout.columnWidth,
+                                    height: placed.path.bottomY - placed.path.topY)
+        XCTAssertFalse(placed.title.intersects(rail), "title overlaps the column")
+        XCTAssertFalse(placed.station.intersects(rail), "station overlaps the column")
+        XCTAssertFalse(placed.title.intersects(placed.elapsed), "title overlaps the elapsed time")
+        XCTAssertFalse(placed.station.intersects(placed.duration), "station overlaps the duration")
+        XCTAssertFalse(placed.title.intersects(placed.play))
+        XCTAssertGreaterThan(placed.art.height, 0)
+        let tight = JRailLayout.place(closedDuo, text: ax5)
+        XCTAssertLessThan(tight.art.height, JRailLayout.place(closedDuo).art.height,
+                          "AX5 shrinks the art so the text still fits")
         assertTargets(placed)
+    }
+
+    func testTheApprovedGeometryFallsOutOfTheColumnRule() {
+        let iphone = JRailLayout.Frame(width: 402, height: 874, safeTop: 62, safeBottom: 0,
+                                      safeLeading: 0, safeTrailing: 0, foldMinX: nil, foldMaxX: nil,
+                                      trailingStatusColumn: 0, cornerRadius: corner)
+        let placed = JRailLayout.place(iphone)
+        XCTAssertEqual(placed.path.topY, 62, accuracy: 0.001)
+        XCTAssertEqual(placed.path.bottomY, 874 - 32, accuracy: 0.001)
+        XCTAssertEqual(placed.path.rightX, 370, accuracy: 0.001)
+        XCTAssertEqual(placed.column.play.midX, 370, accuracy: 0.001)
+        assertColumnOrder(placed)
+
+        let duo = JRailLayout.Frame(width: 466, height: 678, safeTop: 0, safeBottom: 0,
+                                   safeLeading: 0, safeTrailing: 0, foldMinX: nil, foldMaxX: nil,
+                                   trailingStatusColumn: 84, cornerRadius: corner)
+        let closed = JRailLayout.place(duo)
+        XCTAssertEqual(closed.path.topY, 124, accuracy: 0.001)
+        XCTAssertEqual(closed.path.rightX, 434, accuracy: 0.001)
+        XCTAssertEqual(closed.path.bottomY, 678 - 32, accuracy: 0.001)
+        let centres = closed.column.ordered.map(\.midY)
+        XCTAssertEqual(centres[0], 240, accuracy: 0.6)
+        XCTAssertEqual(centres[1], 296, accuracy: 0.6)
+        XCTAssertEqual(centres[2], 352, accuracy: 0.6)
+        XCTAssertEqual(centres[3], 414, accuracy: 0.6)
+        XCTAssertEqual(centres[4], 476, accuracy: 0.6)
+
+        let book = JRailLayout.Frame(width: 820, height: 640, safeTop: 0, safeBottom: 0,
+                                    safeLeading: 0, safeTrailing: 0, foldMinX: 396, foldMaxX: 424,
+                                    trailingStatusColumn: 0, cornerRadius: corner)
+        let open = JRailLayout.place(book)
+        XCTAssertEqual(open.path.startX, 440, accuracy: 0.001)
+        XCTAssertEqual(open.path.rightX, 788, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(open.path.startX, 424)
+        XCTAssertGreaterThanOrEqual(open.column.play.minX, 424)
+    }
+
+    func testScrubberProgressStaysOnTheBottomRunAndTheArc() {
+        let placed = JRailLayout.place(phone)
+        let path = placed.path
+        for progress in [0.0, 0.5, 1.0, -0.4, 1.8] {
+            let point = path.point(at: progress)
+            XCTAssertGreaterThanOrEqual(point.y, path.junctionY - 0.001, "progress \(progress) climbed the column")
+            let thumb = placed.thumb(at: progress)
+            XCTAssertGreaterThanOrEqual(thumb.midY, path.junctionY - 0.001)
+        }
+        XCTAssertEqual(path.point(at: 0).x, path.startX, accuracy: 0.001)
+        XCTAssertEqual(path.point(at: 1).y, path.junctionY, accuracy: 0.001)
+        XCTAssertEqual(path.progress(near: JRailLayout.Point(x: path.rightX, y: path.topY)), 1, accuracy: 0.02,
+                       "a point up the column is the end of the arc, not a climb")
+    }
+
+    func testTheScrubberStepsFifteenSeconds() {
+        XCTAssertEqual(JRailLayout.scrubStep, 15)
+        XCTAssertEqual(JRailLayout.position(afterAdjusting: 30, duration: 200, direction: 1), 45)
+        XCTAssertEqual(JRailLayout.position(afterAdjusting: 10, duration: 200, direction: -1), 0)
+        XCTAssertEqual(JRailLayout.position(afterAdjusting: 190, duration: 200, direction: 1), 200)
+        XCTAssertEqual(JRailLayout.glyphPointSize(scaled: 80, play: false), 28)
+        XCTAssertEqual(JRailLayout.glyphPointSize(scaled: 12, play: true), 12)
+    }
+
+    func testTheColumnOrderIsShuffleRepeatNextPlayPrevious() {
+        let placed = JRailLayout.place(closedDuo)
+        XCTAssertEqual(JRailLayout.columnOrder, [.shuffle, .repeatMode, .next, .play, .previous])
+        assertColumnOrder(placed)
+        XCTAssertEqual(placed.play.width, JRailLayout.playDisc, accuracy: 0.001)
+        XCTAssertEqual(placed.column.shuffle.width, 44, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(placed.heart.width, 44)
+        XCTAssertGreaterThanOrEqual(placed.more.width, 44)
+        let durationEnd = placed.duration.maxX
+        XCTAssertLessThanOrEqual(durationEnd, placed.path.cornerCenterX - JRailLayout.durationLead + 0.001)
     }
 
     func testTheLayoutSourceNamesNoDevice() throws {
@@ -177,20 +260,29 @@ final class JRailLayoutTests: XCTestCase {
         XCTAssertTrue(source.contains("usesRail(horizontal:"))
     }
 
+    private func assertColumnOrder(_ placed: JRailLayout.Placement, file: StaticString = #filePath, line: UInt = #line) {
+        let centres = placed.column.ordered.map(\.midY)
+        for index in 1..<centres.count {
+            XCTAssertGreaterThan(centres[index], centres[index - 1], "column order \(index)", file: file, line: line)
+        }
+        XCTAssertLessThan(placed.column.next.midY, placed.column.previous.midY, file: file, line: line)
+    }
+
     private func assertTargets(_ placed: JRailLayout.Placement, file: StaticString = #filePath, line: UInt = #line) {
-        for rect in [placed.play, placed.skip, placed.thumb(at: 0.25)] {
+        for rect in placed.column.ordered + [placed.heart, placed.more, placed.thumb(at: 0.25)] {
             XCTAssertGreaterThanOrEqual(rect.width, 44, "\(rect)", file: file, line: line)
             XCTAssertGreaterThanOrEqual(rect.height, 44, "\(rect)", file: file, line: line)
         }
-        XCTAssertGreaterThanOrEqual(placed.skip.separation(from: placed.play), 8, file: file, line: line)
-        XCTAssertFalse(placed.play.intersects(placed.skip), file: file, line: line)
+        let ordered = placed.column.ordered
+        for index in 1..<ordered.count {
+            XCTAssertFalse(ordered[index].intersects(ordered[index - 1]), file: file, line: line)
+            XCTAssertGreaterThanOrEqual(ordered[index].separation(from: ordered[index - 1]), 8,
+                                        file: file, line: line)
+        }
         XCTAssertFalse(placed.title.intersects(placed.play), "title overlaps Pause", file: file, line: line)
         XCTAssertFalse(placed.station.intersects(placed.play), "station overlaps Pause", file: file, line: line)
-        XCTAssertFalse(placed.title.intersects(placed.station), file: file, line: line)
         XCTAssertLessThanOrEqual(placed.play.maxY, placed.frame.height - placed.frame.safeBottom,
                                  "Pause meets the home indicator", file: file, line: line)
-        XCTAssertLessThanOrEqual(placed.skip.maxY, placed.frame.height - placed.frame.safeBottom,
-                                 "Skip meets the home indicator", file: file, line: line)
     }
 
     /// iPhone portrait, home indicator in the bottom safe area, no fold, no status column.
