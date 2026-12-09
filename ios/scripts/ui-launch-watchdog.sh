@@ -875,6 +875,38 @@ fake_cmd_gone() {
   return 1
 }
 
+# macOS kill -0 stays true on an unreaped zombie, and the monitor only
+# polls every POLL seconds (iOS run 48417781804: the 4s copier kill was
+# not seen, the monitor TERMed the live command at 12s, exit 143). A
+# child perl cannot waitpid our copier. When the jobs table says it has
+# exited, or the test hook has signalled it, wait returns at once and
+# reaps it, so the parent loop and the monitor's kill -0 both see the
+# death. A live copier is not waited. Bash 3.2 has no wait -n.
+copier_reaped=0
+copier_wait_status=
+reap_copier_if_dead() {
+  [[ -n ${log_pid:-} && $copier_reaped -eq 0 ]] || return 0
+  local line
+  # The test hook creates this file and then signals. wait reaps the
+  # zombie (or blocks only until that signal lands). kill -0 would not.
+  if [[ ! -e ${work:-/nonexistent}/copier_killed ]]; then
+    line=$(jobs -l 2>/dev/null | awk -v p="$log_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+    case $line in
+      *Running*|*Suspended*) return 0 ;;
+      *Done*|*Exit*|*Killed*|*Terminated*) ;;
+      *)
+        # No jobs row. kill -0 failure means Linux already reaped it.
+        # Success with no row is not a cue to block in wait.
+        kill -0 "$log_pid" 2>/dev/null || copier_reaped=1
+        return 0
+        ;;
+    esac
+  fi
+  wait "$log_pid" 2>/dev/null
+  copier_wait_status=$?
+  copier_reaped=1
+}
+
 # Same clock helper as ps_bounded. A shell helper cannot waitpid our child
 # (it would be a different parent), so this loop polls instead of blocking.
 # The 2s CLOCK_MONOTONIC bound is the one ps_bounded's WNOHANG loop uses.
@@ -923,7 +955,11 @@ while true; do
   # The 2s deadline runs only when the jobs table already says the leader
   # is gone and DUO_LAUNCH_REAP_HOLD suppressed that break (Echo on #776,
   # Echo/Fry on #779).
-  if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+  # Reap first. A macOS zombie still answers kill -0, so the break below
+  # never fires and the monitor's POLL sleep is what eventually TERMs the
+  # command (run 48417781804: 4s copier kill, then polls, exit 143 at 12s).
+  reap_copier_if_dead
+  if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && [[ -n $log_pid ]] && { [[ $copier_reaped -eq 1 ]] || ! kill -0 "$log_pid" 2>/dev/null; }; then
     break
   fi
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
@@ -976,7 +1012,10 @@ fi
 # Reap the log copier so stdout and wlog are complete before we decide the
 # status and the EXIT trap removes the temp dir.
 log_status=0
-if [[ -n $log_pid ]]; then
+if [[ -n ${copier_wait_status:-} ]]; then
+  log_status=$copier_wait_status
+  log_pid=
+elif [[ -n $log_pid ]]; then
   wait "$log_pid" 2>/dev/null
   log_status=$?
   log_pid=
