@@ -2144,10 +2144,11 @@ final class CreatedStationSupersession217Tests: XCTestCase {
         XCTAssertFalse(intro.begins.contains(firstID.uuidString), "the superseded tap must never narrate")
     }
 
-    // #217: user Pause cancels a pending created-station start the same way
-    // StationQueuePlayer wires music.onUserPaused to cancelCreatedStationStart()
-    // (CreatedStationStarter.cancelPending()). The queue is not replaced. Once
-    // the late build finishes, nothing starts and no intro begins.
+    // #217: user Pause before the first song cancels a pending created-station start.
+    // StationQueuePlayer wires music.onUserPaused to pauseCreatedStationStart()
+    // (CreatedStationStarter.cancelPendingForPause(), which is cancelPending() until a
+    // fill is running). The queue is not replaced. Once the late build finishes, nothing
+    // starts and no intro begins.
     func testUserPauseCancelsPendingCreatedStationStartWithNoLateStartOrIntro() async throws {
         let catalog = QueueFakeCatalog()
         await catalog.holdAllCalls()
@@ -2183,7 +2184,8 @@ final class CreatedStationSupersession217Tests: XCTestCase {
         let isHolding = await catalog.isHolding
         XCTAssertTrue(isHolding, "the created tap is waiting on the catalog build")
 
-        // Pause: only cancelPending, as onUserPaused does. queueEpoch stays the same.
+        // Pause before the first song: cancelPending, as cancelPendingForPause does while no
+        // fill is running. queueEpoch stays the same.
         player.transport = .paused
         starter.cancelPending()
         XCTAssertNil(starter.currentRecipeID, "Pause clears the pending created station")
@@ -2250,8 +2252,9 @@ final class CreatedStationSupersession217Tests: XCTestCase {
         XCTAssertEqual(aired, 0)
     }
 
-    // #217: app-layer wiring check ensuring user Pause and external queue replacements cancel
-    // any in-flight station start.
+    // #217 / #454: app-layer wiring. Pause goes through pauseCreatedStationStart
+    // (cancelPending until a fill is running; the fill stays after the first song).
+    // An external queue replacement still cancels any in-flight station start.
     func testAppWiringCancelsPendingStationStartOnPauseAndExternalQueueReplace() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // AeroDJCoreTests
@@ -2263,7 +2266,8 @@ final class CreatedStationSupersession217Tests: XCTestCase {
 
         XCTAssertTrue(music.contains("var onUserPaused: (@MainActor () -> Void)?"))
         XCTAssertTrue(music.contains("stateMachine.apply(.pause)\n        onUserPaused?()"))
-        XCTAssertTrue(queue.contains("music.onUserPaused = { [weak self] in self?.cancelCreatedStationStart() }"))
+        XCTAssertTrue(queue.contains("music.onUserPaused = { [weak self] in self?.pauseCreatedStationStart() }"))
+        XCTAssertTrue(queue.contains("func pauseCreatedStationStart() { createdStart.cancelPendingForPause() }"))
         XCTAssertTrue(queue.contains("if self.ownQueueStarting { self.ownQueueStarting = false; self.stationOwnsQueue = true; return }\n            // #217 (-Atlas): an external queue start"))
         XCTAssertTrue(queue.contains("self.createdStart.cancelPending()"))
     }
