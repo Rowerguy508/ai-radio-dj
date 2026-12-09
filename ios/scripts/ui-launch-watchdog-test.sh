@@ -1349,4 +1349,33 @@ set -e
 [[ ! -e $tmp/after-pid-noclock ]] \
   || fail "AFTER_WAIT_PID was honored without the fake clock"
 
+# macOS bash 3.2: kill -0 stays true for an unreaped zombie, and a wedged
+# ps makes cmd_alive stay true, so the parent reap loop never reached wait
+# (Echo on #776, the kill -0 loop). Linux bash reaps in its SIGCHLD handler,
+# so kill -0 already fails and the unfixed loop would not hang here.
+# DUO_LAUNCH_REAP_HOLD is that pair. The command has already exited; without
+# the 2s deadline the loop never continues, and with it wait still returns 0.
+printf 'CASE reap-deadline\n' >&2
+reap_t0=$SECONDS
+set +e
+reap=$(perl -e 'alarm 12; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_REAP_HOLD=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+reap_code=$?
+set -e
+reap_elapsed=$((SECONDS - reap_t0))
+printf 'CASE reap-deadline done %ss exit %s\n' "$reap_elapsed" "$reap_code" >&2
+[[ $reap_code -eq 0 ]] || fail "reap deadline exited $reap_code, want 0"
+[[ $reap_elapsed -lt 8 ]] || fail "reap deadline took ${reap_elapsed}s, want under 8"
+[[ $(skip_count "$reap" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
+  || fail "reap deadline diagnostic missing"
+
 echo "OK: UI launch watchdog script tests"

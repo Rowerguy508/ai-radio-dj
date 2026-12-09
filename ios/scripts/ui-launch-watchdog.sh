@@ -119,6 +119,11 @@
 #                                   set. After the final wait, the cleared cmd_pid is
 #                                   written here. Without the fake clock it is ignored and
 #                                   one skip line is logged. Unset in production.
+#   DUO_LAUNCH_REAP_HOLD            test-only. The reap loop does not treat copier
+#                                   death or cmd_alive as an exit, which is a macOS
+#                                   zombie (kill -0 stays true) plus a wedged ps
+#                                   (cmd_alive stays true). The 2s deadline is the
+#                                   exit. Unset in production; not in ios.yml.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -848,29 +853,59 @@ fake_cmd_gone() {
   return 1
 }
 
+# Same clock helper as ps_bounded. A shell helper cannot waitpid our child
+# (it would be a different parent), so this loop polls instead of blocking.
+# The 2s CLOCK_MONOTONIC bound is the one ps_bounded's WNOHANG loop uses.
+mono_now() {
+  perl -e '
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    print $now->();
+  '
+}
+
+# 0 when $2 is at least $3 seconds after $1 on that clock.
+mono_deadline() {
+  perl -e 'exit((($ARGV[1] - $ARGV[0]) >= $ARGV[2]) ? 0 : 1)' "$1" "$2" "$3"
+}
+
 reap_spins=0
+reap_deadline=0
+reap_start=$(mono_now)
 while true; do
   # Copier death is a kill -0. cmd_alive is a ps. Check the copier first so
   # a wedged ps cannot sit in front of the lost-copier path (and in front of
   # fake_clock_hook) for the whole ps. Nightly 48142643560: that order plus
   # a deferred SIGALRM made the no-clock FORCE_SIGNAL_PID case exit 142
   # before the skip line.
-  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+  # kill -0 is not an exit for a macOS zombie: it stays true until this
+  # shell reaps. A wedged ps makes cmd_alive stay true too, so the loop
+  # had no exit of its own (Echo on #776). DUO_LAUNCH_REAP_HOLD is that
+  # pair, for the self-test. The deadline below is the exit either way.
+  if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
     break
   fi
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    if fake_cmd_gone; then
+    if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && fake_cmd_gone; then
       break
     fi
     reap_spins=$((reap_spins + 1))
     # 15s. A fake-clock command still running here is stuck. Production
-    # (no fake clock) keeps waiting for the real command.
+    # uses the monotonic deadline below, then wait, so a live command's
+    # status does not change.
     if (( reap_spins >= 300 )); then
       echo "::error::ui-launch-watchdog: fake-clock command still alive after 15s" >&2
       stop_command_tree
       exit 2
     fi
-  elif ! cmd_alive; then
+  elif [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && ! cmd_alive; then
+    break
+  elif [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]] && mono_deadline "$reap_start" "$(mono_now)" 2; then
+    echo "ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing" >&2
+    reap_deadline=1
     break
   fi
   sleep 0.05
@@ -884,6 +919,12 @@ if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
     stop_command_tree
   fi
 elif ! cmd_alive; then
+  stop_command_tree
+elif [[ $reap_deadline -eq 1 ]] && fake_cmd_gone; then
+  # Wedged ps still says alive. The jobs table says the leader is gone
+  # (macOS zombie). Stop the group so a member cannot hold the log fifo
+  # across the copier wait. A still-running command is not stopped; the
+  # wait below keeps its status.
   stop_command_tree
 fi
 wait "$cmd_pid" 2>/dev/null
