@@ -1134,6 +1134,85 @@ if [[ $gccop != *'::error::ui-launch-watchdog: command log was lost'* ]]; then
 fi
 assert_gc_gone "copier-death" "$gc_cop_pid"
 
+# ps -ax never returns (DUO_LAUNCH_PS_BLOCK sleeps 120s). ps_bounded kills
+# that scan at 2s, and stop_lost_logger's alarm-2 reader takes the same
+# 2s, so restoring `if group_has_live` does not reach this alarm: the
+# case also fails if stop calls ps -ax at all. A scan that is waited out
+# (sleep in front of ps_bounded, the a8a294af shape without the cap)
+# still trips the alarm. A grandchild ignores TERM and holds the fifo.
+printf 'CASE wedged-ps-ax-grandchild\n' >&2
+rm -f "$tmp/gc-ax.pid" "$tmp/ps-ax.log"
+mkdir -p "$tmp/axbin"
+cat > "$tmp/axbin/ps" << EOF
+#!/usr/bin/env bash
+if [[ \$* == *ax* ]]; then
+  echo "\$*" >> "$tmp/ps-ax.log"
+fi
+exec "$tmp/bin/ps" "\$@"
+EOF
+chmod +x "$tmp/axbin/ps"
+set +e
+ax_start=$(date +%s)
+ax=$(perl -e 'alarm 10; exec @ARGV' env PATH="$tmp/axbin:$PATH" DUO_LAUNCH_PS_BLOCK=1 \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/gc-writer.sh" "$tmp/gc-ax.pid" write)
+ax_code=$?
+set -e
+ax_elapsed=$(( $(date +%s) - ax_start ))
+printf 'CASE wedged-ps-ax-grandchild done %ss exit %s\n' "$ax_elapsed" "$ax_code" >&2
+gc_ax_pid=$(tr -d ' \n' < "$tmp/gc-ax.pid" 2>/dev/null || true)
+if [[ -s $tmp/ps-ax.log ]]; then
+  reap_gc "$gc_ax_pid"
+  fail "wedged-ps-ax stop called ps -ax: $(tr '\n' ' ' < "$tmp/ps-ax.log")"
+fi
+if [[ $ax_elapsed -ge 8 || $ax_code -eq 142 ]]; then
+  reap_gc "$gc_ax_pid"
+  fail "wedged-ps-ax grandchild hung ${ax_elapsed}s exit $ax_code"
+fi
+if [[ $ax_code -eq 0 ]]; then
+  reap_gc "$gc_ax_pid"
+  fail "wedged-ps-ax grandchild exited 0 after a dead copier"
+fi
+if [[ $ax != *'::error::ui-launch-watchdog: command log was lost'* ]]; then
+  reap_gc "$gc_ax_pid"
+  fail "wedged-ps-ax grandchild printed no ::error::"
+fi
+assert_gc_gone "wedged-ps-ax" "$gc_ax_pid"
+
+# TERM already cleared the group. KILL must be ESRCH, not ::error, and
+# must not pay the production 3s KILL_WAIT. Exit stays 0.
+printf 'CASE term-clears-group\n' >&2
+tcg_start=$(date +%s)
+set +e
+tcg=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=3 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+tcg_code=$?
+set -e
+tcg_elapsed=$(( $(date +%s) - tcg_start ))
+printf 'CASE term-clears-group done %ss exit %s\n' "$tcg_elapsed" "$tcg_code" >&2
+[[ $tcg_code -eq 0 ]] || fail "TERM-cleared group exited $tcg_code, want 0"
+[[ $tcg != *'::error::'* ]] || fail "TERM-cleared group printed ::error::"
+[[ $tcg_elapsed -lt 3 ]] || fail "TERM-cleared group paid wait_kill (${tcg_elapsed}s)"
+
 # Fail-fast path: recoveries already used, stuck Launch, grandchild
 # ignores TERM and keeps writing. Expect exit 124 and a dead grandchild.
 rm -f "$tmp/gc-ff.pid"

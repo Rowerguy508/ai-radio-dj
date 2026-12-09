@@ -437,17 +437,25 @@ pid_above_one() {
 # leading dash. A target that is not an integer above 1 is not signalled;
 # the skip is logged. -- keeps a negative pgid from being parsed as a flag.
 signal_checked() {
-  local sig=$1 kind=$2 id=$3 target
+  local sig=$1 kind=$2 id=$3 target err
   if [[ $kind == pgid ]]; then
     target="-$id"
   else
     target=$id
   fi
-  if pid_above_one "$id"; then
-    kill "-$sig" -- "$target" 2>/dev/null || true
+  if ! pid_above_one "$id"; then
+    echo "ui-launch-watchdog: skip $sig ($kind), target is not a pid above 1 (${id:-empty})" >&2
     return 0
   fi
-  echo "ui-launch-watchdog: skip $sig ($kind), target is not a pid above 1 (${id:-empty})" >&2
+  # ESRCH (no such process) is success: TERM often clears the group before
+  # KILL. Other failures, such as EPERM, still surface. No set -e here
+  # (set -uo pipefail); a nonzero return is what set -e would abort on.
+  err=$(kill "-$sig" -- "$target" 2>&1) && return 0
+  case $err in
+    *"No such process"*|*"no such process"*) return 0 ;;
+  esac
+  echo "::error::ui-launch-watchdog: $sig ($kind) ${target} failed${err:+: $err}" >&2
+  return 1
 }
 
 # 0 when a test hook may change behavior. These three hooks are ignored
@@ -509,13 +517,15 @@ stop_command_tree() {
     return 0
   fi
   signal_checked TERM pgid "$pgid"
-  wait_kill
-  # KILL is not gated on group_has_live. That ps -ax is the wedged Duo
-  # scan. iOS run 48259945022 job 148152388910 sat there (integration
-  # script line 405) until the copier-death grandchild's 10s alarm.
-  # The grandchild ignores TERM and holds the log fifo until KILL.
-  # A kill of a group that TERM already cleared is a no-op.
-  signal_checked KILL pgid "$pgid"
+  # kill -0 on the pgid is not ps. ESRCH means TERM already cleared the
+  # group: return without wait_kill. Production KILL_WAIT is 3s
+  # (sleep in wait_kill). That 3s is only for a member still alive
+  # (TERM ignored). It sits after the reap loop's 2s deadline and the
+  # 15s fake-clock cap, and after grace has already been decided.
+  if pid_above_one "$pgid" && kill -0 -- "-$pgid" 2>/dev/null; then
+    wait_kill
+    signal_checked KILL pgid "$pgid"
+  fi
 }
 
 # The log copier is gone and no recover is in flight: stop the command
