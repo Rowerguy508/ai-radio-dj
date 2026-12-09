@@ -181,6 +181,15 @@ public final class CreatedStationStarter<Item: Sendable> {
         introTask = nil
     }
 
+    /// #454 follow-up: an explicit Pause. Before the first song started it is `cancelPending()`.
+    /// Once the first song plays, the fill only APPENDS behind it and stops itself on a newer tap,
+    /// queue change or station change, so a Pause leaves it running; only a not-yet-begun intro is dropped.
+    public func cancelPendingForPause() {
+        guard fillTask != nil else { cancelPending(); return }
+        introTask?.cancel()
+        introTask = nil
+    }
+
     /// Opens a station (built-in, library or created: the caller's `apply` decides which).
     /// - Parameters:
     ///   - recipeID: the station's identity. When it is already current the recipe is not
@@ -254,7 +263,8 @@ public final class CreatedStationStarter<Item: Sendable> {
         let wasIdle = nothingQueued()
         // Fry N3: a re-tap on the current station applied nothing, so nothing is promoted either
         // (pending Tune edits keep their boundary) when its queue is the one playing.
-        if !wasIdle, alreadyCurrent, let current = StationQueueKey(active()), playingStation() == current {
+        // #454 follow-up: a finished (.stopped) queue is still the player's queue but isn't playing, so a tap starts the station again.
+        if !wasIdle, alreadyCurrent, transport() != .stopped, let current = StationQueueKey(active()), playingStation() == current {
             return await sameStation(transport: transport, resume: resume)
         }
         if !wasIdle {
@@ -267,7 +277,7 @@ public final class CreatedStationStarter<Item: Sendable> {
         }
         let config = active()
         guard let key = StationQueueKey(config) else { return .notStarted(.noStation) }
-        if !wasIdle, !nothingQueued(), playingStation() == key {
+        if !wasIdle, !nothingQueued(), transport() != .stopped, playingStation() == key {
             return await sameStation(transport: transport, resume: resume)
         }
         let epoch = queueEpoch()
@@ -459,7 +469,7 @@ public final class CreatedStationStarter<Item: Sendable> {
                 }
                 if feed.buildingKey != key {
                     // The build failed or was replaced: try once more, then leave the one song
-                    // (the queue then ends like any short queue; Play or a re-tap starts again).
+                    // (the queue then ends like any short queue; a re-tap of the finished station starts again).
                     guard rebuilds < 1 else { return }
                     rebuilds += 1
                     Task { @MainActor in _ = await feed.prepare(active()) }

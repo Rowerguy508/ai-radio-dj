@@ -141,4 +141,15 @@ final class StationFinishedQueueRestartTests: XCTestCase {
         let paused = await tap(r)
         XCTAssertEqual(paused, .resumed)
     }
+
+    func testAPauseAfterTheFirstSongStartedStillFillsTheQueue() async throws {
+        let r = rig()
+        await tap(r)
+        r.player.transport = .paused
+        r.starter.cancelPendingForPause()
+        await r.gate.release()
+        for _ in 0..<5_000 where r.player.queue.count == 1 { await Task.yield() }
+        XCTAssertEqual(r.player.queue.count, 4, "the fill appended the other three songs behind the first")
+        XCTAssertNil(r.feed.stagedKey, "and took the staged queue")
+    }
 }
