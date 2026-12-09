@@ -274,7 +274,14 @@ final class FoldedOuterLayoutTests: XCTestCase {
         XCTAssertFalse(controls.contains("FoldedOuterUpNext"), "no NEXT row when closed")
         XCTAssertFalse(source.contains("struct FoldedOuterUpNext"))
         let titleRow = try slice(from: "private struct FoldedOuterTitleRow", to: "private struct FoldedOuterDJLine")
-        XCTAssertFalse(titleRow.contains("SongRatingButton"), "the star lives in the ⋯ menu")
+        // Continuity v2 (owner, Dec 2 2026): the star is drawn beside the title only where
+        // `foldedStarBesideTitle` is set (the open Duo, the closed Duo sideways); the closed
+        // portrait and the iPhone keep it in the ⋯ menu (`FoldedClosedMoreItems.ratingInMenu`).
+        XCTAssertEqual(titleRow.components(separatedBy: "SongRatingButton(").count - 1, 1,
+                       "one star, behind the beside-the-title gate")
+        XCTAssertTrue(titleRow.contains("if starBesideTitle, let songRating, songRating.isAvailable"),
+                      "the star in the title row is gated; otherwise it lives in the ⋯ menu")
+        XCTAssertTrue(titleRow.contains("row(fillsWidth: true)"), "the default row is unchanged")
         XCTAssertFalse(titleRow.contains("FoldedOuterStatusPill"), "no Mic down chip in the title row")
         XCTAssertTrue(titleRow.contains("FoldedOuterLayout.titleLineLimit"))
         // The other bodies are untouched: compactBody's controls still draw the toolbar.

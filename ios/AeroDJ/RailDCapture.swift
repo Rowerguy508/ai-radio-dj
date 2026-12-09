@@ -29,6 +29,8 @@ struct RailDCaptureContainer: View {
     /// Duo's measured window (951 × 669 pt, the owner's @3x shots) with a centred fold band.
     static let deviceWindowKey = "AeroDJRailDDeviceWindow"
     static let deviceWindowSize = CGSize(width: 951, height: 669)
+    /// Continuity v2: the closed Duo turned sideways (owner b61 shot 2, 2034 × 1398 px at @3x).
+    static let closedLandscapeSize = CGSize(width: 678, height: 466)
 
     /// #460 (-Nova): the collapsed frames draw the open Duo's trailing status column as a
     /// trailing safe-area inset (≈ 73 pt in the owner's build 54 @3x shots,
@@ -49,6 +51,9 @@ struct RailDCaptureContainer: View {
     /// reads 0), and the player gets the same width through `trailingSystemInset`, the value
     /// `StationSplitRoot` derives from the window. Other frames and launches are unchanged.
     static let closedStatusColumnKey = "AeroDJCaptureClosedStatusColumn"
+    /// Continuity v2 a11y (#718, -Nova): seeds `PlaybackFixtures.longUpNext` on this capture
+    /// only. Default launches leave the snapshot alone, so existing shots stay byte-identical.
+    static let longUpNextKey = "AeroDJCaptureLongUpNext"
     static let closedStatusColumnWidth: Double = 73
 
     /// #626 (-Nova): the status-column launch exposes the art card to XCUITest (as the on-air
@@ -73,8 +78,13 @@ struct RailDCaptureContainer: View {
         closedStatusColumn(for: scenario) > 0.5 && UserDefaults.standard.bool(forKey: hidesTestStationTagKey)
     }
 
+    /// Continuity v2 (-Nova): the closed Duo sideways' status column, about 84 pt in the owner's
+    /// build 61 shot 2 (the system back sat in it). Always on in `railDDuoClosedLandscape`.
+    static let closedLandscapeStatusColumnWidth: Double = 84
+
     /// The injected column width for this scenario: 0 unless the launch asks for it on the closed Duo.
     static func closedStatusColumn(for scenario: StudioCaptureScenario) -> Double {
+        if scenario == .railDDuoClosedLandscape { return closedLandscapeStatusColumnWidth }
         guard scenario.railDFrame == .railDDuoClosed,
               UserDefaults.standard.bool(forKey: closedStatusColumnKey) else { return 0 }
         return closedStatusColumnWidth
@@ -111,6 +121,16 @@ struct RailDCaptureContainer: View {
         switch scenario.railDFrame {
         case .railDDuoClosed:
             return Frame(size: CGSize(width: 390, height: 844), sizeClass: .compact, sidebar: nil, fold: nil)
+        case .railDDuoClosedLandscape:
+            return Frame(size: closedLandscapeSize, sizeClass: .compact, sidebar: nil, fold: nil)
+        case .railDBookPortrait:
+            // A reported hinge and a vertical band down the middle: the open Duo held as a book.
+            let band = FoldedColumnLayout.duoFoldGutter
+            return Frame(size: portrait, sizeClass: .compact, sidebar: nil,
+                         fold: FoldPoseOverride(hinge: .init(status: .partiallyOpen, angleDegrees: 150),
+                                                divisions: [FoldAwareness.Division(
+                                                    minX: (Double(portrait.width) - band) / 2, minY: 0, width: band,
+                                                    height: Double(portrait.height), isActive: true)]))
         case .railDPortraitSidebar:
             return Frame(size: portrait, sizeClass: .regular, sidebar: 290, fold: nil)
         case .railDLandscapeSpread:
@@ -175,6 +195,14 @@ struct RailDCaptureContainer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 
+    private var captureSnapshot: PlaybackSnapshot {
+        var snapshot = scenario.snapshot
+        if UserDefaults.standard.bool(forKey: Self.longUpNextKey) {
+            snapshot.upNext = PlaybackFixtures.longUpNext
+        }
+        return snapshot
+    }
+
     /// #460: the trailing status column, or the content unchanged at width 0 (every other frame).
     /// `openDuoWindow` carries the inset to the player: a GeometryReader inside the padded
     /// safe area sees trailing 0, the same gotcha as on the device (read insets at the root).
@@ -202,7 +230,7 @@ struct RailDCaptureContainer: View {
 
     private var player: some View {
         PlayingScreen(station: PlaybackFixtures.station, access: scenario.access,
-                      snapshot: scenario.snapshot, actions: .preview,
+                      snapshot: captureSnapshot, actions: .preview,
                       search: .captureOffline,
                       studio: studio, isTestStation: true,
                       timeSource: .fixture,

@@ -350,7 +350,10 @@ struct StationSplitRoot<Detail: View>: View {
     /// Stations rail's top (`DuoStationsLayout.railTopInset`) in global points. Nil off the open Duo.
     private var openDuoWindowMetrics: OpenDuoWindowMetrics? {
         guard usesDuoStations else { return nil }
-        let top = DuoStationsLayout.railTopInset(trailingUnsafeWidth: windowInsets.trailing)
+        let openSlots = RailDLayout.slots(hasCollapse: true, showsTransport: true, showsScrubber: true)
+        let top = DuoStationsLayout.railTopInset(trailingUnsafeWidth: windowInsets.trailing,
+                                                 containerHeight: Double(windowSize.height),
+                                                 railMinHeight: RailDLayout.minimumHeight(openSlots))
         return OpenDuoWindowMetrics(trailingInset: CGFloat(windowInsets.trailing),
                                     railTop: safeTopGlobal + CGFloat(top))
     }

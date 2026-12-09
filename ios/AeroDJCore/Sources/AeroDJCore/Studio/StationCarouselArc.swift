@@ -46,3 +46,37 @@ public struct StationCarouselArc: Equatable, Sendable {
                                   opacity: opacity)
     }
 }
+
+// MARK: Card width (continuity v2, -Nova)
+
+extension StationCarouselArc {
+    /// The phone rule: 70 % of the column, 200–300 pt.
+    public static func widthOnlyCardWidth(containerWidth: Double) -> Double {
+        min(300, max(200, containerWidth * 0.7))
+    }
+
+    /// A card is about this much taller than wide at the default text size: the 12 pt padding
+    /// on each side of the square art, the 12 pt gap, and the name and host lines.
+    public static let cardHeightBeyondWidth: Double = 62
+    /// The vertical chrome around the arc row in `StationCarousel`: the outer 8 pt top padding,
+    /// the row's 8 pt top, the edge drop plus 16 pt under it, and the outer 24 pt bottom.
+    public static let rowVerticalChrome: Double = 8 + 8 + edgeDrop + 16 + 24
+    /// Extra room so a tilted neighbour (and XCUI's unclipped card frame) stays inside the
+    /// window. Without this, testCarouselOnTheClosedDuoSideways on iOS run 47051051027 saw a
+    /// card 9 pt past the 466 pt box. Only applied on the trailing-inset path.
+    public static let heightSafety: Double = 16
+    /// The smallest card the height cap gives (the name stays legible, the art recognisable).
+    public static let minHeightCappedCardWidth: Double = 160
+
+    /// Owner b61 shot 5 (the closed Duo turned sideways): with a trailing-only system inset (the
+    /// status column) the card is also capped so the card and its name fit the height under the
+    /// title. No such inset (every iPhone, iPad and simulator window) or no height measured yet:
+    /// exactly `widthOnlyCardWidth`, so those carousels are unchanged.
+    public static func cardWidth(containerWidth: Double, containerHeight: Double,
+                                 trailingSystemInset: Double) -> Double {
+        let byWidth = widthOnlyCardWidth(containerWidth: containerWidth)
+        guard trailingSystemInset > 0.5, containerHeight > 0 else { return byWidth }
+        let byHeight = containerHeight - rowVerticalChrome - cardHeightBeyondWidth - heightSafety
+        return min(byWidth, max(minHeightCappedCardWidth, byHeight))
+    }
+}

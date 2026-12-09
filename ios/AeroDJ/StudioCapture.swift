@@ -145,6 +145,12 @@ enum StudioCaptureScenario: String {
     case railDLandscapeSpreadReportedFold
     case railDLandscapeCentred
     case railDLandscapeSidebar
+    /// Continuity v2 (-Nova, owner b61): the closed Duo turned sideways (678 × 466 pt) with its
+    /// trailing status column (`RailDCaptureContainer.closedLandscapeStatusColumnWidth`, always on
+    /// in this frame), and the open Duo in book pose upright (640 × 820, a vertical fold band and
+    /// a reported hinge, as the device), the two postures no other frame draws.
+    case railDDuoClosedLandscape
+    case railDBookPortrait
     /// Echo (#558): the three landscape frames with the DJ on air (`breakReady` then
     /// `playbackStarted`, the pill's timer frozen as in `onAir`) and with the voice unavailable
     /// (the `speechFailed` caption, music playing). Debug-only extra shots, not required in CI.
@@ -179,7 +185,8 @@ enum StudioCaptureScenario: String {
         switch self {
         case .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
              .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
-             .railDLandscapeCentred, .railDLandscapeSidebar: true
+             .railDLandscapeCentred, .railDLandscapeSidebar,
+             .railDDuoClosedLandscape, .railDBookPortrait: true
         default: isRailDOnAir || isRailDVoiceUnavailable || isRailDCollapsed
         }
     }
@@ -241,6 +248,7 @@ enum StudioCaptureScenario: String {
              .railDPhone, .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
              .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
              .railDLandscapeCentred, .railDLandscapeSidebar,
+             .railDDuoClosedLandscape, .railDBookPortrait,
              .railDPortraitCollapsed, .railDLandscapeCollapsed, .railDLandscapeSidebarCollapsed:
             // A playing song the listener can seek. The shared fixture leaves canSeek false,
             // which draws the scrubber as a non-interactive element.
@@ -415,6 +423,7 @@ struct StudioCaptureView: View {
                  .railDPhone, .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
                  .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
                  .railDLandscapeCentred, .railDLandscapeSidebar,
+                 .railDDuoClosedLandscape, .railDBookPortrait,
                  .railDPortraitCollapsed, .railDLandscapeCollapsed, .railDLandscapeSidebarCollapsed:
                 studio.dj.send(.breakReady(afterTrack: 0, includesBriefing: false, seconds: 30))
             case .duoWideSpeaking, .onAir, .duoWideOnAir, .railDPortraitOnAir,
