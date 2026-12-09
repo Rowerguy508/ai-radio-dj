@@ -121,6 +121,10 @@ public final class CreatedStationStarter<Item: Sendable> {
     private let readyTimeout: Duration
     private var tapGeneration = 0
     private var fillTask: Task<Void, Never>?
+    /// #778: the first song of this station has started, on the fast path or a staged start.
+    /// A staged start never schedules a fill, so `fillTask` cannot stand in for this.
+    /// Reset by `cancelPending()` and by a station open that is not already in progress.
+    private var firstSongStarted = false
     /// Fry's intro (#442). Nil: no intro is asked for.
     public weak var intro: (any StationIntroHook)?
     /// Airs a ready intro at the first song boundary through the break path (never over a song).
@@ -175,17 +179,18 @@ public final class CreatedStationStarter<Item: Sendable> {
     public func cancelPending() {
         tapGeneration += 1
         currentRecipeID = nil
-        fillTask?.cancel()
-        fillTask = nil
+        firstSongStarted = false
+        cancelFill()
         introTask?.cancel()
         introTask = nil
     }
 
-    /// #454 follow-up: an explicit Pause. Before the first song started it is `cancelPending()`.
-    /// Once the first song plays, the fill only APPENDS behind it and stops itself on a newer tap,
-    /// queue change or station change, so a Pause leaves it running; only a not-yet-begun intro is dropped.
+    /// #454 follow-up (#778): an explicit Pause. Before the first song started it is `cancelPending()`.
+    /// Once the first song has started, on a fast start or a staged one, the fill only APPENDS behind
+    /// it and stops on a different station, a queue change, or `cancelPending`, so a Pause leaves the
+    /// fill and the current recipe running; only a not-yet-begun intro is dropped.
     public func cancelPendingForPause() {
-        guard fillTask != nil else { cancelPending(); return }
+        guard firstSongStarted else { cancelPending(); return }
         introTask?.cancel()
         introTask = nil
     }
@@ -233,17 +238,25 @@ public final class CreatedStationStarter<Item: Sendable> {
                      start: @MainActor ([Item]) async -> Void,
                      append: @escaping @MainActor (_ first: Item, _ songs: [Item]) -> Bool = { _, _ in false }) async -> CreatedStationOpenOutcome {
         guard trigger == .userTap else { return .restoredOnly }
+        // A re-tap of the station already playing or paused is not a new open: Pause must
+        // still see the first song as started. Anything else is a new open, reset now so a
+        // Pause during authorize cancels it.
+        let keepStartedSong = sameStationAlreadyInProgress(recipeID: recipeID, liveRecipeID: liveRecipeID,
+                                                           active: active, playingStation: playingStation,
+                                                           transport: transport)
         tapGeneration += 1
         let mine = tapGeneration
-        // Nothing from an older tap may keep filling, or begin an intro.
-        fillTask?.cancel()
-        fillTask = nil
+        if !keepStartedSong { firstSongStarted = false }
+        // A not-yet-begun intro must not begin. The fill stays until this tap is known to be a
+        // different station, so a re-tap after Pause keeps the fill.
         introTask?.cancel()
         introTask = nil
         await authorize()
         guard mine == tapGeneration else { return .notStarted(.superseded) }
         guard available else {
             currentRecipeID = nil
+            firstSongStarted = false
+            cancelFill()
             return .notStarted(.notAvailableYet)
         }
         let alreadyCurrent = recipeID != nil && recipeID == currentRecipeID && liveRecipeID() == recipeID
@@ -251,7 +264,11 @@ public final class CreatedStationStarter<Item: Sendable> {
         let epochBeforeApply = queueEpoch()
         if !alreadyCurrent {
             guard await apply() else {
-                if mine == tapGeneration { currentRecipeID = nil }
+                if mine == tapGeneration {
+                    currentRecipeID = nil
+                    firstSongStarted = false
+                    cancelFill()
+                }
                 return .notApplied
             }
             guard mine == tapGeneration else {
@@ -276,10 +293,17 @@ public final class CreatedStationStarter<Item: Sendable> {
             }
         }
         let config = active()
-        guard let key = StationQueueKey(config) else { return .notStarted(.noStation) }
+        guard let key = StationQueueKey(config) else {
+            firstSongStarted = false
+            cancelFill()
+            return .notStarted(.noStation)
+        }
         if !wasIdle, !nothingQueued(), transport() != .stopped, playingStation() == key {
             return await sameStation(transport: transport, resume: resume)
         }
+        // Not the station already playing: drop its fill, then start this one.
+        firstSongStarted = false
+        cancelFill()
         let epoch = queueEpoch()
 
         // The full queue builds in the background; the first song resolves on its own, faster.
@@ -305,7 +329,7 @@ public final class CreatedStationStarter<Item: Sendable> {
                 startConfirmed(introFacts, tap: mine, key: key, nothingQueued: nothingQueued,
                                queueEpoch: queueEpoch, playingStation: playingStation, transport: transport)
                 if mine == tapGeneration {
-                    scheduleFill(tap: mine, key: key, startedWith: items, active: active,
+                    scheduleFill(key: key, startedWith: items, active: active,
                                  queueEpoch: queueEpoch, epoch: queueEpoch(), append: append)
                 }
                 return .started(songs: items.count, waited: waited)
@@ -335,9 +359,24 @@ public final class CreatedStationStarter<Item: Sendable> {
         feed.listenerQueueKeptAfterStationTap()
     }
 
+    /// The station named by this tap is already playing or paused (not a finished queue).
+    /// Synchronous, so it can be read before `authorize`: a Pause during that wait must not
+    /// treat a re-tap of the current station as a start that has not begun.
+    private func sameStationAlreadyInProgress(recipeID: UUID?,
+                                              liveRecipeID: @MainActor () -> UUID?,
+                                              active: @MainActor () -> StationConfiguration,
+                                              playingStation: @MainActor () -> StationQueueKey?,
+                                              transport: @MainActor () -> TransportState) -> Bool {
+        guard let recipeID, recipeID == currentRecipeID, liveRecipeID() == recipeID,
+              transport() != .stopped, let current = StationQueueKey(active()) else { return false }
+        return playingStation() == current
+    }
+
     /// The active station tapped again: playing is a no-op, paused resumes (Fry N4).
+    /// The first song has already started, so a later Pause keeps the recipe and the fill.
     private func sameStation(transport: @MainActor () -> TransportState,
                              resume: @MainActor () async -> Void) async -> CreatedStationOpenOutcome {
+        firstSongStarted = true
         guard transport() == .paused else { return .alreadyPlaying }
         await resume()
         return .resumed
@@ -350,6 +389,7 @@ public final class CreatedStationStarter<Item: Sendable> {
                                 playingStation: @escaping @MainActor () -> StationQueueKey?,
                                 transport: @escaping @MainActor () -> TransportState) {
         guard tap == tapGeneration, !nothingQueued(), playingStation() == key else { return }
+        firstSongStarted = true
         scheduleIntro(facts, tap: tap, key: key, epoch: queueEpoch(),
                       queueEpoch: queueEpoch, playingStation: playingStation, transport: transport)
     }
@@ -445,13 +485,22 @@ public final class CreatedStationStarter<Item: Sendable> {
         return .aired
     }
 
+    /// Drops the background fill. A different station, `cancelPending`, and a new fast start
+    /// call this. A re-tap of the station already playing does not.
+    private func cancelFill() {
+        fillTask?.cancel()
+        fillTask = nil
+    }
+
     /// After a fast start: waits (bounded) for the full build, then appends its songs behind the
-    /// playing one. Stops when a newer tap, a queue change, or a station change happens.
-    private func scheduleFill(tap: Int, key: StationQueueKey, startedWith: [Item],
+    /// playing one. Stops when the fill is cancelled (a different station, or `cancelPending`),
+    /// or the queue or the station changes. A re-tap of this station bumps `tapGeneration` and
+    /// must not stop it: that generation is how an in-flight open is superseded, not how the fill ends.
+    private func scheduleFill(key: StationQueueKey, startedWith: [Item],
                               active: @escaping @MainActor () -> StationConfiguration,
                               queueEpoch: @escaping @MainActor () -> Int, epoch: Int,
                               append: @escaping @MainActor (_ first: Item, _ songs: [Item]) -> Bool) {
-        fillTask?.cancel()
+        cancelFill()
         guard let first = startedWith.first else { return }
         let feed = self.feed
         let maxFillPolls = self.maxFillPolls
@@ -461,7 +510,7 @@ public final class CreatedStationStarter<Item: Sendable> {
             var polls = 0
             var rebuilds = 0
             while !Task.isCancelled {
-                guard let self, self.tapGeneration == tap, StationQueueKey(active()) == key,
+                guard self != nil, StationQueueKey(active()) == key,
                       queueEpoch() == epoch else { return }
                 if feed.stagedKey == key {
                     if let songs = feed.takeForFill(active: active(), after: first) { _ = append(first, songs) }

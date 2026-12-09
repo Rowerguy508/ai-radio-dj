@@ -105,7 +105,9 @@ final class StationFinishedQueueRestartTests: XCTestCase {
         for _ in 0..<5_000 where r.feed.stagedKey == nil { await Task.yield() }
     }
 
-    /// The app's pause path: `onUserPaused` -> `cancelCreatedStationStart()` -> `cancelPending()`.
+    /// A fill cancelled outright (`cancelPending`), then the one-song queue finishes.
+    /// The app's Pause button is `cancelPendingForPause()`, which keeps that fill once the
+    /// first song has started. This helper is the cancelled-fill case, not that Pause path.
     private func pauseThenFinish(_ r: Rig) async {
         r.player.transport = .paused
         r.starter.cancelPending()
