@@ -892,15 +892,15 @@ while true; do
   # a deferred SIGALRM made the no-clock FORCE_SIGNAL_PID case exit 142
   # before the skip line.
   # kill -0 is not an exit for a macOS zombie: it stays true until this
-  # shell reaps. A wedged ps makes cmd_alive stay true too, so a leader
-  # the jobs table already calls gone had no exit (Echo on #776).
-  # DUO_LAUNCH_REAP_HOLD is that pair, for the self-test.
-  # This loop is entered while the command is still running (it is started
-  # at the setpgrp exec above, then this loop polls until the copier or the
-  # leader dies). The 2s deadline is not that poll. It runs only when
-  # fake_cmd_gone is true. A live leader stays here and keeps the copier
-  # kill -0 check. Breaking on the deadline while cmd_alive was true dropped
-  # that check and blocked in wait (Echo/Fry on #779).
+  # shell reaps. The jobs table is (fake_cmd_gone). ps is not used here.
+  # cmd_alive's ps on every pass starved the monitor on the booted Duo
+  # (iOS run 48220643242: CASE ps-state-block-alive exited 0, want 124,
+  # sleep 30 finished before fail-fast). The monitor is the ps poll.
+  # This loop is entered while the command is still running (setpgrp exec
+  # above). A live leader stays here and keeps the copier kill -0 check.
+  # The 2s deadline runs only when the jobs table already says the leader
+  # is gone and DUO_LAUNCH_REAP_HOLD suppressed that break (Echo on #776,
+  # Echo/Fry on #779).
   if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
     break
   fi
@@ -910,14 +910,13 @@ while true; do
     fi
     reap_spins=$((reap_spins + 1))
     # 15s. A fake-clock command still running here is stuck. Production
-    # keeps this loop for a live leader; the deadline below is only for
-    # one the jobs table already says is gone.
+    # keeps this loop for a live leader and does not call ps.
     if (( reap_spins >= 300 )); then
       echo "::error::ui-launch-watchdog: fake-clock command still alive after 15s" >&2
       stop_command_tree
       exit 2
     fi
-  elif [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && ! cmd_alive; then
+  elif [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && fake_cmd_gone; then
     break
   elif [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]] && fake_cmd_gone && mono_deadline "$reap_start" 2; then
     echo "ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing" >&2
