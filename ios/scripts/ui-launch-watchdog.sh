@@ -605,18 +605,20 @@ ps_bounded() {
     if ($st & 127) { $finish->(142, $buf); }
     $finish->($st >> 8, $buf);
   ' "$dir" ps "$@"
-  # Test hook. Capture SECONDS just before it ticks, so ">= 2" is about 1s
-  # of wall time. Production leaves this unset.
+  # Test hook. Capture the clock just before it ticks. A whole-second
+  # SECONDS compare then fires after about 1s (CASE ps-cap-seconds, 1.121s).
+  # The deadline below is CLOCK_MONOTONIC, so that alignment does not
+  # shorten it.
   if [[ -n ${DUO_LAUNCH_PS_CAP_ALIGN:-} ]]; then
     perl -e 'use Time::HiRes qw(time sleep); my $f = time() - int(time()); sleep(0.92 - $f) if $f < 0.92;'
   fi
-  start=$SECONDS
+  start=$(mono_now)
   token=$(basename "$dir")
   if [[ -n ${DUO_LAUNCH_PS_CAP_MARK:-} ]]; then
-    mono_now > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.start"
+    printf '%s\n' "$start" > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.start"
   fi
   while [[ ! -s $dir/rc ]]; do
-    if (( SECONDS - start >= 2 )); then
+    if mono_deadline "$start" 2; then
       if [[ -n ${DUO_LAUNCH_PS_CAP_MARK:-} ]]; then
         mono_now > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.fired"
       fi
@@ -1041,6 +1043,32 @@ log_pid=$!
 # restore SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
 perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$@" > "$work/out" 2>&1 &
 cmd_pid=$!
+
+# Defined before the monitor is forked. A function defined later is not in
+# that subshell, and the monitor is the production ps poll.
+mono_now() {
+  perl -e '
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    print $now->();
+  '
+}
+
+# 0 when the same clock is at least $2 seconds after $1. One perl.
+mono_deadline() {
+  perl -e '
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    exit((($now->() - $ARGV[0]) >= $ARGV[1]) ? 0 : 1);
+  ' "$1" "$2"
+}
+
 monitor &
 monitor_pid=$!
 
@@ -1175,35 +1203,6 @@ reap_copier_if_dead() {
   # reader (iOS run 48500722007). One missed state ps used to give up here.
   [[ -e ${work:-/nonexistent}/copier_killed ]] || return 0
   reap_copier_now
-}
-
-# Same clock helper as ps_bounded. A shell helper cannot waitpid our child
-# (it would be a different parent), so this loop polls instead of blocking.
-# The 2s CLOCK_MONOTONIC bound is the one ps_bounded's WNOHANG loop uses.
-mono_now() {
-  perl -e '
-    my $hires = eval { require Time::HiRes; 1 };
-    my $now = sub {
-      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
-      return time();
-    };
-    print $now->();
-  '
-}
-
-# 0 when the same clock is at least $2 seconds after $1. One perl. The reap
-# loop calls this only once fake_cmd_gone is true, so a live command's
-# 50ms poll does not fork. bash SECONDS follows wall-clock jumps, the same
-# stall the grace clock ignores, so this compare stays CLOCK_MONOTONIC.
-mono_deadline() {
-  perl -e '
-    my $hires = eval { require Time::HiRes; 1 };
-    my $now = sub {
-      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
-      return time();
-    };
-    exit((($now->() - $ARGV[0]) >= $ARGV[1]) ? 0 : 1);
-  ' "$1" "$2"
 }
 
 reap_spins=0
