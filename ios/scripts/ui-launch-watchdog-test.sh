@@ -652,7 +652,7 @@ cat > "$tmp/ps-relaunch-cmd.sh" << 'EOF'
 exit 0
 EOF
 chmod +x "$tmp/ps-relaunch-cmd.sh"
-prb_t0=$SECONDS
+prb_t0=$(python3 -c 'import time; print("%.3f" % time.time())')
 set +e
 prb=$(perl -e 'alarm 8; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_RELAUNCH_Z=1 \
@@ -669,11 +669,13 @@ prb=$(perl -e 'alarm 8; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_F
   "$WATCHDOG" --udid FAKE-UDID -- sleep 30 2>&1)
 prb_code=$?
 set -e
-prb_elapsed=$((SECONDS - prb_t0))
+prb_elapsed=$(python3 -c 'import time,sys; print("%.3f" % (time.time()-float(sys.argv[1])))' "$prb_t0")
 printf 'CASE ps-relaunch-backoff done %ss exit %s\n' "$prb_elapsed" "$prb_code" >&2
 [[ $prb_code -ne 142 && $prb_code -ne 124 ]] \
   || fail "relaunch after a timed-out ps was not seen (exit $prb_code)"
-[[ $prb_elapsed -lt 4 ]] \
+# Whole seconds called a 3s pass "4s" under load. 4.5s is still inside the
+# 3s backoff (the miss waits that out and hits the 8s alarm).
+python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) < 4.5 else 1)' "$prb_elapsed" \
   || fail "relaunch after a timed-out ps took ${prb_elapsed}s, backoff is 3s"
 
 # A ps that loses the 2s race is not a dead command. cmd_alive used to
