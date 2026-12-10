@@ -460,6 +460,34 @@ printf 'CASE ps-state-block-alive done %ss exit %s\n' "$((SECONDS - psa_t0))" "$
 [[ $psa_code -eq 124 ]] || fail "timed-out ps treated as dead by cmd_alive: exited $psa_code, want 124"
 [[ $psa == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "timed-out ps treated as dead by cmd_alive: no FAILFAST"
 
+# The poll outside the fake clock calls a state ps every pass. Each one is
+# a 2s cap, and on the Duo that cap does not return in 2s. Fail-fast then
+# loses to the alarm (iOS run 48521830405, job 149066911283: healthy 5s so
+# the budget was 45s, this case 11:05:47.223Z–11:06:41.503Z, 53s, exit 142).
+# A 5s alarm fails while those ps calls are repeated, and passes once a
+# timed-out state ps counts as alive without being repeated.
+printf 'CASE ps-state-block-alive-alarm\n' >&2
+psaa_t0=$SECONDS
+set +e
+psaa=$(perl -e 'alarm 5; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_STATE_BLOCK=1 \
+  DUO_LAUNCH_HANG_SECONDS=1 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=3 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=0.1 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
+  "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-psalive" -- "$tmp/ps-alive-cmd.sh" 2>&1)
+psaa_code=$?
+set -e
+psaa_elapsed=$((SECONDS - psaa_t0))
+printf 'CASE ps-state-block-alive-alarm done %ss exit %s\n' "$psaa_elapsed" "$psaa_code" >&2
+[[ $psaa_code -eq 124 ]] || fail "timed-out ps treated as dead by cmd_alive: exited $psaa_code, want 124"
+[[ $psaa == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "timed-out ps treated as dead by cmd_alive: no FAILFAST"
+[[ $psaa_elapsed -lt 5 ]] || fail "timed-out ps poll took ${psaa_elapsed}s, alarm is 5s"
+
 # A ps that loses the 2s race is not a dead command. cmd_alive used to
 # treat that alarm as "gone", stop_command_tree sent TERM, and the step
 # exited 143 before xcodebuild printed (job 147067352686). No fake clock:
