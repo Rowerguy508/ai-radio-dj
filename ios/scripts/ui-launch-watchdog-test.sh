@@ -114,6 +114,13 @@ if [[ -n \${DUO_LAUNCH_PS_ZOMBIE:-} ]] && [[ \$* == *state* ]]; then
   echo Z
   exit 0
 fi
+# A wedged macOS ps that survives SIGKILL keeps the command-substitution
+# pipe open, so the shell waits for that grandchild instead of the 2s cap
+# (iOS run 48477214119, CASE force-pgid-no-clock, 115s, exit 142).
+if [[ -n \${DUO_LAUNCH_PS_ORPHAN:-} ]]; then
+  sleep 30 >&1 &
+  exit 0
+fi
 exec $real_ps "\$@"
 EOF
 chmod +x "$tmp/bin/ps"
@@ -1384,6 +1391,30 @@ printf 'CASE force-pid-no-clock done %ss exit %s\n' "$((SECONDS - fpid_t0))" "$f
   || fail "FORCE_SIGNAL_PID was honored without the fake clock"
 [[ $fpid != *'not a pid above 1 (bogus)'* ]] \
   || fail "FORCE_SIGNAL_PID was honored without the fake clock"
+
+# ps exits immediately but a grandchild keeps the command-substitution
+# stdout pipe open. The 2s cap must still return. Alarm 8; a pipe held
+# open waits out the sleep and the alarm (exit 142).
+printf 'CASE ps-orphan-stdout\n' >&2
+orph_t0=$SECONDS
+set +e
+orph=$(perl -e 'alarm 8; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_ORPHAN=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+orph_code=$?
+set -e
+orph_elapsed=$((SECONDS - orph_t0))
+printf 'CASE ps-orphan-stdout done %ss exit %s\n' "$orph_elapsed" "$orph_code" >&2
+[[ $orph_code -ne 142 && $orph_elapsed -lt 8 ]] \
+  || fail "ps orphan held the command substitution open (${orph_elapsed}s exit $orph_code)"
 
 printf 'CASE force-pgid-no-clock\n' >&2
 fpg_t0=$SECONDS
