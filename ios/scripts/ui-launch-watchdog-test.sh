@@ -1461,16 +1461,16 @@ printf 'CASE reap-deadline done %ss exit %s\n' "$reap_elapsed" "$reap_code" >&2
 [[ $(skip_count "$reap" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
   || fail "reap deadline diagnostic missing"
 
-# Same case with every ps taking the 2s cap (wedged Duo ps). Linux pays
-# three of those and still finishes under 8 (the deadline overlaps the
-# first). A state ps on every reap spin does not: that is the extra ~4s
-# that took the Duo from 7s (run 48417781804) to 11s (run 48446168945).
-# The bound stays 8.
+# Same case with every ps taking the 2s cap, and kill -0 staying true
+# after the leader has exited (macOS unreaped zombie). The deadline has
+# to bound the loop: another state or pgid ps after it is a 2s cap, and
+# the monitor repeats that cap while it still looks alive. Duo job
+# 148850286354: 17s, exit 142, alarm 12. The bound and the alarm stay.
 printf 'CASE reap-deadline-slow-ps\n' >&2
 reapslow_t0=$SECONDS
 set +e
 reapslow=$(perl -e 'alarm 12; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
-  PATH="$PATH" DUO_LAUNCH_REAP_HOLD=1 DUO_LAUNCH_PS_SLOW=1 \
+  PATH="$PATH" DUO_LAUNCH_REAP_HOLD=1 DUO_LAUNCH_PS_SLOW=1 DUO_LAUNCH_MAC_ZOMBIE=1 \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
   DUO_LAUNCH_MAX_RECOVERIES=1 \

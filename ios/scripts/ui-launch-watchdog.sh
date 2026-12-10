@@ -128,8 +128,40 @@
 #                                   zombie (kill -0 stays true) plus a wedged ps
 #                                   (cmd_alive stays true). The 2s deadline is the
 #                                   exit. Unset in production; not in ios.yml.
+#   DUO_LAUNCH_MAC_ZOMBIE           test-only. kill -0 on an exited child stays true
+#                                   until wait, the way macOS bash 3.2 treats an
+#                                   unreaped zombie. Unset in production; not in ios.yml.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
+
+# Test hook only. Installed before the monitor is forked so that subshell
+# inherits it. A real kill -0 that fails (the process is gone) still returns
+# success until this shell has waited the pid. pgid checks pass -- and are
+# unchanged: a zombie-only group is EPERM, not this lie.
+if [[ -n ${DUO_LAUNCH_MAC_ZOMBIE:-} ]]; then
+  mac_waited=
+  kill() {
+    if [[ ${1:-} == -0 && ${2:-} != -- ]]; then
+      local pid=${2:-}
+      builtin kill -0 -- "$pid" 2>/dev/null && return 0
+      case " ${mac_waited:-} " in
+        *" $pid "*) return 1 ;;
+      esac
+      return 0
+    fi
+    builtin kill "$@"
+  }
+  wait() {
+    local a
+    for a in "$@"; do
+      case $a in
+        ''|-*) ;;
+        *) mac_waited="${mac_waited:-} $a" ;;
+      esac
+    done
+    builtin wait "$@"
+  }
+fi
 
 HANG=${DUO_LAUNCH_HANG_SECONDS:-120}
 GRACE=${DUO_LAUNCH_KILL_GRACE_SECONDS:-30}
@@ -376,14 +408,35 @@ cmd_alive_real() {
 # macOS zombie that still answers kill -0. Defined before the monitor is
 # forked: a function defined later is not in that subshell. The monitor has
 # no jobs row, so this falls through to kill -0 and the monitor still uses ps.
+# Set once the parent's jobs table has listed this leader. A later empty
+# row means it exited. The monitor never sees that table.
+cmd_job_seen=0
 fake_cmd_gone() {
   local line
   line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
   case $line in
-    *Running*|*Suspended*) return 1 ;;
-    *Done*|*Exit*|*Killed*|*Terminated*) return 0 ;;
+    *Running*|*Suspended*)
+      cmd_job_seen=1
+      return 1
+      ;;
+    *Done*|*Exit*|*Killed*|*Terminated*)
+      cmd_job_seen=1
+      return 0
+      ;;
   esac
-  kill -0 "$cmd_pid" 2>/dev/null || return 0
+  # The monitor has no jobs row. kill -0 is its only signal, and a macOS
+  # zombie still answers it, so the monitor keeps using ps.
+  if [[ ${in_monitor:-0} -eq 1 ]]; then
+    kill -0 "$cmd_pid" 2>/dev/null || return 0
+    return 1
+  fi
+  # Parent. The row was here and is gone, or the process itself is gone
+  # (builtin kill -0, not the zombie lie). kill -0 staying true must not
+  # keep the reap loop off the 2s deadline (iOS run 48457791071).
+  if [[ $cmd_job_seen -eq 1 ]]; then
+    return 0
+  fi
+  builtin kill -0 -- "$cmd_pid" 2>/dev/null || return 0
   return 1
 }
 
@@ -678,6 +731,8 @@ skip_failfast() {
 monitor() {
   local key='' since test used elapsed line killed_at=''
   local last_tick tick gap slide
+  # This subshell does not see the parent's jobs table.
+  in_monitor=1
   since=$(now)
   last_tick=$since
   # Stay in the loop through the grace window even after the command has
@@ -1039,7 +1094,28 @@ while true; do
   fi
   sleep 0.05
 done
-if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+if [[ $reap_deadline -eq 1 ]]; then
+  # The 2s bound has passed. A state or pgid ps here is another 2s cap,
+  # and the monitor treats a capped ps as alive so it calls state ps
+  # again every poll. That ran through the harness alarm on the Duo
+  # (iOS run 48457791071, job 148850286354, CASE reap-deadline-slow-ps,
+  # 17s, exit 142). SIGKILL skips the monitor's TERM trap, which would
+  # itself call stop_command_tree and pay the pgid ps. The leader's group
+  # id is its pid (setpgid). No ps lookup.
+  if [[ -n ${monitor_pid:-} ]]; then
+    kill -KILL "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+    monitor_pid=
+  fi
+  self_pgid=$(perl -e 'print getpgrp')
+  if [[ -n ${cmd_pid:-} && $cmd_pid != "$self_pgid" && $cmd_pid != 0 ]]; then
+    signal_checked TERM pgid "$cmd_pid" || true
+    if pid_above_one "$cmd_pid" && kill -0 -- "-$cmd_pid" 2>/dev/null; then
+      wait_kill
+      signal_checked KILL pgid "$cmd_pid" || true
+    fi
+  fi
+elif [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
   # Same zombie rule as the monitor. The parent could use the jobs table
   # here; cmd_alive_real (ps state Z) matches the monitor, which cannot.
   if [[ -e $work/copier_killed ]] || cmd_alive_real; then
@@ -1048,12 +1124,6 @@ if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
     stop_command_tree
   fi
 elif ! cmd_alive; then
-  stop_command_tree
-elif [[ $reap_deadline -eq 1 ]] && fake_cmd_gone; then
-  # Wedged ps still says alive. The jobs table says the leader is gone
-  # (macOS zombie). Stop the group so a member cannot hold the log fifo
-  # across the copier wait. A still-running command is not stopped; the
-  # wait below keeps its status.
   stop_command_tree
 fi
 wait "$cmd_pid" 2>/dev/null
