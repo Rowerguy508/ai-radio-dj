@@ -1461,6 +1461,34 @@ printf 'CASE reap-deadline done %ss exit %s\n' "$reap_elapsed" "$reap_code" >&2
 [[ $(skip_count "$reap" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
   || fail "reap deadline diagnostic missing"
 
+# Same case with every ps taking the 2s cap (wedged Duo ps). Linux pays
+# three of those and still finishes under 8 (the deadline overlaps the
+# first). A state ps on every reap spin does not: that is the extra ~4s
+# that took the Duo from 7s (run 48417781804) to 11s (run 48446168945).
+# The bound stays 8.
+printf 'CASE reap-deadline-slow-ps\n' >&2
+reapslow_t0=$SECONDS
+set +e
+reapslow=$(perl -e 'alarm 12; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_REAP_HOLD=1 DUO_LAUNCH_PS_SLOW=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+reapslow_code=$?
+set -e
+reapslow_elapsed=$((SECONDS - reapslow_t0))
+printf 'CASE reap-deadline-slow-ps done %ss exit %s\n' "$reapslow_elapsed" "$reapslow_code" >&2
+[[ $reapslow_code -eq 0 ]] || fail "slow-ps reap deadline exited $reapslow_code, want 0"
+[[ $reapslow_elapsed -lt 8 ]] || fail "slow-ps reap deadline took ${reapslow_elapsed}s, want under 8"
+[[ $(skip_count "$reapslow" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
+  || fail "slow-ps reap deadline diagnostic missing"
+
 # The deadline must not fire while the leader is still running. Copier dies
 # at 4s, after the 2s bound, during sleep 30. The loop has to keep the
 # kill -0 poll, take the lost-log path, and kill the command (exit > 128).

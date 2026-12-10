@@ -354,6 +354,11 @@ cmd_alive() {
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     return 0
   fi
+  # The jobs table already says this leader has exited. A wedged ps must
+  # not turn that zombie into "alive" and cost another 2s cap
+  # (iOS run 48446168945, CASE reap-deadline, 11s). The monitor is a
+  # subshell and has no jobs row, so it still uses ps.
+  fake_cmd_gone && return 1
   ps_state_alive
   return $?
 }
@@ -362,8 +367,24 @@ cmd_alive() {
 # natural copier EOF into "command log was lost". A timed-out ps is alive.
 cmd_alive_real() {
   [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  fake_cmd_gone && return 1
   ps_state_alive
   return $?
+}
+
+# Job-table check. ps is not used. "Done" is an exited command, including a
+# macOS zombie that still answers kill -0. Defined before the monitor is
+# forked: a function defined later is not in that subshell. The monitor has
+# no jobs row, so this falls through to kill -0 and the monitor still uses ps.
+fake_cmd_gone() {
+  local line
+  line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+  case $line in
+    *Running*|*Suspended*) return 1 ;;
+    *Done*|*Exit*|*Killed*|*Terminated*) return 0 ;;
+  esac
+  kill -0 "$cmd_pid" 2>/dev/null || return 0
+  return 1
 }
 
 # ps on a Duo Mac can sit for minutes inside a wedged simulator process
@@ -880,20 +901,6 @@ fi
 # leader has already died (the loop never runs in that case). A natural
 # EOF is not a lost log; the killed-copier hook is. If the leader is gone
 # and the copier is still blocked, group members are holding the fifo.
-# Job-table check. ps is not used. "Done" is an exited command, including a
-# macOS zombie that still answers kill -0. The monitor is a subshell and
-# cannot see this table; only the parent reaps.
-fake_cmd_gone() {
-  local line
-  line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
-  case $line in
-    *Running*|*Suspended*) return 1 ;;
-    *Done*|*Exit*|*Killed*|*Terminated*) return 0 ;;
-  esac
-  kill -0 "$cmd_pid" 2>/dev/null || return 0
-  return 1
-}
-
 # macOS kill -0 stays true on an unreaped zombie, and the monitor only
 # polls every POLL seconds (iOS run 48417781804: the 4s copier kill was
 # not seen, the monitor TERMed the live command at 12s, exit 143). A
@@ -903,6 +910,7 @@ fake_cmd_gone() {
 # death. A live copier is not waited. Bash 3.2 has no wait -n.
 copier_reaped=0
 copier_wait_status=
+copier_ps_done=0
 reap_copier_if_dead() {
   [[ -n ${log_pid:-} && $copier_reaped -eq 0 ]] || return 0
   # Already gone. Do not wait: a recycled pid that is our child would block,
@@ -911,21 +919,34 @@ reap_copier_if_dead() {
     copier_reaped=1
     return 0
   fi
-  local line look=0
-  if [[ -e ${work:-/nonexistent}/copier_killed ]]; then
-    # The file is created before the signal. The pid may still be alive.
-    look=1
-  else
-    line=$(jobs -l 2>/dev/null | awk -v p="$log_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
-    case $line in
-      *Running*|*Suspended*) return 0 ;;
-      *Done*|*Exit*|*Killed*|*Terminated*) look=1 ;;
-      *) return 0 ;;
-    esac
+  local line
+  line=$(jobs -l 2>/dev/null | awk -v p="$log_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+  case $line in
+    *Running*|*Suspended*)
+      # Still alive, even if the kill hook's file already exists (the file
+      # is written before the signal). wait would block (bash 3.2, iOS run
+      # 48432768393). No ps: a state ps here is a 2s cap per spin.
+      return 0
+      ;;
+    *Done*|*Exit*|*Killed*|*Terminated*)
+      # Exited, including a macOS zombie that still answers kill -0. wait
+      # returns at once. A state ps is not required, and repeating one every
+      # spin is what took CASE reap-deadline to 11s (run 48446168945; the
+      # run before this ps, 48417781804, was 7s).
+      wait "$log_pid" 2>/dev/null
+      copier_wait_status=$?
+      copier_reaped=1
+      return 0
+      ;;
+  esac
+  # No jobs row. The kill hook's file is the only hint, and the pid may
+  # still be alive. One state ps; only Z is waited. A miss is not retried
+  # every 50ms.
+  [[ -e ${work:-/nonexistent}/copier_killed ]] || return 0
+  if [[ $copier_ps_done -eq 1 ]]; then
+    return 0
   fi
-  [[ $look -eq 1 ]] || return 0
-  # kill -0 is true for a macOS zombie and for a live process. Only Z is
-  # safe to wait: wait on a live job blocks (bash 3.2, iOS run 48432768393).
+  copier_ps_done=1
   local st
   st=$(ps_bounded -o state= -p "$log_pid" 2>/dev/null || true)
   case $st in
@@ -988,7 +1009,12 @@ while true; do
   # Reap first. A macOS zombie still answers kill -0, so the break below
   # never fires and the monitor's POLL sleep is what eventually TERMs the
   # command (run 48417781804: 4s copier kill, then polls, exit 143 at 12s).
-  reap_copier_if_dead
+  # REAP_HOLD is only waiting out the 2s deadline. A state ps here is a
+  # 2s cap on every spin while the copier job looks finished (run
+  # 48446168945, CASE reap-deadline, 11s).
+  if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]]; then
+    reap_copier_if_dead
+  fi
   if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && [[ -n $log_pid ]] && { [[ $copier_reaped -eq 1 ]] || ! kill -0 "$log_pid" 2>/dev/null; }; then
     break
   fi
