@@ -153,6 +153,25 @@ public struct NextSongStartRun: Equatable, Sendable {
         return recovery
     }
 
+    /// #302 follow-up (-Atlas): move to the first entry at or after `target` that has a song
+    /// and a track id. Empty entries are not starts, so this does not spend `retriesUsed`.
+    /// When none remain, the run is finished and the caller reports end of queue.
+    /// A finished run stays finished: calling this again does not retry.
+    public mutating func skipUnresolvableEntries(in queue: [NextPlayableTarget.Slot]) -> NextPlayableTarget.Selection {
+        guard !isFinished else { return .endOfQueue }
+        switch NextPlayableTarget.select(from: target, queue: queue) {
+        case let .start(index):
+            if index != target {
+                target = index
+                attempt = nil
+            }
+            return .start(index: index)
+        case .endOfQueue:
+            isFinished = true
+            return .endOfQueue
+        }
+    }
+
     /// The event the app sends for a retry: a plain boundary to the next song, no break, no intro.
     public static func advanceEvent(for recovery: NextSongStartFailure.Recovery) -> PlaybackEvent? {
         guard case let .retry(nextIndex) = recovery else { return nil }
