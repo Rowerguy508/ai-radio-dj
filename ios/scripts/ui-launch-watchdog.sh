@@ -97,6 +97,10 @@
 # Test hooks (unset in production; not in ios.yml):
 #   DUO_LAUNCH_GRACE_SKIP_FILE      written when fail-fast is skipped because the command already exited
 #   DUO_LAUNCH_KILL_COPIER_SECONDS  kill the log copier after this many seconds
+#   DUO_LAUNCH_COPIER_KILL_DELAY    test-only. After the hook marks the copier
+#                                   killed, wait this many seconds before the
+#                                   signal and hold the fifo open, so the
+#                                   copier is still alive. Unset in production.
 #   DUO_LAUNCH_COPIER_EXIT          after stdin EOF, the log copier exits with
 #                                   this 0-255 status (lost-log tests). Unset
 #                                   in production; not in ios.yml.
@@ -192,9 +196,15 @@ wlog="$work/output.log"
 monitor_pid=
 cmd_pid=
 log_pid=
+copier_killer_pid=
 # shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 cleanup() {
   if [[ -n $monitor_pid ]]; then kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null; fi
+  if [[ -n ${copier_killer_pid:-} ]]; then
+    pkill -KILL -P "$copier_killer_pid" 2>/dev/null || true
+    kill -KILL "$copier_killer_pid" 2>/dev/null || true
+    wait "$copier_killer_pid" 2>/dev/null || true
+  fi
   if [[ -n $log_pid ]]; then kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null; fi
   rm -rf "$work"
 }
@@ -833,8 +843,17 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
       sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"
     fi
     : > "$work/copier_killed"
+    # Test hook: the file exists before the signal, and a writer stays
+    # open so the copier does not see EOF. reap must not wait on that
+    # still-live pid (bash 3.2 wait blocks). Cleanup kills this sleeper.
+    if [[ -n ${DUO_LAUNCH_COPIER_KILL_DELAY:-} ]]; then
+      exec 3>"$work/out" || true
+      sleep "$DUO_LAUNCH_COPIER_KILL_DELAY"
+      exec 3>&-
+    fi
     kill -KILL "$log_pid" 2>/dev/null
   ) &
+  copier_killer_pid=$!
 fi
 
 # Test hook only (DUO_LAUNCH_GRACE_SKIP_FILE): do not reap until the monitor
@@ -886,22 +905,33 @@ copier_reaped=0
 copier_wait_status=
 reap_copier_if_dead() {
   [[ -n ${log_pid:-} && $copier_reaped -eq 0 ]] || return 0
-  local line
-  # The test hook creates this file and then signals. wait reaps the
-  # zombie (or blocks only until that signal lands). kill -0 would not.
-  if [[ ! -e ${work:-/nonexistent}/copier_killed ]]; then
+  # Already gone. Do not wait: a recycled pid that is our child would block,
+  # and a pid that is not our child is not this copier.
+  if ! kill -0 "$log_pid" 2>/dev/null; then
+    copier_reaped=1
+    return 0
+  fi
+  local line look=0
+  if [[ -e ${work:-/nonexistent}/copier_killed ]]; then
+    # The file is created before the signal. The pid may still be alive.
+    look=1
+  else
     line=$(jobs -l 2>/dev/null | awk -v p="$log_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
     case $line in
       *Running*|*Suspended*) return 0 ;;
-      *Done*|*Exit*|*Killed*|*Terminated*) ;;
-      *)
-        # No jobs row. kill -0 failure means Linux already reaped it.
-        # Success with no row is not a cue to block in wait.
-        kill -0 "$log_pid" 2>/dev/null || copier_reaped=1
-        return 0
-        ;;
+      *Done*|*Exit*|*Killed*|*Terminated*) look=1 ;;
+      *) return 0 ;;
     esac
   fi
+  [[ $look -eq 1 ]] || return 0
+  # kill -0 is true for a macOS zombie and for a live process. Only Z is
+  # safe to wait: wait on a live job blocks (bash 3.2, iOS run 48432768393).
+  local st
+  st=$(ps_bounded -o state= -p "$log_pid" 2>/dev/null || true)
+  case $st in
+    *Z*) ;;
+    *) return 0 ;;
+  esac
   wait "$log_pid" 2>/dev/null
   copier_wait_status=$?
   copier_reaped=1
@@ -1012,6 +1042,21 @@ fi
 # Reap the log copier so stdout and wlog are complete before we decide the
 # status and the EXIT trap removes the temp dir.
 log_status=0
+# Test hook only. The delayed killer holds the fifo open, so the copier
+# stays alive after the command has exited. Drop that holder before wait,
+# or this wait is the same block as a live reap (the hook's whole sleep).
+if [[ -n ${DUO_LAUNCH_COPIER_KILL_DELAY:-} && -n ${copier_killer_pid:-} ]]; then
+  # The sleeper is a child of the hook. Killing only the subshell leaves
+  # that child holding the fifo, and wait on the copier then sits out the delay.
+  pkill -KILL -P "$copier_killer_pid" 2>/dev/null || true
+  kill -KILL "$copier_killer_pid" 2>/dev/null || true
+  wait "$copier_killer_pid" 2>/dev/null || true
+  copier_killer_pid=
+  if [[ $copier_reaped -eq 0 && -n $log_pid ]]; then
+    pkill -KILL -P "$log_pid" 2>/dev/null || true
+    kill -KILL "$log_pid" 2>/dev/null || true
+  fi
+fi
 if [[ -n ${copier_wait_status:-} ]]; then
   log_status=$copier_wait_status
   log_pid=

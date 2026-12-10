@@ -1493,4 +1493,32 @@ printf 'CASE reap-live-copier done %ss exit %s\n' "$live_elapsed" "$live_code" >
 [[ $live != *'2s monotonic deadline'* ]] \
   || fail "live command hit the reap deadline"
 
+# The hook file is created while the copier is still alive, and the signal
+# is delayed. reap_copier_if_dead must not wait on that live pid: bash 3.2
+# wait blocks, and the step cap is what ends it (iOS run 48432768393,
+# CASE postkill jump=4 never printed done). Alarm 8. A blocking wait dies
+# here (exit 142) before the delayed kill.
+printf 'CASE reap-copier-still-alive\n' >&2
+rca_t0=$SECONDS
+set +e
+rca=$(perl -e 'alarm 8; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=0.2 \
+  DUO_LAUNCH_COPIER_KILL_DELAY=30 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 1 2>&1)
+rca_code=$?
+set -e
+rca_elapsed=$((SECONDS - rca_t0))
+printf 'CASE reap-copier-still-alive done %ss exit %s\n' "$rca_elapsed" "$rca_code" >&2
+[[ $rca_code -ne 142 && $rca_elapsed -lt 8 ]] \
+  || fail "reap wait blocked on a live copier (${rca_elapsed}s exit $rca_code)"
+
 echo "OK: UI launch watchdog script tests"
