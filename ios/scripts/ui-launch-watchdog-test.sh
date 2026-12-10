@@ -291,7 +291,16 @@ T='AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArran
 # one unacked, so the caller can print a step line before the watchdog
 # reads the log. Nothing here sleeps for a simulated second.
 clock_get() { cat "$DUO_LAUNCH_FAKE_CLOCK"; }
-ack() { clock_get > "$DUO_LAUNCH_FAKE_CLOCK_ACK"; }
+ack() {
+  # The watchdog is already waiting on this ack (hold_until left the tick
+  # unacked so the step line can be printed first). A delay here is the
+  # command being slow to finish that print, not a missing command.
+  ack_n=$(( ${ack_n:-0} + 1 ))
+  if [[ ${FAKE_ACK_DELAY:-0} != 0 && $ack_n -eq 1 ]]; then
+    sleep "$FAKE_ACK_DELAY"
+  fi
+  clock_get > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
+}
 hold_until() {
   local n=$1 seen cur count=0 spins=0
   seen=$(clock_get)
@@ -454,9 +463,11 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     FAKE_SPAWN_DELAY="${FAKE_SPAWN_DELAY:-}" \
     FAKE_TERMINATE_HOLD="${FAKE_TERMINATE_HOLD:-}" \
     FAKE_SIMCTL_DELAY="${FAKE_SIMCTL_DELAY:-}" \
+    FAKE_ACK_DELAY="${FAKE_ACK_DELAY:-}" \
     DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
     SPAWN_PIDFILE="${SPAWN_PIDFILE:-}" \
-    "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X)
+    "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X 2>"$tmp/wd.err")
+  cat "$tmp/wd.err" >&2
   code=$?
   set -e
   printf 'CASE %s done %ss exit %s\n' "$label" "$((SECONDS - t0))" "$code" >&2
@@ -470,6 +481,18 @@ healthy_elapsed=$((SECONDS - healthy_t0))
 [[ $out == *"passed (1.700 seconds)"* ]] || fail "healthy output not passed through: $out"
 [[ ! -s $tmp/sim ]] || fail "healthy run touched the simulator: $(cat "$tmp/sim")"
 [[ $out != *WATCHDOG* ]] || fail "healthy run printed a watchdog line"
+
+# The ack the watchdog waits on is the one after the step line. A 1s wall
+# give-up fires while that print is still scheduled (job 149346441366:
+# "fake clock ack did not reach 1000001" 51s into healthy, which still
+# exited 0). A slow ack is not a missing command.
+FAKE_ACK_DELAY=2
+case_label=ps-ack-late
+run_wd healthy
+unset FAKE_ACK_DELAY case_label
+[[ $code -eq 0 ]] || fail "slow ack exited $code, want 0"
+[[ $(grep -c 'ack did not reach' "$tmp/wd.err" || true) -eq 0 ]] \
+  || fail "slow ack was given up: $(tr '\n' ' ' < "$tmp/wd.err")"
 
 # stop_command_tree scans the process group with ps -ax after a normal exit.
 # A ps that does not return must not hold the step (Duo job 146812023333:
