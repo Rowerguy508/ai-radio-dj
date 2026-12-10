@@ -368,6 +368,8 @@ ps_state_alive() {
     np=$(tr -dc '0-9' < "$DUO_LAUNCH_RELAUNCH_PID_FILE")
     if [[ -n $np && $np != "$cmd_pid" ]]; then
       cmd_pid=$np
+      # The timeout memo is the old leader. A new pid has not been looked at.
+      unset cmd_ps_retry_at cmd_ps_retry_for
     fi
   fi
   # A timed-out state ps did not see the leader die. Repeating it on the
@@ -1188,9 +1190,11 @@ while true; do
   # Test hook. A recovery starts a new leader. The ps timeout memo is for
   # the pid that timed out; the parent records the new pid here.
   if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} && -f ${work}/ps_timed_out && ! -s ${work}/relaunched_pid ]]; then
+    echo "$cmd_pid" > "$work/relaunch_old"
     perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$DUO_LAUNCH_RELAUNCH_CMD" >/dev/null 2>&1 &
     echo $! > "$work/relaunched_pid"
     cmd_pid=$(tr -dc '0-9' < "$work/relaunched_pid")
+    unset cmd_ps_retry_at cmd_ps_retry_for
   fi
   # Copier death is a kill -0. cmd_alive is a ps. Check the copier first so
   # a wedged ps cannot sit in front of the lost-copier path (and in front of
@@ -1303,6 +1307,12 @@ if [[ -n ${copier_wait_status:-} ]]; then
   log_status=$copier_wait_status
   log_pid=
 elif [[ -n $log_pid ]]; then
+  # The relaunch hook leaves the old leader holding the log fifo. Waiting
+  # out that holder is not the death check. Kill it, then the copier.
+  if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} && -s ${work}/relaunch_old ]]; then
+    kill -KILL "$(tr -dc '0-9' < "$work/relaunch_old")" 2>/dev/null || true
+    kill -KILL "$log_pid" 2>/dev/null || true
+  fi
   wait "$log_pid" 2>/dev/null
   log_status=$?
   log_pid=

@@ -162,6 +162,18 @@ if [[ -n \${DUO_LAUNCH_PS_ORPHAN:-} ]]; then
   sleep 30 >&1 &
   exit 0
 fi
+# A ps hook owns this process. Do not exec the real binary: hosted ps
+# made ps-state-block-real 49s and ps-state-block-alive miss its alarm
+# (iOS run 48539309923, job 149127185715). setpgid(0,0) means the group
+# id is the pid, which is the last argument of -o pgid= -p PID.
+if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} || -n \${DUO_LAUNCH_PS_SLOW:-} || -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} || -n \${DUO_LAUNCH_PS_ZOMBIE:-} || -n \${DUO_LAUNCH_PS_ZOMBIE_AFTER:-} || -n \${DUO_LAUNCH_PS_ORPHAN:-} || -n \${DUO_LAUNCH_PS_HELPER_BLOCK:-} || -n \${DUO_LAUNCH_PS_RELAUNCH_Z:-} ]]; then
+  if [[ \$* == *pgid* ]]; then
+    last=
+    for a in "\$@"; do last=\$a; done
+    printf '%s\n' "\$last"
+  fi
+  exit 0
+fi
 exec $real_ps "\$@"
 EOF
 chmod +x "$tmp/bin/ps"
