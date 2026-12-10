@@ -85,12 +85,12 @@ final class StationFinishedQueueRestartTests: XCTestCase {
     }
 
     @discardableResult
-    private func tap(_ r: Rig) async -> CreatedStationOpenOutcome {
+    private func tap(_ r: Rig, applies: (() -> Void)? = nil) async -> CreatedStationOpenOutcome {
         let config = self.config
         let recipe = self.recipe
         return await r.starter.open(
             .userTap, recipeID: recipe, liveRecipeID: { recipe },
-            authorize: {}, apply: { true },
+            authorize: {}, apply: { applies?(); return true },
             active: { config },
             nothingQueued: { r.player.queue.isEmpty && r.player.transport != .playing },
             playingStation: { r.player.ownsQueue ? r.feed.playingKey : nil },
@@ -105,7 +105,9 @@ final class StationFinishedQueueRestartTests: XCTestCase {
         for _ in 0..<5_000 where r.feed.stagedKey == nil { await Task.yield() }
     }
 
-    /// The app's pause path: `onUserPaused` -> `cancelCreatedStationStart()` -> `cancelPending()`.
+    /// A fill cancelled outright (`cancelPending`), then the one-song queue finishes.
+    /// The app's Pause button is `cancelPendingForPause()`, which keeps that fill once the
+    /// first song has started. This helper is the cancelled-fill case, not that Pause path.
     private func pauseThenFinish(_ r: Rig) async {
         r.player.transport = .paused
         r.starter.cancelPending()
@@ -150,6 +152,51 @@ final class StationFinishedQueueRestartTests: XCTestCase {
         await r.gate.release()
         for _ in 0..<5_000 where r.player.queue.count == 1 { await Task.yield() }
         XCTAssertEqual(r.player.queue.count, 4, "the fill appended the other three songs behind the first")
+        XCTAssertNil(r.feed.stagedKey, "and took the staged queue")
+    }
+
+    /// #778 follow-up (staged-start asymmetry): a staged start never schedules a fill, so
+    /// `cancelPendingForPause` saw `fillTask == nil` and ran `cancelPending()` while the first song
+    /// was playing. That cleared `currentRecipeID`, so the re-tap applied the recipe again and lost
+    /// unsaved Tune edits, which a fast start keeps.
+    func testAPauseAfterAStagedStartKeepsTheStationCurrentLikeAFastStart() async throws {
+        let r = rig()
+        await r.gate.release()
+        _ = await r.feed.prepare(config)
+        await waitUntilStaged(r)
+        XCTAssertNotNil(r.feed.stagedKey, "precondition: the full queue is staged before the tap")
+        var applied = 0
+        let first = await tap(r, applies: { applied += 1 })
+        guard case .started(let songs, _) = first else { return XCTFail("\(first)") }
+        XCTAssertEqual(songs, 4, "precondition: a staged start plays the full queue, no fill")
+        XCTAssertEqual(applied, 1)
+
+        r.player.transport = .paused
+        r.starter.cancelPendingForPause()
+
+        XCTAssertEqual(r.starter.currentRecipeID, recipe, "a Pause after the first song started keeps the station current")
+        let again = await tap(r, applies: { applied += 1 })
+        XCTAssertEqual(again, .resumed)
+        XCTAssertEqual(applied, 1, "the re-tap resumes without applying the recipe again")
+    }
+
+    /// #778 follow-up (Nova note 1): Pause keeps the fill (#454), and a re-tap of the same paused
+    /// station resumes. `open` cancelled the fill before its same-station checks, so the resumed
+    /// station was left with one song.
+    func testRetappingAPausedFastStartedStationKeepsItsFill() async throws {
+        let r = rig()
+        let first = await tap(r)
+        guard case .started(let songs, _) = first else { return XCTFail("\(first)") }
+        XCTAssertEqual(songs, 1, "precondition: a fast start while the full build is held")
+        r.player.transport = .paused
+        r.starter.cancelPendingForPause()
+
+        let again = await tap(r)
+        XCTAssertEqual(again, .resumed, "precondition: the same paused station resumes")
+
+        await r.gate.release()
+        for _ in 0..<5_000 where r.player.queue.count == 1 { await Task.yield() }
+        XCTAssertEqual(r.player.queue.count, 4, "the fill Pause kept still appends after the re-tap")
         XCTAssertNil(r.feed.stagedKey, "and took the staged queue")
     }
 }
