@@ -610,6 +610,36 @@ psz_z=$(grep -n '^Z$' "$psz_log" | head -1 | cut -d: -f1)
 [[ -n $psz_z ]] || fail "zombie hook never returned Z ($(tr '\n' ' ' < "$psz_log"))"
 [[ $psz_z -le 6 ]] || fail "zombie hook returned Z on call $psz_z, hang is 30s"
 
+# pace() waits for the fake-clock ack with 200 real sleep 0.01 calls.
+# On the Duo those sleeps are not 2s (job 149197994868: healthy 128s,
+# ps-state-block-real 48s, both exit as designed). A slow yield must still
+# give up on a wall-time cap.
+printf 'CASE ps-ack-wall\n' >&2
+echo 1 > "$tmp/state-ack"
+ackw_t0=$SECONDS
+set +e
+ackw=$(perl -e 'alarm 6; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" \
+  DUO_LAUNCH_FAKE_CLOCK="$DUO_LAUNCH_FAKE_CLOCK" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK="$DUO_LAUNCH_FAKE_CLOCK_ACK" \
+  DUO_LAUNCH_ACK_SLEEP=0.2 \
+  DUO_LAUNCH_HANG_SECONDS=2 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=3 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=0.1 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
+  "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-ack" -- sleep 30 2>&1)
+ackw_code=$?
+set -e
+ackw_elapsed=$((SECONDS - ackw_t0))
+printf 'CASE ps-ack-wall done %ss exit %s\n' "$ackw_elapsed" "$ackw_code" >&2
+[[ $ackw_code -eq 124 ]] || fail "ack wait exited $ackw_code, want 124"
+[[ $ackw == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "ack wait: no FAILFAST"
+[[ $ackw_elapsed -lt 6 ]] || fail "ack wait took ${ackw_elapsed}s, cap is 1s"
+
 # bounded()'s fake-clock loop stops after 200 yields of sleep 0.01. On a
 # slow runner those yields are not 2s (iOS run 48539309923, job
 # 149127185715, CASE ps-state-block-real, 49s, exit 124). A quarter-second
