@@ -322,7 +322,7 @@ pace() {
     sleep 0.01
     return
   fi
-  local spins=0 wall
+  local wall
   wall=$(mono_now)
   while cmd_alive; do
     a=$(cat "$DUO_LAUNCH_FAKE_CLOCK_ACK" 2>/dev/null || echo 0)
@@ -330,13 +330,16 @@ pace() {
       ''|*[!0-9]*) a=0 ;;
     esac
     [[ $a -ge $t ]] && return 0
-    # The command acks within a few yields. A missing ack must not sit
-    # here until the Duo step's 5 minute timeout (run 47777726925, job
-    # 146490189847: no FAIL line, then an orphan bash). 200 late sleeps
-    # are not that cap (iOS run 48559178136, job 149197994868: healthy
-    # 128s, ps-state-block-real 48s). One monotonic second is.
-    spins=$((spins + 1))
-    if (( spins >= 200 )) || mono_deadline "$wall" 1; then
+    # The command acks within a few yields, after it prints the step line
+    # (hold_until leaves that tick unacked on purpose). A missing ack must
+    # not sit until the Duo step's 5 minute timeout (run 47777726925, job
+    # 146490189847: no FAIL line, then an orphan bash). Giving up at 1s,
+    # or after 200 sleep 0.01 yields, fires while that print is still
+    # scheduled. 200 fast yields are ~2s. On the Duo each yield was late,
+    # so the same cap printed "ack did not reach" at 51s and 25s and
+    # healthy still exited 0 (job 149346441366). The ack itself is the
+    # fast path. 60s is only the hang guard.
+    if mono_deadline "$wall" "${DUO_LAUNCH_ACK_GUARD_SECONDS:-60}"; then
       echo "::error::ui-launch-watchdog: fake clock ack did not reach $t" >&2
       return 0
     fi
