@@ -395,7 +395,10 @@ ps_state_alive() {
   # death is state Z, and the launch sits until the hang deadline (124).
   # 3s is inside ps-state-block-alive-alarm (one 2s cap, then fail-fast,
   # alarm 5) and still short of that hang.
-  if [[ -n ${cmd_ps_retry_at:-} ]] && (( SECONDS < cmd_ps_retry_at )); then
+  # Skip only for the leader that timed out. A new pid has not been
+  # looked at, even when nothing unset the memo (CASE ps-retry-for-pid,
+  # 6.767s with the pid unchecked).
+  if [[ -n ${cmd_ps_retry_at:-} && ${cmd_ps_retry_for:-} == "$cmd_pid" ]] && (( SECONDS < cmd_ps_retry_at )); then
     return 0
   fi
   st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
