@@ -496,6 +496,12 @@ ps_bounded() {
       exit 127;
     }
     close $wr;
+    # macOS perl blocks in waitpid while ps is wedged, so the 2s check
+    # below never runs and the shell waits with it.
+    # DUO_LAUNCH_PS_HELPER_BLOCK is that wait. Unset in production.
+    if ($ENV{DUO_LAUNCH_PS_HELPER_BLOCK}) {
+      waitpid($pid, 0);
+    }
     my $hires = eval { require Time::HiRes; 1 };
     my $now = sub {
       return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;

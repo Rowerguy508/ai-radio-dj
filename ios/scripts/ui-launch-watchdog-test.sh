@@ -99,6 +99,10 @@ chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
 real_ps=$(command -v ps)
 cat > "$tmp/bin/ps" << EOF
 #!/usr/bin/env bash
+# Blocks the helper in waitpid. The shell must still return at 2s.
+if [[ -n \${DUO_LAUNCH_PS_HELPER_BLOCK:-} ]]; then
+  sleep 8
+fi
 if [[ -n \${DUO_LAUNCH_PS_SLOW:-} ]]; then
   sleep 2.2
 fi
@@ -585,6 +589,30 @@ printf 'CASE ps-yield-wall done %ss exit %s\n' "$pyw_elapsed" "$pyw_code" >&2
 [[ $pyw_code -eq 124 ]] || fail "yield loop exited $pyw_code, want 124"
 [[ $pyw == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "yield loop: no FAILFAST"
 [[ $pyw_elapsed -lt 6 ]] || fail "yield loop took ${pyw_elapsed}s, cap is 2s of wall time"
+
+# The 2s cap lives inside perl. A waitpid that does not return (macOS, ps
+# stuck in the kernel) never reaches it, and the shell waits out the ps.
+# This ps sleeps 8s. The watchdog must still finish well under that.
+printf 'CASE ps-helper-block\n' >&2
+phb_t0=$SECONDS
+set +e
+phb=$(perl -e 'alarm 6; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_HELPER_BLOCK=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+phb_code=$?
+set -e
+phb_elapsed=$((SECONDS - phb_t0))
+printf 'CASE ps-helper-block done %ss exit %s\n' "$phb_elapsed" "$phb_code" >&2
+[[ $phb_code -eq 0 ]] || fail "blocked ps helper exited $phb_code, want 0"
+[[ $phb_elapsed -lt 5 ]] || fail "blocked ps helper took ${phb_elapsed}s, cap is 2s"
 
 # A ps that loses the 2s race is not a dead command. cmd_alive used to
 # treat that alarm as "gone", stop_command_tree sent TERM, and the step
