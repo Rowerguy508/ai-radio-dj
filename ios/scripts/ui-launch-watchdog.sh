@@ -356,9 +356,17 @@ wait_kill() {
 # natural copier EOF was "command log was lost".
 ps_state_alive() {
   local st rc
+  # A timed-out state ps did not see the leader die. Repeating it is another
+  # 2s cap on every poll. On the Duo those caps run long enough that
+  # fail-fast loses to the harness alarm (iOS run 48521830405, job
+  # 149066911283: 53s, exit 142, want 124). Remember the timeout.
+  if [[ ${cmd_ps_wedged:-0} -eq 1 ]]; then
+    return 0
+  fi
   st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
   rc=$?
   if (( rc > 128 )); then
+    cmd_ps_wedged=1
     return 0
   fi
   if (( rc != 0 )); then
