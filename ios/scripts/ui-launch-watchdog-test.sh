@@ -615,10 +615,17 @@ psz_z=$(grep -n '^Z$' "$psz_log" | head -1 | cut -d: -f1)
 # ps-state-block-real 48s, both exit as designed). A slow yield must still
 # give up on a wall-time cap.
 printf 'CASE ps-ack-wall\n' >&2
+cat > "$tmp/ps-ack-cmd.sh" << 'EOF'
+#!/usr/bin/env bash
+echo "    t =     0.19s     Launch com.aerodj.app"
+# No fake-clock ack. pace() must give up on its own.
+sleep 30
+EOF
+chmod +x "$tmp/ps-ack-cmd.sh"
 echo 1 > "$tmp/state-ack"
 ackw_t0=$SECONDS
 set +e
-ackw=$(perl -e 'alarm 6; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+ackw=$(perl -e 'alarm 6; exec @ARGV' env \
   PATH="$PATH" \
   DUO_LAUNCH_FAKE_CLOCK="$DUO_LAUNCH_FAKE_CLOCK" \
   DUO_LAUNCH_FAKE_CLOCK_ACK="$DUO_LAUNCH_FAKE_CLOCK_ACK" \
@@ -631,7 +638,7 @@ ackw=$(perl -e 'alarm 6; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
   DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
-  "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-ack" -- sleep 30 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-ack" -- "$tmp/ps-ack-cmd.sh" 2>&1)
 ackw_code=$?
 set -e
 ackw_elapsed=$((SECONDS - ackw_t0))

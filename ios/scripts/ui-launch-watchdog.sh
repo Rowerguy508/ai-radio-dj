@@ -322,7 +322,8 @@ pace() {
     sleep 0.01
     return
   fi
-  local spins=0
+  local spins=0 wall
+  wall=$(mono_now)
   while cmd_alive; do
     a=$(cat "$DUO_LAUNCH_FAKE_CLOCK_ACK" 2>/dev/null || echo 0)
     case $a in
@@ -331,13 +332,15 @@ pace() {
     [[ $a -ge $t ]] && return 0
     # The command acks within a few yields. A missing ack must not sit
     # here until the Duo step's 5 minute timeout (run 47777726925, job
-    # 146490189847: no FAIL line, then an orphan bash).
+    # 146490189847: no FAIL line, then an orphan bash). 200 late sleeps
+    # are not that cap (iOS run 48559178136, job 149197994868: healthy
+    # 128s, ps-state-block-real 48s). One monotonic second is.
     spins=$((spins + 1))
-    if (( spins >= 200 )); then
+    if (( spins >= 200 )) || mono_deadline "$wall" 1; then
       echo "::error::ui-launch-watchdog: fake clock ack did not reach $t" >&2
       return 0
     fi
-    sleep 0.01
+    sleep "${DUO_LAUNCH_ACK_SLEEP:-0.01}"
   done
 }
 
@@ -810,7 +813,7 @@ bounded() {
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     local start nowv pid spins line wall0
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
-    wall0=$SECONDS
+    wall0=$(mono_now)
     case $start in
       ''|*[!0-9]*) start=0 ;;
     esac
@@ -840,7 +843,8 @@ bounded() {
       # has moved by the bound, or after 200 yields. The cap stays 200.
       # 200 yields are not 2s when sleep is scheduled late (iOS run
       # 48539309923, job 149127185715, CASE ps-state-block-real, 49s).
-      if (( SECONDS - wall0 >= 2 || nowv - start >= seconds || spins >= 200 )); then
+      # Same for SECONDS, which is a whole second. The clock is monotonic.
+      if mono_deadline "$wall0" 2 || (( nowv - start >= seconds || spins >= 200 )); then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         return 142
