@@ -126,9 +126,13 @@ if [[ -n \${DUO_LAUNCH_PS_ZOMBIE_AFTER:-} ]] && [[ \$* == *state* && \$* != *ax*
   if [[ -z \$start ]]; then
     start=\$now
   fi
+  # B is a blocked call, Z is the death. The test bounds this log, not
+  # wall time (job 149197994868: exit 0 at 9s).
   if (( now - start < 3 )); then
+    printf 'B\n' >> "\${DUO_LAUNCH_PS_ZOMBIE_AFTER}.log"
     sleep 120
   fi
+  printf 'Z\n' >> "\${DUO_LAUNCH_PS_ZOMBIE_AFTER}.log"
   echo Z
   exit 0
 fi
