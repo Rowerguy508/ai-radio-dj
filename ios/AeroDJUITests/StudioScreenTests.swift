@@ -1805,15 +1805,89 @@ final class StudioScreenTests: XCTestCase {
 
     /// Closes ⋯ after a rating-label check so the next tap can hit Undo, and so the
     /// undone screenshot is the player rather than the open menu.
+    ///
+    /// The dismissing tap does not rely on a fixed screen position (a fixed point landed on
+    /// the menu's Connections row once ⋯ moved, run 48592045999). It reads the open menu's
+    /// frame, taps the point on screen farthest from the menu, every control and the rail,
+    /// then waits for the menu to go. If the frame can't be read it tries ⋯ itself and two
+    /// fixed points in the empty band under the header, at most four taps, and then fails
+    /// with the app tree (-Nova).
     @MainActor
-    private func closeRatingMenu(_ app: XCUIApplication) {
+    private func closeRatingMenu(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
         guard !isOpenLayout else { return }
+        let row = closedMenuItem(app, "nowPlaying.rating", labelPrefix: "Rate song")
+        guard row.exists else { return }  // no menu is open
+        func tap(_ point: CGPoint) {
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: point.x, dy: point.y)).tap()
+        }
+        if let point = ratingMenuDismissPoint(app, openRow: row) {
+            tap(point)
+            if row.waitForNonExistence(timeout: 2) { return }
+        }
+        // Frame unreadable, or the tap did not close it: bounded fallbacks, no loops.
         let more = app.buttons["folded.more"]
         if more.exists && more.isHittable {
             more.tap()
-            return
+            if row.waitForNonExistence(timeout: 2) { return }
         }
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.55)).tap()
+        let size = app.frame.size
+        for normalized in [CGVector(dx: 0.5, dy: 0.17), CGVector(dx: 0.35, dy: 0.2)] {
+            tap(CGPoint(x: size.width * normalized.dx, y: size.height * normalized.dy))
+            if row.waitForNonExistence(timeout: 2) { return }
+        }
+        XCTAssertFalse(row.exists, "⋯ menu did not close\n\(app.debugDescription)", file: file, line: line)
+    }
+
+    /// A point in the app's coordinates that is outside the open ⋯ menu, ⋯, the rail, the toast
+    /// and every other control, chosen as the grid point with the most clearance from them.
+    /// Nil when the tree can't be read or nothing has at least 16 pt of clearance.
+    @MainActor
+    private func ratingMenuDismissPoint(_ app: XCUIApplication, openRow: XCUIElement) -> CGPoint? {
+        guard let tree = try? app.snapshot() else { return nil }
+        let screen = app.frame
+        let rowFrame = openRow.frame
+        guard screen.width > 1, screen.height > 1, rowFrame.width > 1, rowFrame.height > 1 else { return nil }
+        let interactive: Set<XCUIElement.ElementType> = [.button, .switch, .slider, .textField, .secureTextField,
+                                                         .searchField, .link, .cell, .stepper, .segmentedControl,
+                                                         .picker, .pickerWheel, .menuItem, .menu]
+        let named: Set<String> = ["jrail.container", "nowPlaying.ratingToast", "folded.more"]
+        var blockers: [CGRect] = []
+        var menu = rowFrame
+        func walk(_ node: XCUIElementSnapshot) {
+            let frame = node.frame
+            let usable = frame.width > 1 && frame.height > 1 && frame.width < screen.width * 0.9 && frame.origin.x.isFinite
+            if usable && (interactive.contains(node.elementType) || named.contains(node.identifier)) {
+                blockers.append(frame)
+                // The menu's container, and the rows that sit in the same band as the rating row.
+                let sameBand = frame.minX < rowFrame.maxX && frame.maxX > rowFrame.minX
+                    && abs(frame.midY - rowFrame.midY) < 320
+                if node.elementType == .menu || (node.elementType == .button && sameBand
+                                                 && frame.height < 120 && node.identifier != "folded.more") {
+                    menu = menu.union(frame)
+                }
+            }
+            node.children.forEach(walk)
+        }
+        walk(tree)
+        blockers.append(menu)
+        func clearance(_ point: CGPoint, _ rect: CGRect) -> CGFloat {
+            let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+            let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+            return (dx * dx + dy * dy).squareRoot()
+        }
+        var best: (point: CGPoint, clearance: CGFloat)?
+        // Keep off the status bar, the home indicator and the screen edges.
+        let top = screen.minY + 70, bottom = screen.maxY - 50
+        for xStep in 1...13 {
+            for yStep in 0...20 {
+                let point = CGPoint(x: screen.minX + screen.width * CGFloat(xStep) / 14,
+                                    y: top + (bottom - top) * CGFloat(yStep) / 20)
+                let room = blockers.map { clearance(point, $0) }.min() ?? 0
+                if room > (best?.clearance ?? 0) { best = (point, room) }
+            }
+        }
+        guard let found = best, found.clearance >= 16 else { return nil }
+        return found.point
     }
 
     /// The never toast while it is still on screen. The ratingNever fixture holds it, so this shot is not racing the 6s dismissal. No Undo tap.
