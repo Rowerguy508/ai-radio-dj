@@ -1006,6 +1006,16 @@ fi
 copier_reaped=0
 copier_wait_status=
 copier_ps_done=0
+# Kill a signalled copier and wait it. A zombie wait returns at once. A
+# reader that outlived the subshell is killed first so wait cannot sit
+# out the command (bash 3.2, iOS run 48500722007).
+reap_copier_now() {
+  pkill -KILL -P "$log_pid" 2>/dev/null || true
+  kill -KILL "$log_pid" 2>/dev/null || true
+  wait "$log_pid" 2>/dev/null
+  copier_wait_status=$?
+  copier_reaped=1
+}
 reap_copier_if_dead() {
   [[ -n ${log_pid:-} && $copier_reaped -eq 0 ]] || return 0
   # Already gone. Do not wait: a recycled pid that is our child would block,
@@ -1020,37 +1030,40 @@ reap_copier_if_dead() {
     *Running*|*Suspended*)
       # Still alive, even if the kill hook's file already exists (the file
       # is written before the signal). wait would block (bash 3.2, iOS run
-      # 48432768393). No ps: a state ps here is a 2s cap per spin.
+      # 48432768393). One state ps: a macOS zombie can keep this word while
+      # kill -0 stays true, and giving up leaves sleep 30 running until the
+      # harness alarm (iOS run 48500722007, job 148994228707, 28s, exit 142).
+      if [[ -e ${work:-/nonexistent}/copier_killed && $copier_ps_done -eq 0 ]]; then
+        copier_ps_done=1
+        local live
+        live=$(ps_bounded -o state= -p "$log_pid" 2>/dev/null || true)
+        live=${live//[[:space:]]/}
+        case $live in
+          ""|*Z*) reap_copier_now; return 0 ;;
+        esac
+      fi
       return 0
       ;;
     *Done*|*Exit*|*Killed*|*Terminated*)
-      # Exited, including a macOS zombie that still answers kill -0. wait
-      # returns at once. A state ps is not required, and repeating one every
-      # spin is what took CASE reap-deadline to 11s (run 48446168945; the
-      # run before this ps, 48417781804, was 7s).
+      # Exited, including a macOS zombie that still answers kill -0. A
+      # reader child can outlive the subshell; bash 3.2 wait then sits
+      # until that reader exits (the command's sleep). Kill those first
+      # when the hook already asked for death.
+      if [[ -e ${work:-/nonexistent}/copier_killed ]]; then
+        reap_copier_now
+        return 0
+      fi
       wait "$log_pid" 2>/dev/null
       copier_wait_status=$?
       copier_reaped=1
       return 0
       ;;
   esac
-  # No jobs row. The kill hook's file is the only hint, and the pid may
-  # still be alive. One state ps; only Z is waited. A miss is not retried
-  # every 50ms.
+  # No jobs row. The kill hook's file means this pid was signalled. kill -0
+  # staying true is a zombie whose row bash already dropped, not a live
+  # reader (iOS run 48500722007). One missed state ps used to give up here.
   [[ -e ${work:-/nonexistent}/copier_killed ]] || return 0
-  if [[ $copier_ps_done -eq 1 ]]; then
-    return 0
-  fi
-  copier_ps_done=1
-  local st
-  st=$(ps_bounded -o state= -p "$log_pid" 2>/dev/null || true)
-  case $st in
-    *Z*) ;;
-    *) return 0 ;;
-  esac
-  wait "$log_pid" 2>/dev/null
-  copier_wait_status=$?
-  copier_reaped=1
+  reap_copier_now
 }
 
 # Same clock helper as ps_bounded. A shell helper cannot waitpid our child
