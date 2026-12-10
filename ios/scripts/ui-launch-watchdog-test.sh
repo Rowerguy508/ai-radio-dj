@@ -596,8 +596,15 @@ psz_elapsed=$((SECONDS - psz_t0))
 printf 'CASE ps-timeout-then-zombie done %ss exit %s\n' "$psz_elapsed" "$psz_code" >&2
 [[ $psz_code -ne 142 && $psz_code -ne 124 ]] \
   || fail "zombie after a timed-out ps was not seen (exit $psz_code)"
-[[ $psz_elapsed -lt 8 ]] \
-  || fail "zombie after a timed-out ps took ${psz_elapsed}s, hang is 30s"
+# Wall time counted the capped ps and the 3s backoff on a stalled runner
+# (iOS run 48559178136, job 149197994868: exit 0 at 9s, bound 8; healthy
+# on that step was 128s). The hook log is the clock: B is a blocked state
+# ps, Z is the death. Z has to show up in a few calls, not after the hang.
+psz_log=$tmp/ps-zombie-after.log
+[[ -s $psz_log ]] || fail "zombie hook log is missing"
+psz_z=$(grep -n '^Z$' "$psz_log" | head -1 | cut -d: -f1)
+[[ -n $psz_z ]] || fail "zombie hook never returned Z ($(tr '\n' ' ' < "$psz_log"))"
+[[ $psz_z -le 6 ]] || fail "zombie hook returned Z on call $psz_z, hang is 30s"
 
 # bounded()'s fake-clock loop stops after 200 yields of sleep 0.01. On a
 # slow runner those yields are not 2s (iOS run 48539309923, job
