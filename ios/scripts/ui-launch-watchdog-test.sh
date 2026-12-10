@@ -135,6 +135,20 @@ fi
 # First state ps blocks. After a relaunch, state ps of that new pid is Z
 # and every other state ps still blocks. A backoff kept from the old pid
 # never asks.
+# Same shape as the relaunch hook, but the pid file is the swap hook's.
+if [[ -n \${DUO_LAUNCH_PS_SWAP_Z:-} ]] && [[ \$* == *state* && \$* != *ax* ]]; then
+  target=
+  for a in "\$@"; do target=\$a; done
+  want=
+  if [[ -n \${DUO_LAUNCH_SWAP_PID_FILE:-} && -s \${DUO_LAUNCH_SWAP_PID_FILE} ]]; then
+    want=\$(tr -dc '0-9' < "\$DUO_LAUNCH_SWAP_PID_FILE")
+  fi
+  if [[ -n \$want && \$target == "\$want" ]]; then
+    echo Z
+    exit 0
+  fi
+  sleep 120
+fi
 if [[ -n \${DUO_LAUNCH_PS_RELAUNCH_Z:-} ]] && [[ \$* == *state* && \$* != *ax* ]]; then
   target=
   for a in "\$@"; do target=\$a; done
@@ -166,7 +180,7 @@ fi
 # made ps-state-block-real 49s and ps-state-block-alive miss its alarm
 # (iOS run 48539309923, job 149127185715). setpgid(0,0) means the group
 # id is the pid, which is the last argument of -o pgid= -p PID.
-if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} || -n \${DUO_LAUNCH_PS_SLOW:-} || -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} || -n \${DUO_LAUNCH_PS_ZOMBIE:-} || -n \${DUO_LAUNCH_PS_ZOMBIE_AFTER:-} || -n \${DUO_LAUNCH_PS_ORPHAN:-} || -n \${DUO_LAUNCH_PS_HELPER_BLOCK:-} || -n \${DUO_LAUNCH_PS_RELAUNCH_Z:-} ]]; then
+if [[ -n \${DUO_LAUNCH_PS_BLOCK:-} || -n \${DUO_LAUNCH_PS_SLOW:-} || -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} || -n \${DUO_LAUNCH_PS_ZOMBIE:-} || -n \${DUO_LAUNCH_PS_ZOMBIE_AFTER:-} || -n \${DUO_LAUNCH_PS_ORPHAN:-} || -n \${DUO_LAUNCH_PS_HELPER_BLOCK:-} || -n \${DUO_LAUNCH_PS_RELAUNCH_Z:-} || -n \${DUO_LAUNCH_PS_SWAP_Z:-} ]]; then
   if [[ \$* == *pgid* ]]; then
     last=
     for a in "\$@"; do last=\$a; done
@@ -714,6 +728,40 @@ printf 'CASE ps-relaunch-backoff done %ss exit %s\n' "$prb_elapsed" "$prb_code" 
 # 3s backoff (the miss waits that out and hits the 8s alarm).
 python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) < 4.5 else 1)' "$prb_elapsed" \
   || fail "relaunch after a timed-out ps took ${prb_elapsed}s, backoff is 3s"
+
+# No DUO_LAUNCH_RELAUNCH_CMD. After a timed-out ps the leader pid changes
+# and the backoff variables stay set. The skip must require
+# cmd_ps_retry_for == cmd_pid, or the new zombie waits out the 3s memo.
+printf 'CASE ps-retry-for-pid\n' >&2
+cat > "$tmp/ps-swap-cmd.sh" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$tmp/ps-swap-cmd.sh"
+prf_t0=$(python3 -c 'import time; print("%.3f" % time.time())')
+set +e
+prf=$(perl -e 'alarm 8; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  -u DUO_LAUNCH_RELAUNCH_CMD \
+  PATH="$PATH" DUO_LAUNCH_PS_SWAP_Z=1 \
+  DUO_LAUNCH_SWAP_CMD="$tmp/ps-swap-cmd.sh" \
+  DUO_LAUNCH_STALE_JOBS=1 \
+  DUO_LAUNCH_HANG_SECONDS=30 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=0.2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 30 2>&1)
+prf_code=$?
+set -e
+prf_elapsed=$(python3 -c 'import time,sys; print("%.3f" % (time.time()-float(sys.argv[1])))' "$prf_t0")
+printf 'CASE ps-retry-for-pid done %ss exit %s\n' "$prf_elapsed" "$prf_code" >&2
+[[ $prf_code -ne 142 && $prf_code -ne 124 ]] \
+  || fail "new pid during ps backoff was not seen (exit $prf_code)"
+python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) < 4.5 else 1)' "$prf_elapsed" \
+  || fail "new pid during ps backoff took ${prf_elapsed}s, memo is 3s"
 
 # A ps that loses the 2s race is not a dead command. cmd_alive used to
 # treat that alarm as "gone", stop_command_tree sent TERM, and the step

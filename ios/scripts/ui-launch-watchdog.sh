@@ -243,6 +243,10 @@ if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} ]]; then
   DUO_LAUNCH_RELAUNCH_PID_FILE=$work/relaunched_pid
   export DUO_LAUNCH_RELAUNCH_PID_FILE
 fi
+if [[ -n ${DUO_LAUNCH_SWAP_CMD:-} ]]; then
+  DUO_LAUNCH_SWAP_PID_FILE=$work/swap_pid
+  export DUO_LAUNCH_SWAP_PID_FILE
+fi
 : > "$wlog"
 monitor_pid=
 cmd_pid=
@@ -402,6 +406,15 @@ ps_state_alive() {
     fi
     cmd_ps_retry_at=$((SECONDS + 3))
     cmd_ps_retry_for=$cmd_pid
+    # Test hook, not DUO_LAUNCH_RELAUNCH_CMD. The new leader is adopted and
+    # the backoff variables are left set. The skip must compare the pid.
+    if [[ -n ${DUO_LAUNCH_SWAP_CMD:-} && ${in_monitor:-0} -eq 0 && -z ${cmd_swapped:-} ]]; then
+      cmd_swapped=1
+      echo "$cmd_pid" > "$work/swap_old"
+      perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$DUO_LAUNCH_SWAP_CMD" >/dev/null 2>&1 &
+      cmd_pid=$!
+      echo "$cmd_pid" > "$work/swap_pid"
+    fi
     return 0
   fi
   if (( rc != 0 )); then
@@ -1331,8 +1344,13 @@ if [[ -n ${copier_wait_status:-} ]]; then
 elif [[ -n $log_pid ]]; then
   # The relaunch hook leaves the old leader holding the log fifo. Waiting
   # out that holder is not the death check. Kill it, then the copier.
-  if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} && -s ${work}/relaunch_old ]]; then
-    kill -KILL "$(tr -dc '0-9' < "$work/relaunch_old")" 2>/dev/null || true
+  if [[ -s ${work}/relaunch_old || -s ${work}/swap_old ]]; then
+    if [[ -s ${work}/relaunch_old ]]; then
+      kill -KILL "$(tr -dc '0-9' < "$work/relaunch_old")" 2>/dev/null || true
+    fi
+    if [[ -s ${work}/swap_old ]]; then
+      kill -KILL "$(tr -dc '0-9' < "$work/swap_old")" 2>/dev/null || true
+    fi
     kill -KILL "$log_pid" 2>/dev/null || true
   fi
   wait "$log_pid" 2>/dev/null
