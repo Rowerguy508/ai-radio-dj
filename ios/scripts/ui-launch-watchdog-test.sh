@@ -1552,6 +1552,38 @@ printf 'CASE reap-live-copier done %ss exit %s\n' "$live_elapsed" "$live_code" >
 [[ $live != *'2s monotonic deadline'* ]] \
   || fail "live command hit the reap deadline"
 
+# macOS kill -0 stays true after the copier is killed, and the jobs row is
+# already gone, so one empty state ps used to give up. The parent never
+# stops sleep 30. The harness alarm is deferred across that wait and the
+# case exits 142 well after the alarm (iOS run 48500722007, Duo job
+# 148994228707, 28s). Same 4s kill and the same < 12 bound.
+printf 'CASE reap-live-copier-zombie\n' >&2
+zlive_t0=$SECONDS
+set +e
+zlive=$(perl -e 'alarm 15; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_MAC_ZOMBIE=1 DUO_LAUNCH_KILL_COPIER_SECONDS=4 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 30 2>&1)
+zlive_code=$?
+set -e
+zlive_elapsed=$((SECONDS - zlive_t0))
+printf 'CASE reap-live-copier-zombie done %ss exit %s\n' "$zlive_elapsed" "$zlive_code" >&2
+[[ $zlive_code -gt 128 && $zlive_code -ne 142 ]] \
+  || fail "live copier death exited $zlive_code, want a signal death short of the alarm"
+[[ $zlive_elapsed -ge 3 && $zlive_elapsed -lt 12 ]] \
+  || fail "live copier death took ${zlive_elapsed}s, want the 4s copier kill, not sleep 30"
+[[ $zlive == *'::error::ui-launch-watchdog: command log was lost'* ]] \
+  || fail "live copier death missed the lost-log path"
+[[ $zlive != *'2s monotonic deadline'* ]] \
+  || fail "live command hit the reap deadline"
+
 # The hook file is created while the copier is still alive, and the signal
 # is delayed. reap_copier_if_dead must not wait on that live pid: bash 3.2
 # wait blocks, and the step cap is what ends it (iOS run 48432768393,
