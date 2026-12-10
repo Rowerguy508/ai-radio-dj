@@ -474,33 +474,58 @@ fake_cmd_gone() {
 # FORCE_SIGNAL_PID being honored. Poll with WNOHANG instead. The pid stays
 # our child until we reap it, so the timeout kill cannot hit a reused pid.
 ps_bounded() {
-  # The child is its own process group so a wedged ps, and anything it
-  # forks, dies with it. kill of the pid alone leaves a grandchild.
-  # That grandchild must not inherit this command substitution's stdout:
-  # bash reads that pipe until every writer closes, so a ps that survives
-  # SIGKILL (uninterruptible, inside a wedged simulator) holds the shell
-  # past the 2s cap. The harness alarm is then deferred and lands before
-  # fake_clock_hook, which the skip-count check reads as the hook being
-  # honored (iOS run 48477214119, CASE force-pgid-no-clock, 115s, exit 142).
+  # The 2s bound is this shell, not perl. A command substitution waits
+  # for every writer of its pipe and for waitpid, and macOS perl does not
+  # run the timeout while waitpid is stuck inside a wedged ps (iOS run
+  # 48539309923, job 149127185715: ps-state-block-alive 61s, exit 142,
+  # alarm was 43s). The worker is not a child and does not hold that
+  # pipe. This loop kills it at 2s even if it is blocked in waitpid.
+  local dir start w rc
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/psb.XXXXXX") || return 127
+  : > "$dir/out"
   perl -e '
     use POSIX qw(WNOHANG);
-    pipe(my $rd, my $wr) or exit 127;
+    my $dir = shift @ARGV;
+    my $worker = fork();
+    exit 127 unless defined $worker;
+    exit 0 if $worker;
+    open(STDIN, "<", "/dev/null");
+    open(STDOUT, ">", "/dev/null");
+    open(STDERR, ">", "/dev/null");
+    eval { POSIX::setsid(); };
+    open(my $pf, ">", "$dir/pid") or exit 127;
+    print $pf $$;
+    close $pf;
+    my $finish = sub {
+      my ($code, $buf) = @_;
+      if (defined $buf && length $buf) {
+        open(my $of, ">", "$dir/out") or exit 127;
+        print $of $buf;
+        close $of;
+      }
+      open(my $rf, ">", "$dir/rc.tmp") or exit 127;
+      print $rf $code;
+      close $rf;
+      rename("$dir/rc.tmp", "$dir/rc");
+      exit $code;
+    };
+    pipe(my $rd, my $wr) or $finish->(127, "");
     my $pid = fork();
-    exit 127 unless defined $pid;
+    $finish->(127, "") unless defined $pid;
     if ($pid == 0) {
       close $rd;
       open(STDOUT, ">&", $wr) or exit 127;
       close $wr;
-      setpgrp(0, 0);
+      # Stay in the worker group when the helper is blocked in waitpid,
+      # so the shell kill of that group also kills this ps.
+      setpgrp(0, 0) unless $ENV{DUO_LAUNCH_PS_HELPER_BLOCK};
       exec @ARGV;
       exit 127;
     }
     close $wr;
-    # macOS perl blocks in waitpid while ps is wedged, so the 2s check
-    # below never runs and the shell waits with it.
-    # DUO_LAUNCH_PS_HELPER_BLOCK is that wait. Unset in production.
     if ($ENV{DUO_LAUNCH_PS_HELPER_BLOCK}) {
       waitpid($pid, 0);
+      $finish->(0, "");
     }
     my $hires = eval { require Time::HiRes; 1 };
     my $now = sub {
@@ -529,19 +554,14 @@ ps_bounded() {
     if (!$got) {
       kill 9, -$pid;
       kill 9, $pid;
-      # Do not block in waitpid. A ps inside a wedged simulator is
-      # uninterruptible and would sit here until that call returns,
-      # which is the hang this bound exists to avoid. Exiting reparents
-      # it. Its stdout is the private pipe, not the shell pipe.
       my $i = 0;
       while ($i < 5) {
-        my $w = waitpid($pid, WNOHANG);
-        last if $w == $pid || $w < 0;
+        my $ww = waitpid($pid, WNOHANG);
+        last if $ww == $pid || $ww < 0;
         select(undef, undef, undef, 0.02);
         $i++;
       }
-      print $buf;
-      exit 142;
+      $finish->(142, $buf);
     }
     while (1) {
       my $rin = "";
@@ -554,10 +574,30 @@ ps_bounded() {
       $buf .= $chunk;
     }
     my $st = $?;
-    print $buf;
-    if ($st & 127) { exit 142; }
-    exit($st >> 8);
-  ' ps "$@"
+    if ($st & 127) { $finish->(142, $buf); }
+    $finish->($st >> 8, $buf);
+  ' "$dir" ps "$@"
+  start=$SECONDS
+  while [[ ! -s $dir/rc ]]; do
+    if (( SECONDS - start >= 2 )); then
+      w=
+      if [[ -s $dir/pid ]]; then
+        w=$(tr -dc '0-9' < "$dir/pid")
+      fi
+      if [[ -n ${w:-} ]]; then
+        pkill -KILL -P "$w" 2>/dev/null || true
+        kill -KILL -- "-$w" 2>/dev/null || true
+        kill -KILL "$w" 2>/dev/null || true
+      fi
+      rm -rf "$dir"
+      return 142
+    fi
+    sleep 0.05
+  done
+  cat "$dir/out" 2>/dev/null || true
+  rc=$(tr -dc '0-9' < "$dir/rc")
+  rm -rf "$dir"
+  return "${rc:-1}"
 }
 
 # True when pgid still has a member that is not a zombie. A ps that does
