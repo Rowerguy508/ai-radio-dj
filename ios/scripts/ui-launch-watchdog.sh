@@ -97,6 +97,10 @@
 # Test hooks (unset in production; not in ios.yml):
 #   DUO_LAUNCH_GRACE_SKIP_FILE      written when fail-fast is skipped because the command already exited
 #   DUO_LAUNCH_KILL_COPIER_SECONDS  kill the log copier after this many seconds
+#   DUO_LAUNCH_COPIER_KILL_DELAY    test-only. After the hook marks the copier
+#                                   killed, wait this many seconds before the
+#                                   signal and hold the fifo open, so the
+#                                   copier is still alive. Unset in production.
 #   DUO_LAUNCH_COPIER_EXIT          after stdin EOF, the log copier exits with
 #                                   this 0-255 status (lost-log tests). Unset
 #                                   in production; not in ios.yml.
@@ -119,8 +123,45 @@
 #                                   set. After the final wait, the cleared cmd_pid is
 #                                   written here. Without the fake clock it is ignored and
 #                                   one skip line is logged. Unset in production.
+#   DUO_LAUNCH_REAP_HOLD            test-only. The reap loop does not treat copier
+#                                   death or cmd_alive as an exit, which is a macOS
+#                                   zombie (kill -0 stays true) plus a wedged ps
+#                                   (cmd_alive stays true). The 2s deadline is the
+#                                   exit. Unset in production; not in ios.yml.
+#   DUO_LAUNCH_MAC_ZOMBIE           test-only. kill -0 on an exited child stays true
+#                                   until wait, the way macOS bash 3.2 treats an
+#                                   unreaped zombie. Unset in production; not in ios.yml.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
+
+# Test hook only. Installed before the monitor is forked so that subshell
+# inherits it. A real kill -0 that fails (the process is gone) still returns
+# success until this shell has waited the pid. pgid checks pass -- and are
+# unchanged: a zombie-only group is EPERM, not this lie.
+if [[ -n ${DUO_LAUNCH_MAC_ZOMBIE:-} ]]; then
+  mac_waited=
+  kill() {
+    if [[ ${1:-} == -0 && ${2:-} != -- ]]; then
+      local pid=${2:-}
+      builtin kill -0 -- "$pid" 2>/dev/null && return 0
+      case " ${mac_waited:-} " in
+        *" $pid "*) return 1 ;;
+      esac
+      return 0
+    fi
+    builtin kill "$@"
+  }
+  wait() {
+    local a
+    for a in "$@"; do
+      case $a in
+        ''|-*) ;;
+        *) mac_waited="${mac_waited:-} $a" ;;
+      esac
+    done
+    builtin wait "$@"
+  }
+fi
 
 HANG=${DUO_LAUNCH_HANG_SECONDS:-120}
 GRACE=${DUO_LAUNCH_KILL_GRACE_SECONDS:-30}
@@ -187,9 +228,15 @@ wlog="$work/output.log"
 monitor_pid=
 cmd_pid=
 log_pid=
+copier_killer_pid=
 # shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 cleanup() {
   if [[ -n $monitor_pid ]]; then kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null; fi
+  if [[ -n ${copier_killer_pid:-} ]]; then
+    pkill -KILL -P "$copier_killer_pid" 2>/dev/null || true
+    kill -KILL "$copier_killer_pid" 2>/dev/null || true
+    wait "$copier_killer_pid" 2>/dev/null || true
+  fi
   if [[ -n $log_pid ]]; then kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null; fi
   rm -rf "$work"
 }
@@ -277,6 +324,13 @@ pace() {
 wait_kill() {
   local i t
   if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    # The line is the test's proof that this sleep ran. Wall time is not:
+    # on a booted Duo, ps_bounded's 2s cap plus the monitor's poll add up
+    # past KILL_WAIT even when the group check skips this function
+    # (iOS run 48285078140, CASE term-clears-group, 8s, exit 0, no ::error).
+    if (( KILL_WAIT > 0 )); then
+      echo "ui-launch-watchdog: waiting ${KILL_WAIT}s before KILL" >&2
+    fi
     sleep "$KILL_WAIT"
     return
   fi
@@ -332,6 +386,11 @@ cmd_alive() {
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     return 0
   fi
+  # The jobs table already says this leader has exited. A wedged ps must
+  # not turn that zombie into "alive" and cost another 2s cap
+  # (iOS run 48446168945, CASE reap-deadline, 11s). The monitor is a
+  # subshell and has no jobs row, so it still uses ps.
+  fake_cmd_gone && return 1
   ps_state_alive
   return $?
 }
@@ -340,8 +399,45 @@ cmd_alive() {
 # natural copier EOF into "command log was lost". A timed-out ps is alive.
 cmd_alive_real() {
   [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  fake_cmd_gone && return 1
   ps_state_alive
   return $?
+}
+
+# Job-table check. ps is not used. "Done" is an exited command, including a
+# macOS zombie that still answers kill -0. Defined before the monitor is
+# forked: a function defined later is not in that subshell. The monitor has
+# no jobs row, so this falls through to kill -0 and the monitor still uses ps.
+# Set once the parent's jobs table has listed this leader. A later empty
+# row means it exited. The monitor never sees that table.
+cmd_job_seen=0
+fake_cmd_gone() {
+  local line
+  line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+  case $line in
+    *Running*|*Suspended*)
+      cmd_job_seen=1
+      return 1
+      ;;
+    *Done*|*Exit*|*Killed*|*Terminated*)
+      cmd_job_seen=1
+      return 0
+      ;;
+  esac
+  # The monitor has no jobs row. kill -0 is its only signal, and a macOS
+  # zombie still answers it, so the monitor keeps using ps.
+  if [[ ${in_monitor:-0} -eq 1 ]]; then
+    kill -0 "$cmd_pid" 2>/dev/null || return 0
+    return 1
+  fi
+  # Parent. The row was here and is gone, or the process itself is gone
+  # (builtin kill -0, not the zombie lie). kill -0 staying true must not
+  # keep the reap loop off the 2s deadline (iOS run 48457791071).
+  if [[ $cmd_job_seen -eq 1 ]]; then
+    return 0
+  fi
+  builtin kill -0 -- "$cmd_pid" 2>/dev/null || return 0
+  return 1
 }
 
 # ps on a Duo Mac can sit for minutes inside a wedged simulator process
@@ -402,6 +498,8 @@ ps_bounded() {
 
 # True when pgid still has a member that is not a zombie. A ps that does
 # not return is treated as live so the caller still sends KILL.
+# The pgid stop path does not call this: that ps -ax must not delay KILL
+# (iOS run 48259945022).
 group_has_live() {
   local g=$1 raw rc
   raw=$(ps_bounded -axo state=,pgid= 2>/dev/null)
@@ -430,17 +528,25 @@ pid_above_one() {
 # leading dash. A target that is not an integer above 1 is not signalled;
 # the skip is logged. -- keeps a negative pgid from being parsed as a flag.
 signal_checked() {
-  local sig=$1 kind=$2 id=$3 target
+  local sig=$1 kind=$2 id=$3 target err
   if [[ $kind == pgid ]]; then
     target="-$id"
   else
     target=$id
   fi
-  if pid_above_one "$id"; then
-    kill "-$sig" -- "$target" 2>/dev/null || true
+  if ! pid_above_one "$id"; then
+    echo "ui-launch-watchdog: skip $sig ($kind), target is not a pid above 1 (${id:-empty})" >&2
     return 0
   fi
-  echo "ui-launch-watchdog: skip $sig ($kind), target is not a pid above 1 (${id:-empty})" >&2
+  # ESRCH (no such process) is success: TERM often clears the group before
+  # KILL. Other failures, such as EPERM, still surface. No set -e here
+  # (set -uo pipefail); a nonzero return is what set -e would abort on.
+  err=$(kill "-$sig" -- "$target" 2>&1) && return 0
+  case $err in
+    *"No such process"*|*"no such process"*) return 0 ;;
+  esac
+  echo "::error::ui-launch-watchdog: $sig ($kind) ${target} failed${err:+: $err}" >&2
+  return 1
 }
 
 # 0 when a test hook may change behavior. These three hooks are ignored
@@ -502,7 +608,12 @@ stop_command_tree() {
     return 0
   fi
   signal_checked TERM pgid "$pgid"
-  if group_has_live "$pgid"; then
+  # kill -0 on the pgid is not ps. ESRCH means TERM already cleared the
+  # group: return without wait_kill. Production KILL_WAIT is 3s
+  # (sleep in wait_kill). That 3s is only for a member still alive
+  # (TERM ignored). It sits after the reap loop's 2s deadline and the
+  # 15s fake-clock cap, and after grace has already been decided.
+  if pid_above_one "$pgid" && kill -0 -- "-$pgid" 2>/dev/null; then
     wait_kill
     signal_checked KILL pgid "$pgid"
   fi
@@ -620,6 +731,8 @@ skip_failfast() {
 monitor() {
   local key='' since test used elapsed line killed_at=''
   local last_tick tick gap slide
+  # This subshell does not see the parent's jobs table.
+  in_monitor=1
   since=$(now)
   last_tick=$since
   # Stay in the loop through the grace window even after the command has
@@ -806,8 +919,17 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
       sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"
     fi
     : > "$work/copier_killed"
+    # Test hook: the file exists before the signal, and a writer stays
+    # open so the copier does not see EOF. reap must not wait on that
+    # still-live pid (bash 3.2 wait blocks). Cleanup kills this sleeper.
+    if [[ -n ${DUO_LAUNCH_COPIER_KILL_DELAY:-} ]]; then
+      exec 3>"$work/out" || true
+      sleep "$DUO_LAUNCH_COPIER_KILL_DELAY"
+      exec 3>&-
+    fi
     kill -KILL "$log_pid" 2>/dev/null
   ) &
+  copier_killer_pid=$!
 fi
 
 # Test hook only (DUO_LAUNCH_GRACE_SKIP_FILE): do not reap until the monitor
@@ -834,48 +956,166 @@ fi
 # leader has already died (the loop never runs in that case). A natural
 # EOF is not a lost log; the killed-copier hook is. If the leader is gone
 # and the copier is still blocked, group members are holding the fifo.
-# Job-table check. ps is not used. "Done" is an exited command, including a
-# macOS zombie that still answers kill -0. The monitor is a subshell and
-# cannot see this table; only the parent reaps.
-fake_cmd_gone() {
+# macOS kill -0 stays true on an unreaped zombie, and the monitor only
+# polls every POLL seconds (iOS run 48417781804: the 4s copier kill was
+# not seen, the monitor TERMed the live command at 12s, exit 143). A
+# child perl cannot waitpid our copier. When the jobs table says it has
+# exited, or the test hook has signalled it, wait returns at once and
+# reaps it, so the parent loop and the monitor's kill -0 both see the
+# death. A live copier is not waited. Bash 3.2 has no wait -n.
+copier_reaped=0
+copier_wait_status=
+copier_ps_done=0
+reap_copier_if_dead() {
+  [[ -n ${log_pid:-} && $copier_reaped -eq 0 ]] || return 0
+  # Already gone. Do not wait: a recycled pid that is our child would block,
+  # and a pid that is not our child is not this copier.
+  if ! kill -0 "$log_pid" 2>/dev/null; then
+    copier_reaped=1
+    return 0
+  fi
   local line
-  line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
+  line=$(jobs -l 2>/dev/null | awk -v p="$log_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
   case $line in
-    *Running*|*Suspended*) return 1 ;;
-    *Done*|*Exit*|*Killed*|*Terminated*) return 0 ;;
+    *Running*|*Suspended*)
+      # Still alive, even if the kill hook's file already exists (the file
+      # is written before the signal). wait would block (bash 3.2, iOS run
+      # 48432768393). No ps: a state ps here is a 2s cap per spin.
+      return 0
+      ;;
+    *Done*|*Exit*|*Killed*|*Terminated*)
+      # Exited, including a macOS zombie that still answers kill -0. wait
+      # returns at once. A state ps is not required, and repeating one every
+      # spin is what took CASE reap-deadline to 11s (run 48446168945; the
+      # run before this ps, 48417781804, was 7s).
+      wait "$log_pid" 2>/dev/null
+      copier_wait_status=$?
+      copier_reaped=1
+      return 0
+      ;;
   esac
-  kill -0 "$cmd_pid" 2>/dev/null || return 0
-  return 1
+  # No jobs row. The kill hook's file is the only hint, and the pid may
+  # still be alive. One state ps; only Z is waited. A miss is not retried
+  # every 50ms.
+  [[ -e ${work:-/nonexistent}/copier_killed ]] || return 0
+  if [[ $copier_ps_done -eq 1 ]]; then
+    return 0
+  fi
+  copier_ps_done=1
+  local st
+  st=$(ps_bounded -o state= -p "$log_pid" 2>/dev/null || true)
+  case $st in
+    *Z*) ;;
+    *) return 0 ;;
+  esac
+  wait "$log_pid" 2>/dev/null
+  copier_wait_status=$?
+  copier_reaped=1
+}
+
+# Same clock helper as ps_bounded. A shell helper cannot waitpid our child
+# (it would be a different parent), so this loop polls instead of blocking.
+# The 2s CLOCK_MONOTONIC bound is the one ps_bounded's WNOHANG loop uses.
+mono_now() {
+  perl -e '
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    print $now->();
+  '
+}
+
+# 0 when the same clock is at least $2 seconds after $1. One perl. The reap
+# loop calls this only once fake_cmd_gone is true, so a live command's
+# 50ms poll does not fork. bash SECONDS follows wall-clock jumps, the same
+# stall the grace clock ignores, so this compare stays CLOCK_MONOTONIC.
+mono_deadline() {
+  perl -e '
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    exit((($now->() - $ARGV[0]) >= $ARGV[1]) ? 0 : 1);
+  ' "$1" "$2"
 }
 
 reap_spins=0
+reap_deadline=0
+reap_start=$(mono_now)
 while true; do
   # Copier death is a kill -0. cmd_alive is a ps. Check the copier first so
   # a wedged ps cannot sit in front of the lost-copier path (and in front of
   # fake_clock_hook) for the whole ps. Nightly 48142643560: that order plus
   # a deferred SIGALRM made the no-clock FORCE_SIGNAL_PID case exit 142
   # before the skip line.
-  if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+  # kill -0 is not an exit for a macOS zombie: it stays true until this
+  # shell reaps. The jobs table is (fake_cmd_gone). ps is not used here.
+  # cmd_alive's ps on every pass starved the monitor on the booted Duo
+  # (iOS run 48220643242: CASE ps-state-block-alive exited 0, want 124,
+  # sleep 30 finished before fail-fast). The monitor is the ps poll.
+  # This loop is entered while the command is still running (setpgrp exec
+  # above). A live leader stays here and keeps the copier kill -0 check.
+  # The 2s deadline runs only when the jobs table already says the leader
+  # is gone and DUO_LAUNCH_REAP_HOLD suppressed that break (Echo on #776,
+  # Echo/Fry on #779).
+  # Reap first. A macOS zombie still answers kill -0, so the break below
+  # never fires and the monitor's POLL sleep is what eventually TERMs the
+  # command (run 48417781804: 4s copier kill, then polls, exit 143 at 12s).
+  # REAP_HOLD is only waiting out the 2s deadline. A state ps here is a
+  # 2s cap on every spin while the copier job looks finished (run
+  # 48446168945, CASE reap-deadline, 11s).
+  if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]]; then
+    reap_copier_if_dead
+  fi
+  if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && [[ -n $log_pid ]] && { [[ $copier_reaped -eq 1 ]] || ! kill -0 "$log_pid" 2>/dev/null; }; then
     break
   fi
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    if fake_cmd_gone; then
+    if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && fake_cmd_gone; then
       break
     fi
     reap_spins=$((reap_spins + 1))
     # 15s. A fake-clock command still running here is stuck. Production
-    # (no fake clock) keeps waiting for the real command.
+    # keeps this loop for a live leader and does not call ps.
     if (( reap_spins >= 300 )); then
       echo "::error::ui-launch-watchdog: fake-clock command still alive after 15s" >&2
       stop_command_tree
       exit 2
     fi
-  elif ! cmd_alive; then
+  elif [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && fake_cmd_gone; then
+    break
+  elif [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]] && fake_cmd_gone && mono_deadline "$reap_start" 2; then
+    echo "ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing" >&2
+    reap_deadline=1
     break
   fi
   sleep 0.05
 done
-if [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
+if [[ $reap_deadline -eq 1 ]]; then
+  # The 2s bound has passed. A state or pgid ps here is another 2s cap,
+  # and the monitor treats a capped ps as alive so it calls state ps
+  # again every poll. That ran through the harness alarm on the Duo
+  # (iOS run 48457791071, job 148850286354, CASE reap-deadline-slow-ps,
+  # 17s, exit 142). SIGKILL skips the monitor's TERM trap, which would
+  # itself call stop_command_tree and pay the pgid ps. The leader's group
+  # id is its pid (setpgid). No ps lookup.
+  if [[ -n ${monitor_pid:-} ]]; then
+    kill -KILL "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+    monitor_pid=
+  fi
+  self_pgid=$(perl -e 'print getpgrp')
+  if [[ -n ${cmd_pid:-} && $cmd_pid != "$self_pgid" && $cmd_pid != 0 ]]; then
+    signal_checked TERM pgid "$cmd_pid" || true
+    if pid_above_one "$cmd_pid" && kill -0 -- "-$cmd_pid" 2>/dev/null; then
+      wait_kill
+      signal_checked KILL pgid "$cmd_pid" || true
+    fi
+  fi
+elif [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
   # Same zombie rule as the monitor. The parent could use the jobs table
   # here; cmd_alive_real (ps state Z) matches the monitor, which cannot.
   if [[ -e $work/copier_killed ]] || cmd_alive_real; then
@@ -898,7 +1138,25 @@ fi
 # Reap the log copier so stdout and wlog are complete before we decide the
 # status and the EXIT trap removes the temp dir.
 log_status=0
-if [[ -n $log_pid ]]; then
+# Test hook only. The delayed killer holds the fifo open, so the copier
+# stays alive after the command has exited. Drop that holder before wait,
+# or this wait is the same block as a live reap (the hook's whole sleep).
+if [[ -n ${DUO_LAUNCH_COPIER_KILL_DELAY:-} && -n ${copier_killer_pid:-} ]]; then
+  # The sleeper is a child of the hook. Killing only the subshell leaves
+  # that child holding the fifo, and wait on the copier then sits out the delay.
+  pkill -KILL -P "$copier_killer_pid" 2>/dev/null || true
+  kill -KILL "$copier_killer_pid" 2>/dev/null || true
+  wait "$copier_killer_pid" 2>/dev/null || true
+  copier_killer_pid=
+  if [[ $copier_reaped -eq 0 && -n $log_pid ]]; then
+    pkill -KILL -P "$log_pid" 2>/dev/null || true
+    kill -KILL "$log_pid" 2>/dev/null || true
+  fi
+fi
+if [[ -n ${copier_wait_status:-} ]]; then
+  log_status=$copier_wait_status
+  log_pid=
+elif [[ -n $log_pid ]]; then
   wait "$log_pid" 2>/dev/null
   log_status=$?
   log_pid=
