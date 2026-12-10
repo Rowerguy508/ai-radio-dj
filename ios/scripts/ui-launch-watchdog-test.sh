@@ -27,6 +27,7 @@ fail() {
   dump_captured cop0 "${cop0:-}"
   dump_captured inf "${inf:-}"
   dump_captured c65 "${c65:-}"
+  dump_captured psz "${psz:-}"
   dump_captured gccop "${gccop:-}"
   dump_captured gcff "${gcff:-}"
   dump_captured nest "${nest:-}"
@@ -107,6 +108,25 @@ fi
 # -o state= is cmd_alive / cmd_alive_real. Sleeping stands in for a wedged
 # ps: ps_bounded kills it (rc 142, >128). -ax scans are group_has_live, not
 # this check, so they are not also held for 2s.
+# Every state= ps that starts within 3s of the first blocks until
+# ps_bounded kills it. A concurrent caller must not answer Z during that
+# block: the timeout would not be remembered yet, and death would look
+# instant. After the window the leader is a zombie.
+if [[ -n \${DUO_LAUNCH_PS_ZOMBIE_AFTER:-} ]] && [[ \$* == *state* && \$* != *ax* ]]; then
+  now=\$(date +%s)
+  if [[ ! -s \${DUO_LAUNCH_PS_ZOMBIE_AFTER} ]]; then
+    printf '%s\n' "\$now" > "\$DUO_LAUNCH_PS_ZOMBIE_AFTER" 2>/dev/null || true
+  fi
+  start=\$(tr -dc '0-9' < "\$DUO_LAUNCH_PS_ZOMBIE_AFTER")
+  if [[ -z \$start ]]; then
+    start=\$now
+  fi
+  if (( now - start < 3 )); then
+    sleep 120
+  fi
+  echo Z
+  exit 0
+fi
 if [[ -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} ]] && [[ \$* == *state* && \$* != *ax* ]]; then
   sleep 120
 fi
@@ -487,6 +507,45 @@ printf 'CASE ps-state-block-alive-alarm done %ss exit %s\n' "$psaa_elapsed" "$ps
 [[ $psaa_code -eq 124 ]] || fail "timed-out ps treated as dead by cmd_alive: exited $psaa_code, want 124"
 [[ $psaa == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "timed-out ps treated as dead by cmd_alive: no FAILFAST"
 [[ $psaa_elapsed -lt 5 ]] || fail "timed-out ps poll took ${psaa_elapsed}s, alarm is 5s"
+
+# A timed-out state ps, then the leader is a zombie (kill -0 stays true,
+# jobs stay Running, a grandchild holds the log fifo). Death is the next
+# state ps showing Z. A permanent skip never looks again, so the 30s hang
+# is still "alive" when the 12s alarm fires (exit 142). The backoff must
+# see Z well before that hang and before the alarm.
+printf 'CASE ps-timeout-then-zombie\n' >&2
+cat > "$tmp/ps-zombie-cmd.sh" << 'EOF'
+#!/usr/bin/env bash
+echo "    t =     0.19s     Launch com.aerodj.app"
+# Grandchild holds the log fifo, so the copier does not see EOF when the
+# leader exits. Death is ps state Z, not a copier reap.
+sleep 40 &
+exit 0
+EOF
+chmod +x "$tmp/ps-zombie-cmd.sh"
+: > "$tmp/ps-zombie-after"
+psz_t0=$SECONDS
+set +e
+psz=$(perl -e 'alarm 12; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_ZOMBIE_AFTER="$tmp/ps-zombie-after" \
+  DUO_LAUNCH_STALE_JOBS=1 DUO_LAUNCH_MAC_ZOMBIE=1 \
+  DUO_LAUNCH_HANG_SECONDS=30 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=0.2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/ps-zombie-cmd.sh" 2>&1)
+psz_code=$?
+set -e
+psz_elapsed=$((SECONDS - psz_t0))
+printf 'CASE ps-timeout-then-zombie done %ss exit %s\n' "$psz_elapsed" "$psz_code" >&2
+[[ $psz_code -ne 142 && $psz_code -ne 124 ]] \
+  || fail "zombie after a timed-out ps was not seen (exit $psz_code)"
+[[ $psz_elapsed -lt 8 ]] \
+  || fail "zombie after a timed-out ps took ${psz_elapsed}s, hang is 30s"
 
 # A ps that loses the 2s race is not a dead command. cmd_alive used to
 # treat that alarm as "gone", stop_command_tree sent TERM, and the step

@@ -131,6 +131,9 @@
 #   DUO_LAUNCH_MAC_ZOMBIE           test-only. kill -0 on an exited child stays true
 #                                   until wait, the way macOS bash 3.2 treats an
 #                                   unreaped zombie. Unset in production; not in ios.yml.
+#   DUO_LAUNCH_STALE_JOBS           test-only. The jobs table keeps saying Running
+#                                   after the leader exits, so death is only ps
+#                                   state Z. Unset in production; not in ios.yml.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -421,6 +424,13 @@ cmd_alive_real() {
 cmd_job_seen=0
 fake_cmd_gone() {
   local line
+  if [[ -n ${DUO_LAUNCH_STALE_JOBS:-} ]]; then
+    # Jobs still say Running. A later Z is the only death signal.
+    if ps_state_alive; then
+      return 1
+    fi
+    return 0
+  fi
   line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
   case $line in
     *Running*|*Suspended*)
