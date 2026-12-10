@@ -453,26 +453,50 @@ fake_cmd_gone() {
 # our child until we reap it, so the timeout kill cannot hit a reused pid.
 ps_bounded() {
   # The child is its own process group so a wedged ps, and anything it
-  # forks, dies with it. kill of the pid alone leaves a grandchild
-  # (a shell wrapper's sleep) and a command substitution waits it out.
+  # forks, dies with it. kill of the pid alone leaves a grandchild.
+  # That grandchild must not inherit this command substitution's stdout:
+  # bash reads that pipe until every writer closes, so a ps that survives
+  # SIGKILL (uninterruptible, inside a wedged simulator) holds the shell
+  # past the 2s cap. The harness alarm is then deferred and lands before
+  # fake_clock_hook, which the skip-count check reads as the hook being
+  # honored (iOS run 48477214119, CASE force-pgid-no-clock, 115s, exit 142).
   perl -e '
     use POSIX qw(WNOHANG);
+    pipe(my $rd, my $wr) or exit 127;
     my $pid = fork();
     exit 127 unless defined $pid;
-    if ($pid == 0) { setpgrp(0, 0); exec @ARGV; exit 127; }
+    if ($pid == 0) {
+      close $rd;
+      open(STDOUT, ">&", $wr) or exit 127;
+      close $wr;
+      setpgrp(0, 0);
+      exec @ARGV;
+      exit 127;
+    }
+    close $wr;
     my $hires = eval { require Time::HiRes; 1 };
     my $now = sub {
       return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
       return time();
     };
     my $start = $now->();
+    my $buf = "";
     my $got = 0;
+    my $read_some = sub {
+      my $rin = "";
+      vec($rin, fileno($rd), 1) = 1;
+      my $n = select($rin, undef, undef, 0.05);
+      return unless $n && $n > 0;
+      my $chunk = "";
+      my $r = sysread($rd, $chunk, 8192);
+      $buf .= $chunk if $r && $r > 0;
+    };
     while (1) {
       my $w = waitpid($pid, WNOHANG);
+      $read_some->();
       if ($w == $pid) { $got = 1; last; }
       last if $w < 0;
       last if ($now->() - $start) >= 2;
-      select(undef, undef, undef, 0.05);
     }
     if (!$got) {
       kill 9, -$pid;
@@ -480,7 +504,7 @@ ps_bounded() {
       # Do not block in waitpid. A ps inside a wedged simulator is
       # uninterruptible and would sit here until that call returns,
       # which is the hang this bound exists to avoid. Exiting reparents
-      # it; the pid cannot be reused until it is reaped.
+      # it. Its stdout is the private pipe, not the shell pipe.
       my $i = 0;
       while ($i < 5) {
         my $w = waitpid($pid, WNOHANG);
@@ -488,9 +512,21 @@ ps_bounded() {
         select(undef, undef, undef, 0.02);
         $i++;
       }
+      print $buf;
       exit 142;
     }
+    while (1) {
+      my $rin = "";
+      vec($rin, fileno($rd), 1) = 1;
+      my $n = select($rin, undef, undef, 0.05);
+      last unless $n && $n > 0;
+      my $chunk = "";
+      my $r = sysread($rd, $chunk, 8192);
+      last unless $r && $r > 0;
+      $buf .= $chunk;
+    }
     my $st = $?;
+    print $buf;
     if ($st & 127) { exit 142; }
     exit($st >> 8);
   ' ps "$@"
@@ -579,22 +615,26 @@ stop_command_tree() {
   # or on a pgid ps did return. When that pgid is the step shell's group,
   # macOS kills the runner and the step exits 143.
   self_pgid=$(perl -e 'print getpgrp')
-  pgid=$(ps_bounded -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
-  # setpgid(0,0) makes the group id the command's pid. After the leader
-  # exits, ps has no row, but leftover members still use that pgid.
-  if [[ -z $pgid ]]; then
-    pgid=$cmd_pid
-  fi
   signal_pid=$cmd_pid
-  # Test hooks, unset in production, and only with the fake clock. They do
-  # not change which process cmd_alive sees; they only change the kill
-  # target. The self-group check below still runs on whatever pgid we keep.
+  # Hooks before any ps. A wedged pgid ps used to run first, and the
+  # harness SIGALRM (deferred until that ps returned) killed the shell
+  # before this skip line existed. The test then read a missing skip as
+  # the hook being honored (iOS run 48477214119).
   if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PID:-} ]] && fake_clock_hook DUO_LAUNCH_FORCE_SIGNAL_PID; then
     signal_pid=$DUO_LAUNCH_FORCE_SIGNAL_PID
     self_pgid=
   fi
+  pgid=
   if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PGID:-} ]] && fake_clock_hook DUO_LAUNCH_FORCE_SIGNAL_PGID; then
     pgid=$DUO_LAUNCH_FORCE_SIGNAL_PGID
+  fi
+  if [[ -z $pgid ]]; then
+    pgid=$(ps_bounded -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
+    # setpgid(0,0) makes the group id the command's pid. After the leader
+    # exits, ps has no row, but leftover members still use that pgid.
+    if [[ -z $pgid ]]; then
+      pgid=$cmd_pid
+    fi
   fi
   # pgid 0 is every process in the session. Our own group is the step shell.
   if [[ -z $self_pgid || $pgid == "0" || $pgid == "$self_pgid" ]]; then
