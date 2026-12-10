@@ -163,13 +163,16 @@ public enum JRailLayout {
         public var stationLineHeight: Double
         public var titleLines: Int?
         public var stationLines: Int?
+        /// The DJ line / ON AIR row under the station (-Nova). 0 reserves nothing.
+        public var statusHeight: Double
 
         public init(titleLineHeight: Double, stationLineHeight: Double,
-                    titleLines: Int?, stationLines: Int?) {
+                    titleLines: Int?, stationLines: Int?, statusHeight: Double = 0) {
             self.titleLineHeight = titleLineHeight
             self.stationLineHeight = stationLineHeight
             self.titleLines = titleLines
             self.stationLines = stationLines
+            self.statusHeight = statusHeight
         }
 
         public static let standard = TextReserve(titleLineHeight: 22, stationLineHeight: 15,
@@ -365,6 +368,8 @@ public enum JRailLayout {
         public var play: Rect
         public var title: Rect
         public var station: Rect
+        /// The DJ line / ON AIR row, between the station and the heart row.
+        public var status: Rect
         public var art: Rect
         public var heart: Rect
         public var more: Rect
@@ -463,7 +468,7 @@ public enum JRailLayout {
                            trailingStatusColumn: columnWidthHere, cornerRadius: radius,
                            joinsStatusCluster: frame.joinsStatusCluster)
         return Placement(path: path, column: buttons, play: buttons.play, title: textBlock.title,
-                         station: textBlock.station, art: textBlock.art, heart: textBlock.heart,
+                         station: textBlock.station, status: textBlock.status, art: textBlock.art, heart: textBlock.heart,
                          more: textBlock.more, elapsed: elapsed, duration: duration, frame: fitted)
     }
 
@@ -503,6 +508,7 @@ public enum JRailLayout {
         var art: Rect
         var title: Rect
         var station: Rect
+        var status: Rect
         var heart: Rect
         var more: Rect
     }
@@ -517,24 +523,30 @@ public enum JRailLayout {
         let titleHeight = cappedHeight(lines: text.titleLines, lineHeight: text.titleLineHeight)
         let stationHeight = cappedHeight(lines: text.stationLines, lineHeight: text.stationLineHeight)
         let row = controlSide
-        let textChrome = titleHeight + gap + stationHeight + gap + row
+        let statusHeight = max(0, finite(text.statusHeight))
+        let statusChrome = statusHeight > 0 ? statusHeight + gap : 0
+        let textChrome = titleHeight + gap + stationHeight + gap + statusChrome + row
         let room = max(0, bottom - top)
         let artSide: Double
         if fold {
             artSide = 0
         } else {
-            artSide = min(width, max(0, room - textChrome))
+            // The gap under the art counts too, or the heart row rides up into the station.
+            artSide = min(width, max(0, room - textChrome - gap))
         }
         let art = Rect(x: minX, y: top, width: artSide, height: artSide)
         var cursor = top + artSide + (artSide > 0 ? gap : 0)
         let title = Rect(x: minX, y: cursor, width: width, height: min(titleHeight, max(0, bottom - cursor)))
         cursor = title.maxY + gap
         let station = Rect(x: minX, y: cursor, width: width, height: min(stationHeight, max(0, bottom - cursor)))
-        cursor = min(station.maxY + gap, max(top, bottom - row))
+        cursor = station.maxY + gap
+        let status = Rect(x: minX, y: cursor, width: width,
+                          height: statusHeight > 0 ? min(statusHeight, max(0, bottom - row - gap - cursor)) : 0)
+        cursor = min((statusHeight > 0 ? status.maxY : station.maxY) + gap, max(top, bottom - row))
         let heart = Rect(x: minX, y: cursor, width: min(controlSide, width), height: controlSide)
         let moreX = min(minX + controlSide + gap, max(minX, maxX - controlSide))
         let more = Rect(x: moreX, y: cursor, width: min(controlSide, width), height: controlSide)
-        return ContentBlock(art: art, title: title, station: station, heart: heart, more: more)
+        return ContentBlock(art: art, title: title, station: station, status: status, heart: heart, more: more)
     }
 
     /// AX5 has no line cap. Two lines is enough for the overlap test and the

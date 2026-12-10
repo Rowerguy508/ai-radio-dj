@@ -145,6 +145,10 @@ struct FoldedPlayer: View {
     /// inside the measured rect instead of clipping a fixed 22 pt row.
     @ScaledMetric(relativeTo: .title2) private var jRailTitleLine: CGFloat = 22
     @ScaledMetric(relativeTo: .subheadline) private var jRailStationLine: CGFloat = 15
+    /// The J's DJ line / ON AIR row: the 32 pt status capsule, scaled with its type.
+    @ScaledMetric(relativeTo: .subheadline) private var jRailStatusLine: CGFloat = 32
+    /// The owner's AX captures hide the TEST STATION tag (#668), as the title row does.
+    @Environment(\.captureHidesTestStationTag) private var captureHidesTestStationTag
     /// The 01-folded reskin header draws its own back button (#491).
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -1488,7 +1492,8 @@ extension FoldedPlayer {
         let text = JRailLayout.TextReserve(titleLineHeight: Double(jRailTitleLine),
                                            stationLineHeight: Double(jRailStationLine),
                                            titleLines: JRailLayout.titleLineLimit(tier),
-                                           stationLines: JRailLayout.stationLineLimit(tier))
+                                           stationLines: JRailLayout.stationLineLimit(tier),
+                                           statusHeight: Double(jRailStatusLine))
         let fold = jRailFold(in: size)
         let placement = JRailLayout.place(
             JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
@@ -1498,9 +1503,12 @@ extension FoldedPlayer {
                               cornerRadius: JRailLayout.displayCornerRadius),
             text: text, contentTopInset: 64)
         let artBox = placement.art
+        // Nothing playing and Starting have no song: the placeholder holds the art, title
+        // and station slots, as `outerUpper` drew them, so the J draws no second name.
+        let hasTrack = heroTrack != nil
         return ZStack(alignment: .topLeading) {
             JRailChrome(placement: placement,
-                        title: jRailTitle, station: jRailStation, tier: tier,
+                        title: hasTrack ? jRailTitle : "", station: hasTrack ? jRailStation : "", tier: tier,
                         showsTransport: content.showsTransport,
                         transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
                         pause: { actions.pause() }, cancelStart: { actions.cancelStart() },
@@ -1510,7 +1518,7 @@ extension FoldedPlayer {
                 .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
                 .padding(.top, 8)
                 .padding(.trailing, CGFloat(JRailLayout.columnWidth + 8))
-            if isTestStation {
+            if isTestStation && !captureHidesTestStationTag && hasTrack {
                 FoldedTestStationTag()
                     .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
                     .padding(.top, 52)
@@ -1522,16 +1530,68 @@ extension FoldedPlayer {
                               namespace: artworkNamespace, speechLevel: speechLevel,
                               cornerRadius: CGFloat(FoldedOuterLayout.artRadius))
                     .position(x: CGFloat(artBox.midX), y: CGFloat(artBox.midY))
+            } else if !hasTrack {
+                jRailPlaceholder(placement)
             }
-            FoldedOuterDJLine(dj: dj)
-                .position(x: CGFloat(max(placement.title.minX + 80, placement.title.maxX - 70)),
-                          y: 36)
+            jRailStatus(at: placement.status)
             jRailHeart(at: placement.heart)
             jRailMore(at: placement.more)
         }
         .frame(width: size.width, height: size.height)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("folded.outer")
+    }
+
+    /// The DJ line, or ON AIR while the DJ speaks (`FoldedOuterDJLine` draws nothing then),
+    /// and the playback caption or banner, in the status row: leading, clear of the column.
+    private func jRailStatus(at box: JRailLayout.Rect) -> some View {
+        let pill = FoldedOuterLayout.pinnedPill(for: FoldedOuterLayout.status(of: dj.state))
+        return VStack(alignment: .leading, spacing: 8) {
+            if let pill {
+                FoldedOuterStatusPill(status: pill)
+            }
+            FoldedOuterDJLine(dj: dj)
+            PlaybackErrorBanner(error: snapshot.error, actions: actions)
+        }
+        .frame(width: CGFloat(max(0, box.width)), height: CGFloat(max(0, box.height)), alignment: .topLeading)
+        .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
+    }
+
+    /// Idle and Starting (#434): the start card, the placeholder copy and ids ("Nothing
+    /// playing", "Starting <name>…", `nowPlaying.stationStart`) and Search Apple Music
+    /// behind its button (#454), from the art's top to the status row, leading of the column.
+    @ViewBuilder
+    private func jRailPlaceholder(_ placement: JRailLayout.Placement) -> some View {
+        let top = placement.art.minY
+        let bottom = max(top, placement.status.minY)
+        let box = JRailLayout.Rect(x: placement.title.minX, y: top,
+                                   width: placement.title.width, height: bottom - top)
+        if let stage = OnAirOrbPresentation.resolve(content: content, isOnAir: false, pose: .folded).card {
+            ViewThatFits(in: .vertical) {
+                jRailPlaceholderStack(stage: stage, cardSide: placement.art.width)
+                jRailPlaceholderStack(stage: stage, cardSide: 0)
+                ScrollView(.vertical) { jRailPlaceholderStack(stage: stage, cardSide: 0) }
+            }
+            .frame(width: CGFloat(max(0, box.width)), height: CGFloat(max(0, box.height)), alignment: .topLeading)
+            .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
+        }
+    }
+
+    private func jRailPlaceholderStack(stage: ArtCardStage, cardSide: Double) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if cardSide > 1 {
+                FoldedStartCard(stage: stage, track: heroTrack, station: heading.opened, side: CGFloat(cardSide),
+                                cornerRadius: CGFloat(FoldedOuterLayout.artRadius))
+            }
+            if isTestStation {
+                FoldedTestStationTag()
+            }
+            NowPlayingPlaceholder(content: content, actions: actions, showsSpinner: false)
+            if case .nothingPlaying = content, search != nil {
+                SearchAppleMusicButton(action: onQueue)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func jRailHeart(at box: JRailLayout.Rect) -> some View {
