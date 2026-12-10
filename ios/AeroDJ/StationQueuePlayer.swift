@@ -182,8 +182,8 @@ final class StationQueuePlayer {
         // and when the app comes back to the foreground. A new day part re-plans the DJ's breaks
         // (same day part: nothing changes). Never captured at launch or station start.
         music.onUserResumed = { [weak self] in self?.djSession.timeOfDayMayHaveChanged() }
-        // #217 (-Atlas): an explicit Pause cancels any in-flight station start.
-        music.onUserPaused = { [weak self] in self?.cancelCreatedStationStart() }
+        // An explicit Pause (#217 still cancels a start that has not begun; #454 keeps the fill).
+        music.onUserPaused = { [weak self] in self?.pauseCreatedStationStart() }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.djSession.timeOfDayMayHaveChanged() }
@@ -322,6 +322,9 @@ final class StationQueuePlayer {
     func cancelCreatedStationStart() {
         createdStart.cancelPending()
     }
+
+    /// An explicit Pause (#217 still cancels a start that has not begun; #454 keeps the fill).
+    func pauseCreatedStationStart() { createdStart.cancelPendingForPause() }
 
     /// Same order as a song tap (#116): the DJ session reserves the new queue before play, so a
     /// song start reported during play belongs to it. `play` raises its own snapshot error.
