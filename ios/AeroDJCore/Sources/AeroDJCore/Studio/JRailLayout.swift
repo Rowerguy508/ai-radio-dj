@@ -58,6 +58,8 @@ public enum JRailLayout {
     /// How far the rail stays to the right of a vertical fold. The open book's
     /// page gutter (`DuoStationsLayout.foldGutter`, 16 pt).
     public static var foldClearance: Double { DuoStationsLayout.foldGutter }
+    /// Half the band's stroke: the band reaches this far either side of its path.
+    public static var bandHalfWidth: Double { columnWidth / 2 }
 
     /// Where the vertical run ends when a trailing status column is present.
     /// The same clearance the closed Duo already uses for the status cluster.
@@ -455,7 +457,10 @@ public enum JRailLayout {
         } else {
             topY = min(max(0, safeTop), bottomY - playDisc)
         }
-        let foldFloor = (foldMax ?? -.greatestFiniteMagnitude) + foldClearance
+        // The band is a `columnWidth` stroke with round caps centred on the path, so its leading
+        // edge is half a column before `startX`. That edge sits the fold gap after the reported
+        // fold (from the frame only, -Nova); without a fold the edge inset stays the start.
+        let foldFloor = (foldMax ?? -.greatestFiniteMagnitude) + foldClearance + bandHalfWidth
         let startX = min(rightX - columnWidth, max(edgeInset, safeLeading, foldFloor))
 
         var radius = max(0, finite(frame.cornerRadius))
@@ -477,7 +482,8 @@ public enum JRailLayout {
         let timeHeight = max(1, finite(text.timeHeight))
         let timeWidth = max(1, finite(text.timeWidth))
         let timeY = bottomY - controlSide / 2 - 4 - timeHeight
-        let elapsed = Rect(x: startX, y: timeY, width: min(timeWidth, max(0, contentWidth)), height: timeHeight)
+        // The elapsed label leads the content column (on the phone that is `startX` itself).
+        let elapsed = Rect(x: min(max(contentMinX, startX - bandHalfWidth), startX), y: timeY, width: min(timeWidth, max(0, contentWidth)), height: timeHeight)
         var duration = Rect(x: 0, y: timeY, width: min(timeWidth, max(0, contentWidth)), height: timeHeight)
         duration.x = max(contentMinX, cornerX - durationLead - duration.width)
         if duration.minX < elapsed.maxX + 4 {

@@ -287,7 +287,8 @@ final class JRailLayoutTests: XCTestCase {
                                     safeLeading: 0, safeTrailing: 0, foldMinX: 396, foldMaxX: 424,
                                     trailingStatusColumn: 0, cornerRadius: corner)
         let open = JRailLayout.place(book)
-        XCTAssertEqual(open.path.startX, 440, accuracy: 0.001)
+        // The band's leading edge (its centre line less half its stroke) is the Duo's 440 (-Nova).
+        XCTAssertEqual(open.path.startX - JRailLayout.bandHalfWidth, 440, accuracy: 0.001)
         XCTAssertEqual(open.path.rightX, 788, accuracy: 0.001)
         XCTAssertGreaterThanOrEqual(open.path.startX, 424)
         XCTAssertGreaterThanOrEqual(open.column.play.minX, 424)

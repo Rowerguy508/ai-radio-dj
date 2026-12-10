@@ -578,17 +578,24 @@ struct FoldedPlayer: View {
     private func openBookJRail(in size: CGSize, fold: FoldAwareness.Division, openDuo: Bool) -> some View {
         let tier = JRailLayout.TypeTier(typeSize)
         let trailing = max(trailingSystemInset, Double(openDuoWindow?.trailingInset ?? 0))
-        let text = JRailLayout.TextReserve(titleLineHeight: Double(jRailTitleLine),
+        // The status row (ON AIR, the DJ line, a caption error) is reserved under the station on
+        // the open book too, as on the closed J, so the capsule never sits on the title (-Nova).
+        var text = JRailLayout.TextReserve(titleLineHeight: Double(jRailTitleLine),
                                            stationLineHeight: Double(jRailStationLine),
                                            titleLines: JRailLayout.titleLineLimit(tier),
-                                           stationLines: JRailLayout.stationLineLimit(tier))
-        let placement = JRailLayout.place(
-            JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
-                              safeTop: 0, safeBottom: 0, safeLeading: 0, safeTrailing: 0,
-                              foldMinX: fold.minX, foldMaxX: fold.maxX,
-                              trailingStatusColumn: trailing, cornerRadius: JRailLayout.displayCornerRadius,
-                              joinsStatusCluster: trailing > 0.5),
-            text: text, contentTopInset: 56)
+                                           stationLines: JRailLayout.stationLineLimit(tier),
+                                           statusHeight: Double(jRailStatusLine))
+        let bookFrame = JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
+                                          safeTop: 0, safeBottom: 0, safeLeading: 0, safeTrailing: 0,
+                                          foldMinX: fold.minX, foldMaxX: fold.maxX,
+                                          trailingStatusColumn: trailing,
+                                          cornerRadius: JRailLayout.displayCornerRadius,
+                                          joinsStatusCluster: trailing > 0.5)
+        if typeSize.isAccessibilitySize {
+            let first = JRailLayout.place(bookFrame, text: text, contentTopInset: 56)
+            text.statusHeight = jRailStatusRowHeight(width: first.status.width, floor: text.statusHeight)
+        }
+        let placement = JRailLayout.place(bookFrame, text: text, contentTopInset: 56)
         let orb = OnAirOrbPresentation.resolve(content: content, isOnAir: dj.state.isOnAir, pose: .openDuoSpread)
         return ZStack(alignment: .topLeading) {
             JRailChrome(placement: placement, title: jRailTitle, station: jRailStation, tier: tier,
@@ -622,16 +629,13 @@ struct FoldedPlayer: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    FoldedOuterDJLine(dj: dj)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    PlaybackErrorBanner(error: snapshot.error, actions: actions)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.leading, CGFloat(JRailLayout.foldClearance))
                 .padding(.top, 8)
                 .padding(.trailing, 8)
                 .frame(width: max(0, size.width - CGFloat(fold.maxX)), alignment: .topLeading)
             }
+            jRailStatus(at: placement.status)
             jRailHeart(at: placement.heart)
             jRailMore(at: placement.more)
         }
@@ -1554,6 +1558,9 @@ extension FoldedPlayer {
             jRailStatus(at: placement.status)
             jRailHeart(at: placement.heart)
             jRailMore(at: placement.more)
+            if continuityProbe {
+                jRailContinuityScroller(over: artBox.width > 1 ? artBox : placement.title)
+            }
         }
         .frame(width: size.width, height: size.height)
         .accessibilityElement(children: .contain)
@@ -1923,6 +1930,24 @@ extension FoldedPlayer {
         }
         .padding(.bottom, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The continuity capture's player scroll on the folded J (probe launches only, #492). The J
+    /// itself does not scroll, so the probe's rows get a scroller over the art's rect with the
+    /// player's anchor binding, as `outerUpperScroll` gave the outer reskin (-Nova).
+    private func jRailContinuityScroller(over box: JRailLayout.Rect) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 0) {
+                continuityRows
+            }
+            .scrollTargetLayout()
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollContentBackground(.hidden)
+        .playerScrollPosition(scrollHandle, scrollerID: "jRail")
+        .modifier(ContinuityScrollerID(enabled: true))
+        .frame(width: CGFloat(max(1, box.width)), height: CGFloat(max(1, box.height)))
+        .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
     }
 
     /// The continuity capture's scroll rows (probe launches only). Shared by compactBody and

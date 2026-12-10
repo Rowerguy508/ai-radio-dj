@@ -330,8 +330,11 @@ final class RailDLayoutTests: XCTestCase {
 
     @MainActor
     func testJRailOpenBookAX3() throws {
+        // The open Duo is a phone: iPad windows at AX sizes keep the stacked Studio, so the
+        // capture forces the phone idiom as the other open-book AX tests do (-Nova).
         let app = try launch("railDLandscapeSpread", container: Self.landscape, orientation: .landscapeLeft,
-                             extra: ["-UIPreferredContentSizeCategoryName", Self.ax3.launch])
+                             extra: ["-UIPreferredContentSizeCategoryName", Self.ax3.launch,
+                                     "-AeroDJForcePhoneIdiom", "YES"])
         let box = try settledContainer(app, size: Self.landscape)
         _ = try assertOpenBookJ(app, box: box, foldMax: Self.foldMaxX, titleMayWrap: true)
         save(app, "j-rail-duo-open-ax3",
