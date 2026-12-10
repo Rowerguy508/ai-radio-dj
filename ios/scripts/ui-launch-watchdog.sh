@@ -134,6 +134,17 @@
 #   DUO_LAUNCH_STALE_JOBS           test-only. The jobs table keeps saying Running
 #                                   after the leader exits, so death is only ps
 #                                   state Z. Unset in production; not in ios.yml.
+#   DUO_LAUNCH_PS_CAP_ALIGN         test-only. Before the shell ps deadline,
+#                                   wait until just before the next whole second
+#                                   so a SECONDS compare fires early. Unset in
+#                                   production; not in ios.yml.
+#   DUO_LAUNCH_PS_CAP_MARK          test-only file prefix. The shell ps cap
+#                                   writes <prefix>.<token>.start and .fired.
+#                                   Unset in production; not in ios.yml.
+#   DUO_LAUNCH_SWAP_CMD             test-only. After a timed-out state ps, start
+#                                   this command as the new leader and leave the
+#                                   backoff memo set. Unset in production; not
+#                                   in ios.yml.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -594,9 +605,21 @@ ps_bounded() {
     if ($st & 127) { $finish->(142, $buf); }
     $finish->($st >> 8, $buf);
   ' "$dir" ps "$@"
+  # Test hook. Capture SECONDS just before it ticks, so ">= 2" is about 1s
+  # of wall time. Production leaves this unset.
+  if [[ -n ${DUO_LAUNCH_PS_CAP_ALIGN:-} ]]; then
+    perl -e 'use Time::HiRes qw(time sleep); my $f = time() - int(time()); sleep(0.92 - $f) if $f < 0.92;'
+  fi
   start=$SECONDS
+  token=$(basename "$dir")
+  if [[ -n ${DUO_LAUNCH_PS_CAP_MARK:-} ]]; then
+    mono_now > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.start"
+  fi
   while [[ ! -s $dir/rc ]]; do
     if (( SECONDS - start >= 2 )); then
+      if [[ -n ${DUO_LAUNCH_PS_CAP_MARK:-} ]]; then
+        mono_now > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.fired"
+      fi
       w=
       if [[ -s $dir/pid ]]; then
         w=$(tr -dc '0-9' < "$dir/pid")

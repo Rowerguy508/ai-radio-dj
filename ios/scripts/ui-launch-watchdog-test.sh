@@ -643,6 +643,43 @@ printf 'CASE ps-helper-block done %ss exit %s\n' "$phb_elapsed" "$phb_code" >&2
 [[ $phb_code -eq 0 ]] || fail "blocked ps helper exited $phb_code, want 0"
 [[ $phb_elapsed -lt 5 ]] || fail "blocked ps helper took ${phb_elapsed}s, cap is 2s"
 
+# SECONDS is a whole-second counter. Captured just before it ticks, ">= 2"
+# is about one second of wall time, not two. The shell cap must be a real 2s.
+printf 'CASE ps-cap-seconds\n' >&2
+rm -f "$tmp/cap".*.start "$tmp/cap".*.fired
+pcs_t0=$SECONDS
+set +e
+pcs=$(perl -e 'alarm 8; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_HELPER_BLOCK=1 \
+  DUO_LAUNCH_PS_CAP_ALIGN=1 \
+  DUO_LAUNCH_PS_CAP_MARK="$tmp/cap" \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+pcs_code=$?
+set -e
+pcs_elapsed=$((SECONDS - pcs_t0))
+pcs_min=
+for fired in "$tmp"/cap.*.fired; do
+  [[ -s $fired ]] || continue
+  base=${fired%.fired}
+  [[ -s ${base}.start ]] || continue
+  d=$(python3 -c 'import sys; print("%.3f" % (float(sys.argv[2])-float(sys.argv[1])))' "$(cat "${base}.start")" "$(cat "$fired")")
+  if [[ -z $pcs_min ]] || python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) < float(sys.argv[2]) else 1)' "$d" "$pcs_min"; then
+    pcs_min=$d
+  fi
+done
+printf 'CASE ps-cap-seconds done %ss watchdog %ss exit %s cap %s\n' "$pcs_elapsed" "$pcs_elapsed" "$pcs_code" "${pcs_min:-missing}" >&2
+[[ -n $pcs_min ]] || fail "shell ps cap did not record a deadline"
+python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) >= 2.0 else 1)' "$pcs_min" \
+  || fail "shell ps cap fired at ${pcs_min}s, want >= 2"
+
 # A timed-out state ps, then a recovery starts a new leader that is already
 # a zombie. The 3s backoff belongs to the old pid. Carrying it over hides
 # the new pid until the backoff ends (about 5s). Death has to show up first.
