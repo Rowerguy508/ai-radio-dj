@@ -452,12 +452,11 @@ final class RailDLayoutTests: XCTestCase {
 
     /// `fold`: the forced band in container points (#507 rest), checked with
     /// `assertNothingInteractiveOnTheFold` below the header row. Nil (flat) skips that check.
-    /// #507 rest (-Nova): the rail's ⋯ panel in book pose at accessibility text. It grows inward
-    /// as its rows wrap; it stops at the content column, after the reported fold (352…416), and
-    /// every row stays a 44 pt target.
+    /// #507 rest (-Nova): ⋯ in book pose at accessibility text, and the system menu it opens.
+    /// Orion (Dec 10 2026): keep the system menu (HIG); ⋯ and its anchor stay off the fold, the
+    /// system-presented menu itself may cross it.
     @MainActor
     func testOpenLandscapeBookPoseMoreMenuAtAccessibilityTextStaysOffTheFold() throws {
-        let foldMax: CGFloat = 416
         let app = try launch("railDLandscapeSpreadReportedFold", container: Self.landscape, orientation: .landscapeLeft,
                              extra: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL",
                                      "-AeroDJForcePhoneIdiom", "YES"])
@@ -466,13 +465,16 @@ final class RailDLayoutTests: XCTestCase {
         XCTAssertTrue(any["jrail.container"].waitForExistence(timeout: 15), "the J\n\(app.debugDescription)")
         let more = app.buttons["folded.more"]
         XCTAssertTrue(more.waitForExistence(timeout: 5), "⋯ missing\n\(app.debugDescription)")
-        XCTAssertGreaterThanOrEqual(more.frame.minX, box.minX + foldMax - 1, "⋯ \(more.frame) crosses the fold")
+        // The reported fold band, as the open book draws it (`folded.fold`): no fixed number.
+        let fold = any["folded.fold"]
+        XCTAssertTrue(fold.waitForExistence(timeout: 5), "fold band missing\n\(app.debugDescription)")
+        let foldFrame = try XCTUnwrap(settledFrame(of: fold, "fold band"))
+        XCTAssertGreaterThanOrEqual(more.frame.minX, foldFrame.maxX, "⋯ \(more.frame) crosses the fold \(foldFrame)")
         more.tap()
         let tune = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Tune station")).firstMatch
         XCTAssertTrue(tune.waitForExistence(timeout: 5), "Tune missing from ⋯\n\(app.debugDescription)")
         if !tune.frame.isEmpty {
-            XCTAssertGreaterThanOrEqual(tune.frame.minX, box.minX + foldMax - 1,
-                                        "Tune \(tune.frame) crosses the fold")
+            // The system menu may cross the fold: the system places it (HIG; Orion, Dec 10 2026).
             assertAtLeastPoints(tune.frame.height, 44, "Tune \(tune.frame)")
         }
         save(app, "rail-d-duo-open-landscape-book-more-ax",
