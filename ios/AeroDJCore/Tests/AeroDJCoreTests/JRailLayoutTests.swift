@@ -342,6 +342,20 @@ final class JRailLayoutTests: XCTestCase {
         XCTAssertTrue(source.contains("unavailableValue"))
     }
 
+    /// HIG (-Nova): a rail control with nothing behind it is dimmed and reads Unavailable, or is not drawn.
+    func testHeartFallbackIsUnavailableAndMoreFallbackIsNotDrawn() throws {
+        let source = try String(contentsOf: foldedSource, encoding: .utf8)
+        let heart = try XCTUnwrap(source.range(of: "private func jRailHeart"))
+        let more = try XCTUnwrap(source.range(of: "private func jRailMore"))
+        let heartBody = String(source[heart.lowerBound..<more.lowerBound])
+        XCTAssertTrue(heartBody.contains(".disabled(true)"), "the fallback heart is not tappable")
+        XCTAssertTrue(heartBody.contains("unavailableValue"), "the fallback heart reads Unavailable")
+        let after = source[more.upperBound...]
+        let end = after.range(of: "private var jRailTitle") ?? after.range(of: "private")!
+        let moreBody = String(after[after.startIndex..<end.lowerBound])
+        XCTAssertFalse(moreBody.contains("\"ellipsis\""), "no dead More glyph when there is no menu")
+    }
+
     func testTheColumnOrderIsShuffleRepeatNextPlayPrevious() {
         let placed = JRailLayout.place(closedDuo)
         XCTAssertEqual(JRailLayout.columnOrder, [.shuffle, .repeatMode, .next, .play, .previous])
@@ -427,6 +441,13 @@ final class JRailLayoutTests: XCTestCase {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/AeroDJCore/Studio/JRailLayout.swift")
+    }
+
+    private var foldedSource: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("AeroDJ/FoldedPlayer.swift")
     }
 
     private var viewSource: URL {

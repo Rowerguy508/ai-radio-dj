@@ -1539,9 +1539,16 @@ extension FoldedPlayer {
             if let songRating, songRating.isAvailable, let track = heroTrack {
                 SongRatingButton(controller: songRating, track: track, ink: FoldedStyle.secondaryInk)
             } else {
-                Image(systemName: "heart")
-                    .foregroundStyle(AeroDJPalette.slabSecondary)
-                    .accessibilityLabel("Favourite")
+                // No rating controller or song yet (-Nova): dimmed and not tappable, like Shuffle.
+                Button(action: {}) {
+                    Image(systemName: "heart")
+                        .foregroundStyle(AeroDJPalette.slabSecondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .disabled(true)
+                .accessibilityLabel("Favourite")
+                .accessibilityValue(JRailLayout.Control.unavailableValue)
             }
         }
         .frame(width: CGFloat(box.width), height: CGFloat(box.height))
@@ -1553,11 +1560,8 @@ extension FoldedPlayer {
             if let moreMenu {
                 FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
                                closedItems: jRailMoreItems)
-            } else {
-                Image(systemName: "ellipsis")
-                    .foregroundStyle(AeroDJPalette.onMediaLight)
-                    .accessibilityLabel("More")
             }
+            // No menu here (-Nova): the screen draws its own More, so the rail shows none.
         }
         .frame(width: CGFloat(box.width), height: CGFloat(box.height))
         .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
