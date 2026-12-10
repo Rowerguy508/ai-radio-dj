@@ -704,8 +704,9 @@ bounded() {
   local seconds=$1
   shift
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    local start nowv pid spins line
+    local start nowv pid spins line wall0
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    wall0=$SECONDS
     case $start in
       ''|*[!0-9]*) start=0 ;;
     esac
@@ -733,7 +734,9 @@ bounded() {
       # No ps in this loop: on the Duo runner that is seconds per call.
       # A child that is still running is killed when the injected clock
       # has moved by the bound, or after 200 yields. The cap stays 200.
-      if (( nowv - start >= seconds || spins >= 200 )); then
+      # 200 yields are not 2s when sleep is scheduled late (iOS run
+      # 48539309923, job 149127185715, CASE ps-state-block-real, 49s).
+      if (( SECONDS - wall0 >= 2 || nowv - start >= seconds || spins >= 200 )); then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         return 142
