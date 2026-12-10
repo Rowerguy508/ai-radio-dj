@@ -359,17 +359,21 @@ wait_kill() {
 # natural copier EOF was "command log was lost".
 ps_state_alive() {
   local st rc
-  # A timed-out state ps did not see the leader die. Repeating it is another
-  # 2s cap on every poll. On the Duo those caps run long enough that
+  # A timed-out state ps did not see the leader die. Repeating it on the
+  # next poll is another 2s cap. On the Duo those caps run long enough that
   # fail-fast loses to the harness alarm (iOS run 48521830405, job
-  # 149066911283: 53s, exit 142, want 124). Remember the timeout.
-  if [[ ${cmd_ps_wedged:-0} -eq 1 ]]; then
+  # 149066911283: 53s, exit 142, want 124). Skip for 3s, then look again.
+  # A permanent skip hides a later zombie: macOS kill -0 stays true, so
+  # death is state Z, and the launch sits until the hang deadline (124).
+  # 3s is inside ps-state-block-alive-alarm (one 2s cap, then fail-fast,
+  # alarm 5) and still short of that hang.
+  if [[ -n ${cmd_ps_retry_at:-} ]] && (( SECONDS < cmd_ps_retry_at )); then
     return 0
   fi
   st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
   rc=$?
   if (( rc > 128 )); then
-    cmd_ps_wedged=1
+    cmd_ps_retry_at=$((SECONDS + 3))
     return 0
   fi
   if (( rc != 0 )); then
