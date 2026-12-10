@@ -83,7 +83,7 @@ final class LiquidGlassTransportTests: XCTestCase {
         } else {
             // The glass circles must not grow the 52 pt / 68 pt targets.
             XCTAssertEqual(play.frame.width, 68, accuracy: 1, "Play/Pause size (\(mode.rawValue))")
-            XCTAssertEqual(skipWidth, 52, accuracy: 1, "Skip size (\(mode.rawValue))")
+            XCTAssertEqual(advance.frame.width, 52, accuracy: 1, "Skip size (\(mode.rawValue))")
         }
         save(app, "glass-\(mode.rawValue)")
     }
