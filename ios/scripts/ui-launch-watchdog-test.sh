@@ -1134,6 +1134,89 @@ if [[ $gccop != *'::error::ui-launch-watchdog: command log was lost'* ]]; then
 fi
 assert_gc_gone "copier-death" "$gc_cop_pid"
 
+# ps -ax never returns (DUO_LAUNCH_PS_BLOCK sleeps 120s). ps_bounded kills
+# that scan at 2s, and stop_lost_logger's alarm-2 reader takes the same
+# 2s, so restoring `if group_has_live` does not reach this alarm: the
+# case also fails if stop calls ps -ax at all. A scan that is waited out
+# (sleep in front of ps_bounded, the a8a294af shape without the cap)
+# still trips the alarm. A grandchild ignores TERM and holds the fifo.
+printf 'CASE wedged-ps-ax-grandchild\n' >&2
+rm -f "$tmp/gc-ax.pid" "$tmp/ps-ax.log"
+mkdir -p "$tmp/axbin"
+cat > "$tmp/axbin/ps" << EOF
+#!/usr/bin/env bash
+if [[ \$* == *ax* ]]; then
+  echo "\$*" >> "$tmp/ps-ax.log"
+fi
+exec "$tmp/bin/ps" "\$@"
+EOF
+chmod +x "$tmp/axbin/ps"
+set +e
+ax_start=$(date +%s)
+ax=$(perl -e 'alarm 10; exec @ARGV' env PATH="$tmp/axbin:$PATH" DUO_LAUNCH_PS_BLOCK=1 \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/gc-writer.sh" "$tmp/gc-ax.pid" write)
+ax_code=$?
+set -e
+ax_elapsed=$(( $(date +%s) - ax_start ))
+printf 'CASE wedged-ps-ax-grandchild done %ss exit %s\n' "$ax_elapsed" "$ax_code" >&2
+gc_ax_pid=$(tr -d ' \n' < "$tmp/gc-ax.pid" 2>/dev/null || true)
+if [[ -s $tmp/ps-ax.log ]]; then
+  reap_gc "$gc_ax_pid"
+  fail "wedged-ps-ax stop called ps -ax: $(tr '\n' ' ' < "$tmp/ps-ax.log")"
+fi
+if [[ $ax_elapsed -ge 8 || $ax_code -eq 142 ]]; then
+  reap_gc "$gc_ax_pid"
+  fail "wedged-ps-ax grandchild hung ${ax_elapsed}s exit $ax_code"
+fi
+if [[ $ax_code -eq 0 ]]; then
+  reap_gc "$gc_ax_pid"
+  fail "wedged-ps-ax grandchild exited 0 after a dead copier"
+fi
+if [[ $ax != *'::error::ui-launch-watchdog: command log was lost'* ]]; then
+  reap_gc "$gc_ax_pid"
+  fail "wedged-ps-ax grandchild printed no ::error::"
+fi
+assert_gc_gone "wedged-ps-ax" "$gc_ax_pid"
+
+# TERM already cleared the group. KILL must be ESRCH, not ::error, and
+# wait_kill must not run. The proof is the line wait_kill prints, not wall
+# time: iOS run 48285078140 logged this case at 8s with exit 0 and no
+# ::error, which is ps_bounded's 2s cap and the monitor poll, not the 3s
+# sleep. Alarm 20 still fails a hang. Exit stays 0.
+printf 'CASE term-clears-group\n' >&2
+tcg_start=$(date +%s)
+set +e
+tcg=$(perl -e 'alarm 20; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=3 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+tcg_code=$?
+set -e
+tcg_elapsed=$(( $(date +%s) - tcg_start ))
+printf 'CASE term-clears-group done %ss exit %s\n' "$tcg_elapsed" "$tcg_code" >&2
+[[ $tcg_code -eq 0 ]] || fail "TERM-cleared group exited $tcg_code, want 0"
+[[ $tcg != *'::error::'* ]] || fail "TERM-cleared group printed ::error::"
+[[ $tcg != *"ui-launch-watchdog: waiting "* ]] \
+  || fail "TERM-cleared group paid wait_kill"
+
 # Fail-fast path: recoveries already used, stuck Launch, grandchild
 # ignores TERM and keeps writing. Expect exit 124 and a dead grandchild.
 rm -f "$tmp/gc-ff.pid"
@@ -1348,5 +1431,122 @@ set -e
   || fail "AFTER_WAIT_PID was honored without the fake clock"
 [[ ! -e $tmp/after-pid-noclock ]] \
   || fail "AFTER_WAIT_PID was honored without the fake clock"
+
+# macOS bash 3.2: kill -0 stays true for an unreaped zombie, and a wedged
+# ps makes cmd_alive stay true, so the parent reap loop never reached wait
+# (Echo on #776, the kill -0 loop). Linux bash reaps in its SIGCHLD handler,
+# so kill -0 already fails and the unfixed loop would not hang here.
+# DUO_LAUNCH_REAP_HOLD is that pair. The command has already exited; without
+# the 2s deadline the loop never continues, and with it wait still returns 0.
+printf 'CASE reap-deadline\n' >&2
+reap_t0=$SECONDS
+set +e
+reap=$(perl -e 'alarm 12; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_REAP_HOLD=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+reap_code=$?
+set -e
+reap_elapsed=$((SECONDS - reap_t0))
+printf 'CASE reap-deadline done %ss exit %s\n' "$reap_elapsed" "$reap_code" >&2
+[[ $reap_code -eq 0 ]] || fail "reap deadline exited $reap_code, want 0"
+[[ $reap_elapsed -lt 8 ]] || fail "reap deadline took ${reap_elapsed}s, want under 8"
+[[ $(skip_count "$reap" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
+  || fail "reap deadline diagnostic missing"
+
+# Same case with every ps taking the 2s cap, and kill -0 staying true
+# after the leader has exited (macOS unreaped zombie). The deadline has
+# to bound the loop: another state or pgid ps after it is a 2s cap, and
+# the monitor repeats that cap while it still looks alive. Duo job
+# 148850286354: 17s, exit 142, alarm 12. The bound and the alarm stay.
+printf 'CASE reap-deadline-slow-ps\n' >&2
+reapslow_t0=$SECONDS
+set +e
+reapslow=$(perl -e 'alarm 12; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_REAP_HOLD=1 DUO_LAUNCH_PS_SLOW=1 DUO_LAUNCH_MAC_ZOMBIE=1 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+reapslow_code=$?
+set -e
+reapslow_elapsed=$((SECONDS - reapslow_t0))
+printf 'CASE reap-deadline-slow-ps done %ss exit %s\n' "$reapslow_elapsed" "$reapslow_code" >&2
+[[ $reapslow_code -eq 0 ]] || fail "slow-ps reap deadline exited $reapslow_code, want 0"
+[[ $reapslow_elapsed -lt 8 ]] || fail "slow-ps reap deadline took ${reapslow_elapsed}s, want under 8"
+[[ $(skip_count "$reapslow" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
+  || fail "slow-ps reap deadline diagnostic missing"
+
+# The deadline must not fire while the leader is still running. Copier dies
+# at 4s, after the 2s bound, during sleep 30. The loop has to keep the
+# kill -0 poll, take the lost-log path, and kill the command (exit > 128).
+# Without the fake_cmd_gone gate the loop breaks at 2s and wait sits out
+# the sleep (or the outer alarm).
+printf 'CASE reap-live-copier\n' >&2
+live_t0=$SECONDS
+set +e
+live=$(perl -e 'alarm 15; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=4 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 30 2>&1)
+live_code=$?
+set -e
+live_elapsed=$((SECONDS - live_t0))
+printf 'CASE reap-live-copier done %ss exit %s\n' "$live_elapsed" "$live_code" >&2
+[[ $live_code -gt 128 && $live_code -ne 142 ]] \
+  || fail "live copier death exited $live_code, want a signal death short of the alarm"
+[[ $live_elapsed -ge 3 && $live_elapsed -lt 12 ]] \
+  || fail "live copier death took ${live_elapsed}s, want the 4s copier kill, not sleep 30"
+[[ $live == *'::error::ui-launch-watchdog: command log was lost'* ]] \
+  || fail "live copier death missed the lost-log path"
+[[ $live != *'2s monotonic deadline'* ]] \
+  || fail "live command hit the reap deadline"
+
+# The hook file is created while the copier is still alive, and the signal
+# is delayed. reap_copier_if_dead must not wait on that live pid: bash 3.2
+# wait blocks, and the step cap is what ends it (iOS run 48432768393,
+# CASE postkill jump=4 never printed done). Alarm 8. A blocking wait dies
+# here (exit 142) before the delayed kill.
+printf 'CASE reap-copier-still-alive\n' >&2
+rca_t0=$SECONDS
+set +e
+rca=$(perl -e 'alarm 8; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" \
+  DUO_LAUNCH_KILL_COPIER_SECONDS=0.2 \
+  DUO_LAUNCH_COPIER_KILL_DELAY=30 \
+  DUO_LAUNCH_HANG_SECONDS=120 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 1 2>&1)
+rca_code=$?
+set -e
+rca_elapsed=$((SECONDS - rca_t0))
+printf 'CASE reap-copier-still-alive done %ss exit %s\n' "$rca_elapsed" "$rca_code" >&2
+[[ $rca_code -ne 142 && $rca_elapsed -lt 8 ]] \
+  || fail "reap wait blocked on a live copier (${rca_elapsed}s exit $rca_code)"
 
 echo "OK: UI launch watchdog script tests"
