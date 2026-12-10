@@ -188,6 +188,11 @@ fi
 #   terminate <udid> <bundle>    — recovery (writes KILLED)
 #   shutdown <udid>              — fail-fast (no-op here)
 echo "$*" >> "$SIM_CALLS"
+# A real sleep, not a clock tick. bounded()'s fake-clock loop counts
+# yields; this holds the child in Running so those yields actually run.
+if [[ -n ${FAKE_SIMCTL_SLEEP:-} && ${FAKE_SIMCTL_SLEEP} != 0 ]]; then
+  sleep "$FAKE_SIMCTL_SLEEP"
+fi
 case $1 in
   terminate)
     if [[ ${FAKE_UNBLOCK:-1} == 1 ]]; then : > "$KILLED"; fi
@@ -546,6 +551,40 @@ printf 'CASE ps-timeout-then-zombie done %ss exit %s\n' "$psz_elapsed" "$psz_cod
   || fail "zombie after a timed-out ps was not seen (exit $psz_code)"
 [[ $psz_elapsed -lt 8 ]] \
   || fail "zombie after a timed-out ps took ${psz_elapsed}s, hang is 30s"
+
+# bounded()'s fake-clock loop stops after 200 yields of sleep 0.01. On a
+# slow runner those yields are not 2s (iOS run 48539309923, job
+# 149127185715, CASE ps-state-block-real, 49s, exit 124). A quarter-second
+# yield makes 200 of them 50s. The loop must still return in 2s of wall
+# time. Recoveries are already used, so this is the shutdown call.
+printf 'CASE ps-yield-wall\n' >&2
+echo 1 > "$tmp/state-yield"
+: > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
+pyw_t0=$SECONDS
+set +e
+pyw=$(perl -e 'alarm 8; exec @ARGV' env PATH="$PATH" MODES=stuck \
+  COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" \
+  FAKE_WAIT="$FAKE_WAIT" \
+  DUO_LAUNCH_HANG_SECONDS=2 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=3 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=0.1 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
+  DUO_LAUNCH_FAKE_CLOCK="$DUO_LAUNCH_FAKE_CLOCK" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK="$DUO_LAUNCH_FAKE_CLOCK_ACK" \
+  DUO_LAUNCH_YIELD_SLEEP=0.25 \
+  FAKE_SIMCTL_SLEEP=30 \
+  "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-yield" -- "$tmp/fake-xcodebuild" -scheme X 2>&1)
+pyw_code=$?
+set -e
+pyw_elapsed=$((SECONDS - pyw_t0))
+printf 'CASE ps-yield-wall done %ss exit %s\n' "$pyw_elapsed" "$pyw_code" >&2
+[[ $pyw_code -eq 124 ]] || fail "yield loop exited $pyw_code, want 124"
+[[ $pyw == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "yield loop: no FAILFAST"
+[[ $pyw_elapsed -lt 6 ]] || fail "yield loop took ${pyw_elapsed}s, cap is 2s of wall time"
 
 # A ps that loses the 2s race is not a dead command. cmd_alive used to
 # treat that alarm as "gone", stop_command_tree sent TERM, and the step

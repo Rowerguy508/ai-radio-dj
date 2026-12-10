@@ -738,7 +738,7 @@ bounded() {
         wait "$pid" 2>/dev/null || true
         return 142
       fi
-      sleep 0.01
+      sleep "${DUO_LAUNCH_YIELD_SLEEP:-0.01}"
     done
     wait "$pid"
     return $?
