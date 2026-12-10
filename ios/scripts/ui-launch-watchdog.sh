@@ -469,6 +469,26 @@ cmd_alive_real() {
   return $?
 }
 
+# 0 only when a finished ps shows a non-zombie state. A timed-out ps is
+# not proof the leader is alive: kill -0 stays true for an unreaped
+# zombie, and that timeout turned a natural copier EOF into "command log
+# was lost" (ps-helper-block exit 1, bash 3.2 under load).
+copier_peer_alive() {
+  local st rc
+  [[ -n $cmd_pid ]] && kill -0 "$cmd_pid" 2>/dev/null || return 1
+  fake_cmd_gone && return 1
+  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
+  rc=$?
+  if (( rc != 0 )); then
+    return 1
+  fi
+  case $st in
+    *Z*) return 1 ;;
+    *[![:space:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Job-table check. ps is not used. "Done" is an exited command, including a
 # macOS zombie that still answers kill -0. Defined before the monitor is
 # forked: a function defined later is not in that subshell. The monitor has
@@ -530,7 +550,7 @@ ps_bounded() {
   # 48539309923, job 149127185715: ps-state-block-alive 61s, exit 142,
   # alarm was 43s). The worker is not a child and does not hold that
   # pipe. This loop kills it at 2s even if it is blocked in waitpid.
-  local dir start w rc
+  local dir start w rc cap_pid
   dir=$(mktemp -d "${TMPDIR:-/tmp}/psb.XXXXXX") || return 127
   : > "$dir/out"
   perl -e '
@@ -639,8 +659,31 @@ ps_bounded() {
   if [[ -n ${DUO_LAUNCH_PS_CAP_MARK:-} ]]; then
     printf '%s\n' "$start" > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.start"
   fi
+  # One perl for this cap, not one per 50ms check. mono_deadline here
+  # forked perl about 40 times per 2s cap (measured 76 starts for two
+  # caps). The shell loop only watches the flag. PS_CAP_DEADLINE is the
+  # marker the test counts. Command substitution waits for this child,
+  # so every return reaps it.
+  perl -e '
+    # PS_CAP_DEADLINE
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    my $end = $now->() + 2;
+    while ($now->() < $end) {
+      my $left = $end - $now->();
+      last if $left <= 0;
+      select(undef, undef, undef, $left > 0.05 ? 0.05 : $left);
+    }
+    open(my $f, ">", $ARGV[0]) or exit 0;
+    print $f "1\n";
+    close $f;
+  ' "$dir/cap_due" >/dev/null 2>&1 &
+  cap_pid=$!
   while [[ ! -s $dir/rc ]]; do
-    if mono_deadline "$start" 2; then
+    if [[ -s $dir/cap_due ]]; then
       if [[ -n ${DUO_LAUNCH_PS_CAP_MARK:-} ]]; then
         mono_now > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.fired"
       fi
@@ -653,11 +696,15 @@ ps_bounded() {
         kill -KILL -- "-$w" 2>/dev/null || true
         kill -KILL "$w" 2>/dev/null || true
       fi
+      kill -KILL "$cap_pid" 2>/dev/null || true
+      wait "$cap_pid" 2>/dev/null || true
       rm -rf "$dir"
       return 142
     fi
     sleep 0.05
   done
+  kill -KILL "$cap_pid" 2>/dev/null || true
+  wait "$cap_pid" 2>/dev/null || true
   cat "$dir/out" 2>/dev/null || true
   rc=$(tr -dc '0-9' < "$dir/rc")
   rm -rf "$dir"
@@ -962,8 +1009,10 @@ monitor() {
         # cmd_alive_real, not cmd_alive. Under the fake clock cmd_alive is
         # kill -0 only, and macOS kill -0 succeeds on an unreaped zombie,
         # so a natural EOF before the reap was "command log was lost".
-        # ps state Z is gone. The monitor cannot see the parent's jobs table.
-        if [[ -e $work/copier_killed ]] || cmd_alive_real; then
+        # ps state Z is gone. A timed-out ps is not a live state: the
+        # monitor cannot see the parent's jobs table, and kill -0 is still
+        # true for that zombie (ps-helper-block exit 1 under load).
+        if [[ -e $work/copier_killed ]] || copier_peer_alive; then
           stop_lost_logger
         else
           stop_command_tree
@@ -1313,7 +1362,7 @@ if [[ $reap_deadline -eq 1 ]]; then
 elif [[ -n $log_pid ]] && ! kill -0 "$log_pid" 2>/dev/null; then
   # Same zombie rule as the monitor. The parent could use the jobs table
   # here; cmd_alive_real (ps state Z) matches the monitor, which cannot.
-  if [[ -e $work/copier_killed ]] || cmd_alive_real; then
+  if [[ -e $work/copier_killed ]] || copier_peer_alive; then
     stop_lost_logger
   else
     stop_command_tree
