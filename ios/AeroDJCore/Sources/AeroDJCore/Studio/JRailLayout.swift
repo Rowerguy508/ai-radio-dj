@@ -33,6 +33,18 @@ public enum JRailLayout {
     public static let edgeInset: Double = 8
     /// The word flow's spacing between wrapped lines (`JRailWordFlow.lineSpacing`).
     public static let textLineSpacing: Double = 2
+    /// The status row's height: the DJ capsule's wrapped lines (at least `minHeight`, the
+    /// 32 pt capsule floor), plus the ON AIR pill and its 8 pt gap when one is drawn above it.
+    /// Dynamic Type grows `lineHeight` and the line count, so the row is never clipped.
+    public static func statusRowHeight(lines: Int, lineHeight: Double, minHeight: Double,
+                                       pillHeight: Double = 0) -> Double {
+        let line = lineHeight.isFinite ? max(0, lineHeight) : 0
+        let floor = minHeight.isFinite ? max(0, minHeight) : 0
+        let text = lines > 0 ? max(floor, Double(lines) * line) : 0
+        let pill = pillHeight.isFinite ? max(0, pillHeight) : 0
+        return text + (pill > 0 ? (text > 0 ? 8 : 0) + pill : 0)
+    }
+
     /// The TEST STATION tag's top under the header: 52 pt (8 pt padding plus the 44 pt
     /// Back row) until the header's station text is taller than that row, as at AX sizes.
     public static func testStationTagTop(headerTextHeight: Double) -> Double {

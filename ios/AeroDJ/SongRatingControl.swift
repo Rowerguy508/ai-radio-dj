@@ -81,6 +81,8 @@ struct SongRatingButton: View {
     var identifier = "nowPlaying.rating"
     /// The first-time "Rate" text. The J's 44 pt heart lane has no room for it.
     var showsFirstTimeLabel = true
+    /// The J's heart reads "Favourite, current: …", so "Rate song" finds only the ⋯ row (#537).
+    var readsAsFavourite = false
     @State private var confirmingClearStation = false
 
     var body: some View {
@@ -116,7 +118,8 @@ struct SongRatingButton: View {
             .contentShape(Rectangle())
         }
         .menuIndicator(.hidden)
-        .accessibilityLabel(SongRatingPresentation.accessibilityLabel(current))
+        .accessibilityLabel(readsAsFavourite ? SongRatingPresentation.favouriteAccessibilityLabel(current)
+                                              : SongRatingPresentation.accessibilityLabel(current))
         .accessibilityIdentifier(identifier)
         .confirmationDialog(SongRatingPresentation.clearStationTitle, isPresented: $confirmingClearStation,
                             titleVisibility: .visible) {

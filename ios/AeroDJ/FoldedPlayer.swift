@@ -1490,15 +1490,26 @@ extension FoldedPlayer {
     private func jRailBody(in size: CGSize, trailingUnsafeWidth: Double,
                            safeTop: Double, safeBottom: Double, safeLeading: Double) -> some View {
         let tier = JRailLayout.TypeTier(typeSize)
-        let text = jRailTextReserve(tier: tier)
+        var text = jRailTextReserve(tier: tier)
         let fold = jRailFold(in: size)
-        let placement = JRailLayout.place(
-            JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
-                              safeTop: safeTop, safeBottom: safeBottom, safeLeading: safeLeading,
-                              safeTrailing: 0, foldMinX: fold?.minX, foldMaxX: fold?.maxX,
-                              trailingStatusColumn: trailingUnsafeWidth,
-                              cornerRadius: JRailLayout.displayCornerRadius),
-            text: text, contentTopInset: 64)
+        let frame = JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
+                                      safeTop: safeTop, safeBottom: safeBottom, safeLeading: safeLeading,
+                                      safeTrailing: 0, foldMinX: fold?.minX, foldMaxX: fold?.maxX,
+                                      trailingStatusColumn: trailingUnsafeWidth,
+                                      cornerRadius: JRailLayout.displayCornerRadius)
+        if typeSize.isAccessibilitySize {
+            // The status row's width does not depend on its height: place once to read it, then
+            // reserve what the wrapped capsule needs, so it is not clipped (AX3, AX5).
+            let first = JRailLayout.place(frame, text: text, contentTopInset: 64)
+            text.statusHeight = jRailStatusRowHeight(width: first.status.width, floor: text.statusHeight)
+            // Reserve the lines the names really wrap to (never more than the view draws), so a wrapped
+            // capsule gets the room a fixed two-line station reserve would take.
+            text.titleLines = jRailWrappedLines(jRailTitle, style: .title2, width: first.title.width,
+                                                cap: text.titleLines ?? 2)
+            text.stationLines = jRailWrappedLines(jRailStation, style: .subheadline, width: first.station.width,
+                                                  cap: text.stationLines ?? 2)
+        }
+        let placement = JRailLayout.place(frame, text: text, contentTopInset: 64)
         let artBox = placement.art
         // Nothing playing and Starting have no song: the placeholder holds the art, title
         // and station slots, as `outerUpper` drew them, so the J draws no second name.
@@ -1526,6 +1537,16 @@ extension FoldedPlayer {
                               side: CGFloat(artBox.width),
                               namespace: artworkNamespace, speechLevel: speechLevel,
                               cornerRadius: CGFloat(FoldedOuterLayout.artRadius))
+                    .position(x: CGFloat(artBox.midX), y: CGFloat(artBox.midY))
+                // The card is hidden from VoiceOver (decorative). The old title block read "title,
+                // artist" as one element; the J keeps that on the art's rect, with no layout change
+                // and no hit area. `jrail.title` and `jrail.station` stay as they are.
+                Color.clear
+                    .frame(width: CGFloat(artBox.width), height: CGFloat(artBox.height))
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(track.title), \(track.artistName)")
+                    .accessibilityIdentifier("jrail.nowPlaying")
                     .position(x: CGFloat(artBox.midX), y: CGFloat(artBox.midY))
             } else if !hasTrack {
                 jRailPlaceholder(placement)
@@ -1563,6 +1584,42 @@ extension FoldedPlayer {
                                        stationLines: JRailLayout.stationLineLimit(tier),
                                        statusHeight: Double(jRailStatusLine),
                                        timeWidth: timeWidth, timeHeight: timeHeight)
+    }
+
+    /// How many lines `text` wraps to in `width` at the current type size, 1 to `cap`. Measured a little
+    /// narrow so the reserve is never one line short.
+    private func jRailWrappedLines(_ text: String, style: UIFont.TextStyle, width: Double, cap: Int) -> Int {
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+        let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: traits)
+        guard width > 1, !text.isEmpty else { return 1 }
+        let box = (text as NSString).boundingRect(
+            with: CGSize(width: max(1, width - 4), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font], context: nil)
+        let lines = Int(ceil(Double(box.height) / Double(font.lineHeight)))
+        return min(max(1, cap), max(1, lines))
+    }
+
+    /// The status row's height at AX sizes: the capsule's headline wrapped in `width` (less its icon
+    /// and padding), and the ON AIR pill above it while the DJ speaks. At least `floor`.
+    private func jRailStatusRowHeight(width: Double, floor: Double) -> Double {
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+        let base = UIFont.preferredFont(forTextStyle: .subheadline, compatibleWith: traits)
+        let font = UIFont.systemFont(ofSize: base.pointSize, weight: .medium)
+        var lines = 0
+        if let headline = dj.headline, !headline.isEmpty, dj.state.onAirLabel == nil {
+            // 12 + 16 padding, 8 spacing and the icon (about 1.3 × the type size), rounded up.
+            let textWidth = max(1, width - 12 - 16 - 8 - ceil(Double(base.pointSize) * 1.3))
+            let box = (headline as NSString).boundingRect(
+                with: CGSize(width: textWidth, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: font], context: nil)
+            lines = max(1, Int(ceil(Double(box.height) / Double(font.lineHeight))))
+        }
+        let pill = FoldedOuterLayout.pinnedPill(for: FoldedOuterLayout.status(of: dj.state)) == nil
+            ? 0.0 : Double(FoldedOuterLayout.statusPillHeight)
+        let measured = JRailLayout.statusRowHeight(lines: lines, lineHeight: Double(ceil(font.lineHeight)),
+                                                   minHeight: 32, pillHeight: pill)
+        return max(floor, measured)
     }
 
     /// The header's "Station" caption plus one line of the name (`FoldedOuterHeader`), at AX
@@ -1633,7 +1690,8 @@ extension FoldedPlayer {
             if let songRating, songRating.isAvailable, let track = heroTrack {
                 // #537 keeps the rating id for the closed ⋯ row, so the heart has its own.
                 SongRatingButton(controller: songRating, track: track, ink: FoldedStyle.secondaryInk,
-                                 identifier: "jrail.heart", showsFirstTimeLabel: false)
+                                 identifier: "jrail.heart", showsFirstTimeLabel: false,
+                                 readsAsFavourite: true)
             } else {
                 // No rating controller or song yet (-Nova): dimmed and not tappable, like Shuffle.
                 Button(action: {}) {
