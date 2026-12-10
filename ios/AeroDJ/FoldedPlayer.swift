@@ -1,5 +1,6 @@
 import AeroDJCore
 import SwiftUI
+import UIKit
 
 // Folded (compact width) Now Playing, redesigned per wireframe 08-folded (owner, 28 Oct).
 // UI only: every value here comes from the snapshot, `DJStatusPresentation` and the
@@ -1489,11 +1490,7 @@ extension FoldedPlayer {
     private func jRailBody(in size: CGSize, trailingUnsafeWidth: Double,
                            safeTop: Double, safeBottom: Double, safeLeading: Double) -> some View {
         let tier = JRailLayout.TypeTier(typeSize)
-        let text = JRailLayout.TextReserve(titleLineHeight: Double(jRailTitleLine),
-                                           stationLineHeight: Double(jRailStationLine),
-                                           titleLines: JRailLayout.titleLineLimit(tier),
-                                           stationLines: JRailLayout.stationLineLimit(tier),
-                                           statusHeight: Double(jRailStatusLine))
+        let text = jRailTextReserve(tier: tier)
         let fold = jRailFold(in: size)
         let placement = JRailLayout.place(
             JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
@@ -1521,7 +1518,7 @@ extension FoldedPlayer {
             if isTestStation && !captureHidesTestStationTag && hasTrack {
                 FoldedTestStationTag()
                     .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
-                    .padding(.top, 52)
+                    .padding(.top, CGFloat(JRailLayout.testStationTagTop(headerTextHeight: jRailHeaderTextHeight)))
             }
             if let track = heroTrack, artBox.width > 1 {
                 FoldedArtCard(track: track, station: station,
@@ -1540,6 +1537,43 @@ extension FoldedPlayer {
         .frame(width: size.width, height: size.height)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("folded.outer")
+    }
+
+    /// The compact J's text reserve. Standard sizes keep the scaled metrics. AX sizes use the
+    /// fonts' own line heights and the time labels' measured width, so wrapped lines and
+    /// "1:12" get the room they draw in (closed-ax5: title over station, times cut to "…").
+    private func jRailTextReserve(tier: JRailLayout.TypeTier) -> JRailLayout.TextReserve {
+        var title = Double(jRailTitleLine)
+        var station = Double(jRailStationLine)
+        var timeWidth = 52.0
+        var timeHeight = 16.0
+        if typeSize.isAccessibilitySize {
+            let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+            title = max(title, Double(UIFont.preferredFont(forTextStyle: .title2, compatibleWith: traits).lineHeight))
+            station = max(station, Double(UIFont.preferredFont(forTextStyle: .subheadline,
+                                                               compatibleWith: traits).lineHeight))
+            let caption = UIFont.preferredFont(forTextStyle: .caption1, compatibleWith: traits)
+            let digits = UIFont.monospacedDigitSystemFont(ofSize: caption.pointSize, weight: .regular)
+            let measured = ("88:88" as NSString).size(withAttributes: [.font: digits])
+            timeWidth = max(timeWidth, Double(ceil(measured.width)) + 4)
+            timeHeight = max(timeHeight, Double(ceil(digits.lineHeight)))
+        }
+        return JRailLayout.TextReserve(titleLineHeight: title, stationLineHeight: station,
+                                       titleLines: JRailLayout.titleLineLimit(tier),
+                                       stationLines: JRailLayout.stationLineLimit(tier),
+                                       statusHeight: Double(jRailStatusLine),
+                                       timeWidth: timeWidth, timeHeight: timeHeight)
+    }
+
+    /// The header's "Station" caption plus one line of the name (`FoldedOuterHeader`), at AX
+    /// sizes only. 0 keeps the TEST STATION tag at 52 pt.
+    private var jRailHeaderTextHeight: Double {
+        guard typeSize.isAccessibilitySize else { return 0 }
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+        let caption = UIFont.preferredFont(forTextStyle: .caption2, compatibleWith: traits).lineHeight
+        let nameSize = UIFontMetrics(forTextStyle: .headline).scaledValue(for: 17, compatibleWith: traits)
+        let name = UIFont.systemFont(ofSize: nameSize, weight: .heavy).lineHeight
+        return Double(caption + 3 + name)
     }
 
     /// The DJ line, or ON AIR while the DJ speaks (`FoldedOuterDJLine` draws nothing then),
@@ -1597,7 +1631,9 @@ extension FoldedPlayer {
     private func jRailHeart(at box: JRailLayout.Rect) -> some View {
         Group {
             if let songRating, songRating.isAvailable, let track = heroTrack {
-                SongRatingButton(controller: songRating, track: track, ink: FoldedStyle.secondaryInk)
+                // #537 keeps the rating id for the closed ⋯ row, so the heart has its own.
+                SongRatingButton(controller: songRating, track: track, ink: FoldedStyle.secondaryInk,
+                                 identifier: "jrail.heart", showsFirstTimeLabel: false)
             } else {
                 // No rating controller or song yet (-Nova): dimmed and not tappable, like Shuffle.
                 Button(action: {}) {
@@ -1609,6 +1645,7 @@ extension FoldedPlayer {
                 .disabled(true)
                 .accessibilityLabel("Favourite")
                 .accessibilityValue(JRailLayout.Control.unavailableValue)
+                .accessibilityIdentifier("jrail.heart")
             }
         }
         .frame(width: CGFloat(box.width), height: CGFloat(box.height))

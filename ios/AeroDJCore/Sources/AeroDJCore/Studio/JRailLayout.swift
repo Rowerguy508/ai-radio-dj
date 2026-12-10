@@ -31,6 +31,15 @@ public enum JRailLayout {
     public static let scrubStep: Double = 15
     /// Inset from a screen edge when the safe area does not already provide it.
     public static let edgeInset: Double = 8
+    /// The word flow's spacing between wrapped lines (`JRailWordFlow.lineSpacing`).
+    public static let textLineSpacing: Double = 2
+    /// The TEST STATION tag's top under the header: 52 pt (8 pt padding plus the 44 pt
+    /// Back row) until the header's station text is taller than that row, as at AX sizes.
+    public static func testStationTagTop(headerTextHeight: Double) -> Double {
+        let text = headerTextHeight.isFinite ? max(0, headerTextHeight) : 0
+        let row = controlSide
+        return text > row ? 8 + text + 4 : 8 + row
+    }
     /// Extra gap between a target and the home indicator, on top of the bottom safe area.
     public static let homeClearance: Double = 8
 
@@ -165,14 +174,20 @@ public enum JRailLayout {
         public var stationLines: Int?
         /// The DJ line / ON AIR row under the station (-Nova). 0 reserves nothing.
         public var statusHeight: Double
+        /// Each time label's box. Dynamic Type grows them at AX sizes so "1:12" fits.
+        public var timeWidth: Double
+        public var timeHeight: Double
 
         public init(titleLineHeight: Double, stationLineHeight: Double,
-                    titleLines: Int?, stationLines: Int?, statusHeight: Double = 0) {
+                    titleLines: Int?, stationLines: Int?, statusHeight: Double = 0,
+                    timeWidth: Double = 52, timeHeight: Double = 16) {
             self.titleLineHeight = titleLineHeight
             self.stationLineHeight = stationLineHeight
             self.titleLines = titleLines
             self.stationLines = stationLines
             self.statusHeight = statusHeight
+            self.timeWidth = timeWidth
+            self.timeHeight = timeHeight
         }
 
         public static let standard = TextReserve(titleLineHeight: 22, stationLineHeight: 15,
@@ -447,10 +462,11 @@ public enum JRailLayout {
         let contentMinX = max(edgeInset, safeLeading, foldMax.map { $0 + foldClearance } ?? 0)
         let contentMaxX = max(contentMinX, rail.minX - controlClearance)
         let contentWidth = max(0, contentMaxX - contentMinX)
-        let timeHeight = 16.0
+        let timeHeight = max(1, finite(text.timeHeight))
+        let timeWidth = max(1, finite(text.timeWidth))
         let timeY = bottomY - controlSide / 2 - 4 - timeHeight
-        let elapsed = Rect(x: startX, y: timeY, width: min(52, max(0, contentWidth)), height: timeHeight)
-        var duration = Rect(x: 0, y: timeY, width: min(52, max(0, contentWidth)), height: timeHeight)
+        let elapsed = Rect(x: startX, y: timeY, width: min(timeWidth, max(0, contentWidth)), height: timeHeight)
+        var duration = Rect(x: 0, y: timeY, width: min(timeWidth, max(0, contentWidth)), height: timeHeight)
         duration.x = max(contentMinX, cornerX - durationLead - duration.width)
         if duration.minX < elapsed.maxX + 4 {
             duration.x = elapsed.maxX + 4
@@ -532,7 +548,10 @@ public enum JRailLayout {
             artSide = 0
         } else {
             // The gap under the art counts too, or the heart row rides up into the station.
-            artSide = min(width, max(0, room - textChrome - gap))
+            // The heart's lane beside the art (#537: not in the title row) comes off the width.
+            let fitted = min(max(0, width - row - gap), max(0, room - textChrome - gap))
+            // A sliver of art (AX5 on the closed Duo) is dropped so the text gets the room.
+            artSide = fitted >= row ? fitted : 0
         }
         let art = Rect(x: minX, y: top, width: artSide, height: artSide)
         var cursor = top + artSide + (artSide > 0 ? gap : 0)
@@ -543,8 +562,17 @@ public enum JRailLayout {
         let status = Rect(x: minX, y: cursor, width: width,
                           height: statusHeight > 0 ? min(statusHeight, max(0, bottom - row - gap - cursor)) : 0)
         cursor = min((statusHeight > 0 ? status.maxY : station.maxY) + gap, max(top, bottom - row))
-        let heart = Rect(x: minX, y: cursor, width: min(controlSide, width), height: controlSide)
-        let moreX = min(minX + controlSide + gap, max(minX, maxX - controlSide))
+        let besideArt = artSide >= row
+        let heart: Rect
+        let moreX: Double
+        if besideArt {
+            // Bottom-aligned with the art, in the lane between the art and the column.
+            heart = Rect(x: art.maxX + gap, y: art.maxY - row, width: controlSide, height: controlSide)
+            moreX = minX
+        } else {
+            heart = Rect(x: minX, y: cursor, width: min(controlSide, width), height: controlSide)
+            moreX = min(minX + controlSide + gap, max(minX, maxX - controlSide))
+        }
         let more = Rect(x: moreX, y: cursor, width: min(controlSide, width), height: controlSide)
         return ContentBlock(art: art, title: title, station: station, status: status, heart: heart, more: more)
     }
@@ -553,8 +581,8 @@ public enum JRailLayout {
     /// frame; the view wraps inside it and does not grow into the rail.
     private static func cappedHeight(lines: Int?, lineHeight: Double) -> Double {
         let line = max(1, finite(lineHeight))
-        let count = Double(lines ?? 2)
-        return max(line, max(1, count) * line)
+        let count = max(1, Double(lines ?? 2))
+        return max(line, count * line + (count - 1) * textLineSpacing)
     }
 
     /// Whitespace-separated words. A truncation never ends inside one of these.

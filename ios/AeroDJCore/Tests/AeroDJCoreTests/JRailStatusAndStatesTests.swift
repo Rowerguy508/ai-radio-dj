@@ -15,7 +15,7 @@ final class JRailStatusAndStatesTests: XCTestCase {
                 let row = placed.status
                 XCTAssertEqual(row.height, reserve.statusHeight, accuracy: 0.001, "\(frame.width)")
                 XCTAssertGreaterThanOrEqual(row.minY, placed.station.maxY, "status under the station")
-                XCTAssertGreaterThanOrEqual(placed.heart.minY, row.maxY, "heart row under the status")
+                XCTAssertFalse(placed.heart.intersects(row), "the heart meets the status")
                 XCTAssertGreaterThanOrEqual(placed.more.minY, row.maxY, "More under the status")
                 XCTAssertEqual(row.minX, placed.title.minX, accuracy: 0.001, "status is leading-aligned")
                 XCTAssertLessThanOrEqual(row.maxX, placed.play.minX, "status stays leading of the column")
@@ -37,7 +37,7 @@ final class JRailStatusAndStatesTests: XCTestCase {
         XCTAssertEqual(plain, .standard)
         let placed = JRailLayout.place(phone)
         XCTAssertEqual(placed.status.height, 0)
-        XCTAssertEqual(placed.heart.minY, placed.station.maxY + JRailLayout.controlClearance, accuracy: 0.001)
+        XCTAssertEqual(placed.more.minY, placed.station.maxY + JRailLayout.controlClearance, accuracy: 0.001)
     }
 
     /// The compact J body keeps the closed player's states and status (`foldedOuterBody`).
