@@ -227,6 +227,11 @@ fi
 
 work=$(mktemp -d)
 wlog="$work/output.log"
+# Test hook. The ps wrapper reads the new leader's pid from this file.
+if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} ]]; then
+  DUO_LAUNCH_RELAUNCH_PID_FILE=$work/relaunched_pid
+  export DUO_LAUNCH_RELAUNCH_PID_FILE
+fi
 : > "$wlog"
 monitor_pid=
 cmd_pid=
@@ -358,7 +363,13 @@ wait_kill() {
 # is kill -0 only, and macOS kill -0 succeeds on an unreaped zombie, so a
 # natural copier EOF was "command log was lost".
 ps_state_alive() {
-  local st rc
+  local st rc np
+  if [[ -n ${DUO_LAUNCH_RELAUNCH_PID_FILE:-} && -s ${DUO_LAUNCH_RELAUNCH_PID_FILE} ]]; then
+    np=$(tr -dc '0-9' < "$DUO_LAUNCH_RELAUNCH_PID_FILE")
+    if [[ -n $np && $np != "$cmd_pid" ]]; then
+      cmd_pid=$np
+    fi
+  fi
   # A timed-out state ps did not see the leader die. Repeating it on the
   # next poll is another 2s cap. On the Duo those caps run long enough that
   # fail-fast loses to the harness alarm (iOS run 48521830405, job
@@ -373,7 +384,11 @@ ps_state_alive() {
   st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
   rc=$?
   if (( rc > 128 )); then
+    if [[ -n ${work:-} ]]; then
+      : > "$work/ps_timed_out"
+    fi
     cmd_ps_retry_at=$((SECONDS + 3))
+    cmd_ps_retry_for=$cmd_pid
     return 0
   fi
   if (( rc != 0 )); then
@@ -1170,6 +1185,13 @@ reap_spins=0
 reap_deadline=0
 reap_start=$(mono_now)
 while true; do
+  # Test hook. A recovery starts a new leader. The ps timeout memo is for
+  # the pid that timed out; the parent records the new pid here.
+  if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} && -f ${work}/ps_timed_out && ! -s ${work}/relaunched_pid ]]; then
+    perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$DUO_LAUNCH_RELAUNCH_CMD" >/dev/null 2>&1 &
+    echo $! > "$work/relaunched_pid"
+    cmd_pid=$(tr -dc '0-9' < "$work/relaunched_pid")
+  fi
   # Copier death is a kill -0. cmd_alive is a ps. Check the copier first so
   # a wedged ps cannot sit in front of the lost-copier path (and in front of
   # fake_clock_hook) for the whole ps. Nightly 48142643560: that order plus

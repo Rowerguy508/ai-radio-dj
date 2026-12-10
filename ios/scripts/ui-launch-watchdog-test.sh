@@ -28,6 +28,7 @@ fail() {
   dump_captured inf "${inf:-}"
   dump_captured c65 "${c65:-}"
   dump_captured psz "${psz:-}"
+  dump_captured prb "${prb:-}"
   dump_captured gccop "${gccop:-}"
   dump_captured gcff "${gcff:-}"
   dump_captured nest "${nest:-}"
@@ -130,6 +131,22 @@ if [[ -n \${DUO_LAUNCH_PS_ZOMBIE_AFTER:-} ]] && [[ \$* == *state* && \$* != *ax*
   fi
   echo Z
   exit 0
+fi
+# First state ps blocks. After a relaunch, state ps of that new pid is Z
+# and every other state ps still blocks. A backoff kept from the old pid
+# never asks.
+if [[ -n \${DUO_LAUNCH_PS_RELAUNCH_Z:-} ]] && [[ \$* == *state* && \$* != *ax* ]]; then
+  target=
+  for a in "\$@"; do target=\$a; done
+  want=
+  if [[ -n \${DUO_LAUNCH_RELAUNCH_PID_FILE:-} && -s \${DUO_LAUNCH_RELAUNCH_PID_FILE} ]]; then
+    want=\$(tr -dc '0-9' < "\$DUO_LAUNCH_RELAUNCH_PID_FILE")
+  fi
+  if [[ -n \$want && \$target == "\$want" ]]; then
+    echo Z
+    exit 0
+  fi
+  sleep 120
 fi
 if [[ -n \${DUO_LAUNCH_PS_STATE_BLOCK:-} ]] && [[ \$* == *state* && \$* != *ax* ]]; then
   sleep 120
@@ -613,6 +630,39 @@ phb_elapsed=$((SECONDS - phb_t0))
 printf 'CASE ps-helper-block done %ss exit %s\n' "$phb_elapsed" "$phb_code" >&2
 [[ $phb_code -eq 0 ]] || fail "blocked ps helper exited $phb_code, want 0"
 [[ $phb_elapsed -lt 5 ]] || fail "blocked ps helper took ${phb_elapsed}s, cap is 2s"
+
+# A timed-out state ps, then a recovery starts a new leader that is already
+# a zombie. The 3s backoff belongs to the old pid. Carrying it over hides
+# the new pid until the backoff ends (about 5s). Death has to show up first.
+printf 'CASE ps-relaunch-backoff\n' >&2
+cat > "$tmp/ps-relaunch-cmd.sh" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$tmp/ps-relaunch-cmd.sh"
+prb_t0=$SECONDS
+set +e
+prb=$(perl -e 'alarm 8; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+  PATH="$PATH" DUO_LAUNCH_PS_RELAUNCH_Z=1 \
+  DUO_LAUNCH_RELAUNCH_CMD="$tmp/ps-relaunch-cmd.sh" \
+  DUO_LAUNCH_STALE_JOBS=1 \
+  DUO_LAUNCH_HANG_SECONDS=30 \
+  DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
+  DUO_LAUNCH_MAX_RECOVERIES=1 \
+  DUO_LAUNCH_POLL_SECONDS=0.2 \
+  DUO_LAUNCH_DIAG_SECONDS=20 \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
+  DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 30 2>&1)
+prb_code=$?
+set -e
+prb_elapsed=$((SECONDS - prb_t0))
+printf 'CASE ps-relaunch-backoff done %ss exit %s\n' "$prb_elapsed" "$prb_code" >&2
+[[ $prb_code -ne 142 && $prb_code -ne 124 ]] \
+  || fail "relaunch after a timed-out ps was not seen (exit $prb_code)"
+[[ $prb_elapsed -lt 4 ]] \
+  || fail "relaunch after a timed-out ps took ${prb_elapsed}s, backoff is 3s"
 
 # A ps that loses the 2s race is not a dead command. cmd_alive used to
 # treat that alarm as "gone", stop_command_tree sent TERM, and the step
