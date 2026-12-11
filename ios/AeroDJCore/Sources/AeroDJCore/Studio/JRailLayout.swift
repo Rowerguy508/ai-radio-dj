@@ -36,13 +36,50 @@ public enum JRailLayout {
     /// The status row's height: the DJ capsule's wrapped lines (at least `minHeight`, the
     /// 32 pt capsule floor), plus the ON AIR pill and its 8 pt gap when one is drawn above it.
     /// Dynamic Type grows `lineHeight` and the line count, so the row is never clipped.
+    ///
+    /// `verticalPadding` is the capsule's own padding above and below its text (AX sizes, where
+    /// the capsule grows to its text, -Nova). Zero keeps the old standard-size numbers.
     public static func statusRowHeight(lines: Int, lineHeight: Double, minHeight: Double,
-                                       pillHeight: Double = 0) -> Double {
+                                       pillHeight: Double = 0, verticalPadding: Double = 0) -> Double {
         let line = lineHeight.isFinite ? max(0, lineHeight) : 0
         let floor = minHeight.isFinite ? max(0, minHeight) : 0
-        let text = lines > 0 ? max(floor, Double(lines) * line) : 0
+        let padding = verticalPadding.isFinite ? max(0, verticalPadding) : 0
+        let text = lines > 0 ? max(floor, Double(lines) * line + padding) : 0
         let pill = pillHeight.isFinite ? max(0, pillHeight) : 0
         return text + (pill > 0 ? (text > 0 ? 8 : 0) + pill : 0)
+    }
+
+    /// The AX status capsule's padding above and below its text, and its corner radius. A tall,
+    /// wrapped capsule uses a rounded rectangle of this radius (a 32 pt capsule's own radius).
+    public static let statusCapsulePadding: Double = 6
+    public static let statusCapsuleRadius: Double = 16
+
+    /// How many text lines a status capsule of `height` can hold once `pillHeight` (plus its 8 pt
+    /// gap) and its vertical padding are taken off. At least one, so the text is shortened with an
+    /// ellipsis rather than drawn past the capsule when the row had less room than it wanted.
+    public static func statusLineLimit(rowHeight: Double, lineHeight: Double, verticalPadding: Double,
+                                       pillHeight: Double = 0) -> Int {
+        guard rowHeight.isFinite, lineHeight.isFinite, lineHeight > 0 else { return 1 }
+        let pill = pillHeight.isFinite && pillHeight > 0 ? pillHeight + 8 : 0
+        let padding = verticalPadding.isFinite ? max(0, verticalPadding) : 0
+        let room = rowHeight - pill - padding
+        return max(1, Int((room / lineHeight).rounded(.down)))
+    }
+
+    /// The width beside the art that holds the open book's heart: the 44 pt target and its gap.
+    public static var bookHeartLane: Double { controlSide + controlClearance }
+
+    /// The open book's art on the leading page, with the heart beside it (as on the closed J). The
+    /// same clamp as `RailDLayout.spreadArtSide`, less the heart's lane, and never so wide that
+    /// the lane would not fit the page (-Nova). Inputs are the page width and the window height.
+    public static func bookArtSide(leftWidth: Double, containerHeight: Double,
+                                   minSide: Double, maxSide: Double) -> Double {
+        let lane = bookHeartLane
+        let byWidth = max(0, finite(leftWidth) - RailDLayout.spreadArtHorizontalInset * 2 - lane)
+        let side = RailDLayout.spreadArtSide(leftWidth: finite(leftWidth) - lane,
+                                             containerHeight: finite(containerHeight),
+                                             minSide: finite(minSide), maxSide: finite(maxSide))
+        return min(side, byWidth)
     }
 
     /// The TEST STATION tag's top under the header: 52 pt (8 pt padding plus the 44 pt

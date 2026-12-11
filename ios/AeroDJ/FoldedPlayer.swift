@@ -580,11 +580,9 @@ struct FoldedPlayer: View {
         let trailing = max(trailingSystemInset, Double(openDuoWindow?.trailingInset ?? 0))
         // The status row (ON AIR, the DJ line, a caption error) is reserved under the station on
         // the open book too, as on the closed J, so the capsule never sits on the title (-Nova).
-        var text = JRailLayout.TextReserve(titleLineHeight: Double(jRailTitleLine),
-                                           stationLineHeight: Double(jRailStationLine),
-                                           titleLines: JRailLayout.titleLineLimit(tier),
-                                           stationLines: JRailLayout.stationLineLimit(tier),
-                                           statusHeight: Double(jRailStatusLine))
+        // The same reserve as the closed J: at AX sizes the fonts' own line heights and the time
+        // labels' measured width and height ("1:12" was cut to "1:…" in a fixed 52 x 16 box).
+        var text = jRailTextReserve(tier: tier)
         let bookFrame = JRailLayout.Frame(width: Double(size.width), height: Double(size.height),
                                           safeTop: 0, safeBottom: 0, safeLeading: 0, safeTrailing: 0,
                                           foldMinX: fold.minX, foldMaxX: fold.maxX,
@@ -608,7 +606,7 @@ struct FoldedPlayer: View {
                 Group {
                     if let track = heroTrack {
                         spreadArtColumn(track: track, leftWidth: fold.minX, height: size.height,
-                                        isOnAir: orb.card == .talking)
+                                        isOnAir: orb.card == .talking, heartBesideArt: true)
                     }
                 }
                 .frame(width: CGFloat(fold.minX), height: size.height, alignment: .topLeading)
@@ -636,7 +634,11 @@ struct FoldedPlayer: View {
                 .frame(width: max(0, size.width - CGFloat(fold.maxX)), alignment: .topLeading)
             }
             jRailStatus(at: placement.status)
-            jRailHeart(at: placement.heart)
+            // With a song the heart sits beside the art on the leading page (`spreadArtColumn`), as on
+            // the closed J. Without one there is no art, so the dimmed heart keeps its row (-Nova).
+            if heroTrack == nil {
+                jRailHeart(at: placement.heart)
+            }
             jRailMore(at: placement.more)
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -730,17 +732,34 @@ struct FoldedPlayer: View {
     /// L1: the station header, then the art centred in the leading half. No control here.
     /// #434: `isOnAir` swaps the art for the orb in the same frame, as on iPhone.
     private func spreadArtColumn(track: TrackInfo, leftWidth: Double, height: CGFloat,
-                                 isOnAir: Bool) -> some View {
-        let side = CGFloat(RailDLayout.spreadArtSide(leftWidth: leftWidth, containerHeight: Double(height),
-                                                     minSide: Double(FoldedStyle.artMinSide),
-                                                     maxSide: Double(FoldedStyle.artMaxSide)))
+                                 isOnAir: Bool, heartBesideArt: Bool = false) -> some View {
+        // The open-book J puts the heart's 44 pt lane beside the art (`JRailLayout.bookArtSide`);
+        // every other spread keeps the art as wide as the page allows.
+        let side = CGFloat(heartBesideArt
+            ? JRailLayout.bookArtSide(leftWidth: leftWidth, containerHeight: Double(height),
+                                      minSide: Double(FoldedStyle.artMinSide),
+                                      maxSide: Double(FoldedStyle.artMaxSide))
+            : RailDLayout.spreadArtSide(leftWidth: leftWidth, containerHeight: Double(height),
+                                        minSide: Double(FoldedStyle.artMinSide),
+                                        maxSide: Double(FoldedStyle.artMaxSide)))
         return VStack(spacing: 0) {
             RailDStationHeader(name: heading.header.name)
             Spacer(minLength: CGFloat(RailDLayout.spreadArtVerticalInset))
-            FoldedArtCard(track: track, station: station, isOnAir: isOnAir,
-                          side: side, namespace: artworkNamespace, speechLevel: speechLevel)
+            if heartBesideArt {
+                HStack(alignment: .bottom, spacing: CGFloat(JRailLayout.controlClearance)) {
+                    FoldedArtCard(track: track, station: station, isOnAir: isOnAir,
+                                  side: side, namespace: artworkNamespace, speechLevel: speechLevel)
+                        .playerScrollAnchor(DisplayContinuity.artAnchor)
+                    jRailHeartControl()
+                        .frame(width: CGFloat(JRailLayout.controlSide), height: CGFloat(JRailLayout.controlSide))
+                }
                 .frame(maxWidth: .infinity)
-                .playerScrollAnchor(DisplayContinuity.artAnchor)
+            } else {
+                FoldedArtCard(track: track, station: station, isOnAir: isOnAir,
+                              side: side, namespace: artworkNamespace, speechLevel: speechLevel)
+                    .frame(maxWidth: .infinity)
+                    .playerScrollAnchor(DisplayContinuity.artAnchor)
+            }
             Spacer(minLength: CGFloat(RailDLayout.spreadArtVerticalInset))
         }
         .frame(minHeight: height)
@@ -1614,8 +1633,9 @@ extension FoldedPlayer {
         let font = UIFont.systemFont(ofSize: base.pointSize, weight: .medium)
         var lines = 0
         if let headline = dj.headline, !headline.isEmpty, dj.state.onAirLabel == nil {
-            // 12 + 16 padding, 8 spacing and the icon (about 1.3 × the type size), rounded up.
-            let textWidth = max(1, width - 12 - 16 - 8 - ceil(Double(base.pointSize) * 1.3))
+            // 12 + 16 padding, 8 spacing and the icon (about 1.3 × the type size), rounded up, and a
+            // few points off so a word that only just fits is counted on the next line, never short.
+            let textWidth = max(1, width - 12 - 16 - 8 - ceil(Double(base.pointSize) * 1.3) - 8)
             let box = (headline as NSString).boundingRect(
                 with: CGSize(width: textWidth, height: .greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
@@ -1624,9 +1644,18 @@ extension FoldedPlayer {
         }
         let pill = FoldedOuterLayout.pinnedPill(for: FoldedOuterLayout.status(of: dj.state)) == nil
             ? 0.0 : Double(FoldedOuterLayout.statusPillHeight)
+        // The capsule's own vertical padding (`StatusCapsuleFit`) is part of what it needs.
         let measured = JRailLayout.statusRowHeight(lines: lines, lineHeight: Double(ceil(font.lineHeight)),
-                                                   minHeight: 32, pillHeight: pill)
+                                                   minHeight: 32, pillHeight: pill,
+                                                   verticalPadding: JRailLayout.statusCapsulePadding)
         return max(floor, measured)
+    }
+
+    /// The capsule headline's font at the current type size (`FoldedStatusCapsule`: subheadline, medium).
+    private var jRailStatusFont: UIFont {
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+        let base = UIFont.preferredFont(forTextStyle: .subheadline, compatibleWith: traits)
+        return UIFont.systemFont(ofSize: base.pointSize, weight: .medium)
     }
 
     /// The header's "Station" caption plus one line of the name (`FoldedOuterHeader`), at AX
@@ -1644,11 +1673,22 @@ extension FoldedPlayer {
     /// and the playback caption or banner, in the status row: leading, clear of the column.
     private func jRailStatus(at box: JRailLayout.Rect) -> some View {
         let pill = FoldedOuterLayout.pinnedPill(for: FoldedOuterLayout.status(of: dj.state))
+        // At AX sizes the capsule grows to its text, within the row the layout reserved: the line
+        // count comes from that row's measured height, so nothing is cut at the top or the bottom
+        // (a longer line ends in an ellipsis instead). Standard sizes keep the 32 pt capsule.
+        var fit: StatusCapsuleFit?
+        if typeSize.isAccessibilitySize {
+            let font = jRailStatusFont
+            fit = StatusCapsuleFit(maxLines: JRailLayout.statusLineLimit(
+                rowHeight: box.height, lineHeight: Double(ceil(font.lineHeight)),
+                verticalPadding: JRailLayout.statusCapsulePadding,
+                pillHeight: pill == nil ? 0 : Double(FoldedOuterLayout.statusPillHeight)))
+        }
         return VStack(alignment: .leading, spacing: 8) {
             if let pill {
                 FoldedOuterStatusPill(status: pill)
             }
-            FoldedOuterDJLine(dj: dj)
+            FoldedOuterDJLine(dj: dj, fit: fit)
             PlaybackErrorBanner(error: snapshot.error, actions: actions)
         }
         .frame(width: CGFloat(max(0, box.width)), height: CGFloat(max(0, box.height)), alignment: .topLeading)
@@ -1693,6 +1733,15 @@ extension FoldedPlayer {
     }
 
     private func jRailHeart(at box: JRailLayout.Rect) -> some View {
+        jRailHeartControl()
+            .frame(width: CGFloat(box.width), height: CGFloat(box.height))
+            .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
+    }
+
+    /// The heart itself: `jrail.heart`, "Favourite, current: …", or the dimmed placeholder. Sized and
+    /// placed by the caller (the closed J's lane, the open book's page).
+    @ViewBuilder
+    private func jRailHeartControl() -> some View {
         Group {
             if let songRating, songRating.isAvailable, let track = heroTrack {
                 // #537 keeps the rating id for the closed ⋯ row, so the heart has its own.
@@ -1713,8 +1762,6 @@ extension FoldedPlayer {
                 .accessibilityIdentifier("jrail.heart")
             }
         }
-        .frame(width: CGFloat(box.width), height: CGFloat(box.height))
-        .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
     }
 
     private func jRailMore(at box: JRailLayout.Rect) -> some View {
@@ -1938,8 +1985,12 @@ extension FoldedPlayer {
     private func jRailContinuityScroller(over box: JRailLayout.Rect) -> some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 0) {
+                // Invisible: the scroller sits over the art, so the rows must not draw on it. The text
+                // is clear, not removed or hidden, so `continuity.row.N` still exists, scrolls and is
+                // hittable for the continuity test (-Nova).
                 continuityRows
             }
+            .foregroundStyle(Color.clear)
             .scrollTargetLayout()
         }
         .scrollBounceBehavior(.basedOnSize)
@@ -2200,14 +2251,23 @@ private struct FoldedOuterTitleRow: View {
 /// Speaking draws nothing here: the status pill carries ON AIR and its timer.
 private struct FoldedOuterDJLine: View {
     let dj: DJStatusPresentation
+    /// The J's status row at AX sizes (nil elsewhere): the capsule grows to its text.
+    var fit: StatusCapsuleFit?
 
     var body: some View {
         if case .speaking = dj.state {
             EmptyView()
         } else {
-            FoldedDJStatus(dj: dj)
+            FoldedDJStatus(dj: dj, fit: fit)
         }
     }
+}
+
+/// How the J's status capsule fits its row at AX sizes (-Nova): its headline may wrap to at most
+/// `maxLines` (the row's measured height) and the capsule grows to that text, with padding above and
+/// below and rounded corners that stay clear of it, instead of a 32 pt capsule that clips it.
+struct StatusCapsuleFit: Equatable {
+    var maxLines: Int
 }
 
 /// On Air (with the same timer and VoiceOver value as `FoldedOnAirPill`: "On Air, 0:12") or
@@ -2659,6 +2719,8 @@ private struct FoldedDJStatus: View {
     /// Mockup D (-Nova): the open Duo's chip. Keep it on one line where it can: the full chip,
     /// then a compact one (smaller type and padding), and only then let it wrap.
     var fitsOneLine = false
+    /// The J's AX status row (`StatusCapsuleFit`); nil draws the capsule as before.
+    var fit: StatusCapsuleFit?
 
     var body: some View {
         switch dj.state {
@@ -2687,7 +2749,7 @@ private struct FoldedDJStatus: View {
     private func capsule(headline: String, systemImage: String, identifier: String) -> some View {
         let full = FoldedStatusCapsule(headline: headline, accessibilityLabel: dj.accessibilityLabel,
                                        systemImage: systemImage, animates: dj.animatesActivity,
-                                       identifier: identifier)
+                                       identifier: identifier, fit: fit)
         if fitsOneLine {
             let compact = FoldedStatusCapsule(headline: headline, accessibilityLabel: dj.accessibilityLabel,
                                               systemImage: systemImage, animates: dj.animatesActivity,
@@ -2714,11 +2776,23 @@ private struct FoldedStatusCapsule: View {
     let identifier: String
     /// Mockup D (-Nova): footnote type and tighter padding so a narrow column keeps one line.
     var compact = false
+    /// The J's AX status row (-Nova). Nil is the capsule every other layout draws.
+    var fit: StatusCapsuleFit?
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     private var reduceMotion: Bool { FoldedReduceMotion.resolve(systemReduceMotion) }
 
     var body: some View {
+        if fit != nil {
+            // Rounded corners, not a Capsule: a capsule's radius is half its height, so a tall,
+            // wrapped one would cut into the first and last lines.
+            framed(RoundedRectangle(cornerRadius: CGFloat(JRailLayout.statusCapsuleRadius)))
+        } else {
+            framed(Capsule())
+        }
+    }
+
+    private func framed<S: InsettableShape>(_ shape: S) -> some View {
         let font: Font = compact ? .footnote.weight(.medium) : .subheadline.weight(.medium)
         return HStack(spacing: compact ? 6 : 8) {
             Image(systemName: systemImage)
@@ -2726,21 +2800,23 @@ private struct FoldedStatusCapsule: View {
                 .accessibilityHidden(true)
             Text(headline)
                 .font(font)
+                .lineLimit(fit?.maxLines)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(Color.white.opacity(0.85))
         .padding(.leading, compact ? 10 : 12)
         .padding(.trailing, compact ? 12 : 16)
+        .padding(.vertical, fit == nil ? 0 : CGFloat(JRailLayout.statusCapsulePadding))
         .frame(minHeight: 32)
         .background { shimmer }
-        .foldedGlass(Capsule())
-        .clipShape(Capsule())
+        .foldedGlass(shape)
+        .clipShape(shape)
         .accessibilityElement(children: .ignore)
         // #558 (-Nova): without this the element's frame is the union of the icon and the
         // text (37.3 pt, 18 pt tall on the iPhone), not the 32 pt capsule that is drawn at the
         // title's leading edge (24 pt), so XCUI read the chip 13 pt right of the title.
         // Accessibility only: hit-testing and the drawing are unchanged.
-        .contentShape(.accessibility, Capsule())
+        .contentShape(.accessibility, shape)
         .accessibilityLabel(accessibilityLabel.isEmpty ? headline : accessibilityLabel)
         .accessibilityIdentifier(identifier)
     }
