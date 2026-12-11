@@ -131,6 +131,20 @@
 #   DUO_LAUNCH_MAC_ZOMBIE           test-only. kill -0 on an exited child stays true
 #                                   until wait, the way macOS bash 3.2 treats an
 #                                   unreaped zombie. Unset in production; not in ios.yml.
+#   DUO_LAUNCH_STALE_JOBS           test-only. The jobs table keeps saying Running
+#                                   after the leader exits, so death is only ps
+#                                   state Z. Unset in production; not in ios.yml.
+#   DUO_LAUNCH_PS_CAP_ALIGN         test-only. Before the shell ps deadline,
+#                                   wait until just before the next whole second
+#                                   so a SECONDS compare fires early. Unset in
+#                                   production; not in ios.yml.
+#   DUO_LAUNCH_PS_CAP_MARK          test-only file prefix. The shell ps cap
+#                                   writes <prefix>.<token>.start and .fired.
+#                                   Unset in production; not in ios.yml.
+#   DUO_LAUNCH_SWAP_CMD             test-only. After a timed-out state ps, start
+#                                   this command as the new leader and leave the
+#                                   backoff memo set. Unset in production; not
+#                                   in ios.yml.
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
@@ -224,6 +238,15 @@ fi
 
 work=$(mktemp -d)
 wlog="$work/output.log"
+# Test hook. The ps wrapper reads the new leader's pid from this file.
+if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} ]]; then
+  DUO_LAUNCH_RELAUNCH_PID_FILE=$work/relaunched_pid
+  export DUO_LAUNCH_RELAUNCH_PID_FILE
+fi
+if [[ -n ${DUO_LAUNCH_SWAP_CMD:-} ]]; then
+  DUO_LAUNCH_SWAP_PID_FILE=$work/swap_pid
+  export DUO_LAUNCH_SWAP_PID_FILE
+fi
 : > "$wlog"
 monitor_pid=
 cmd_pid=
@@ -299,22 +322,28 @@ pace() {
     sleep 0.01
     return
   fi
-  local spins=0
+  local wall
+  wall=$(mono_now)
   while cmd_alive; do
     a=$(cat "$DUO_LAUNCH_FAKE_CLOCK_ACK" 2>/dev/null || echo 0)
     case $a in
       ''|*[!0-9]*) a=0 ;;
     esac
     [[ $a -ge $t ]] && return 0
-    # The command acks within a few yields. A missing ack must not sit
-    # here until the Duo step's 5 minute timeout (run 47777726925, job
-    # 146490189847: no FAIL line, then an orphan bash).
-    spins=$((spins + 1))
-    if (( spins >= 200 )); then
+    # The command acks within a few yields, after it prints the step line
+    # (hold_until leaves that tick unacked on purpose). A missing ack must
+    # not sit until the Duo step's 5 minute timeout (run 47777726925, job
+    # 146490189847: no FAIL line, then an orphan bash). Giving up at 1s,
+    # or after 200 sleep 0.01 yields, fires while that print is still
+    # scheduled. 200 fast yields are ~2s. On the Duo each yield was late,
+    # so the same cap printed "ack did not reach" at 51s and 25s and
+    # healthy still exited 0 (job 149346441366). The ack itself is the
+    # fast path. 60s is only the hang guard.
+    if mono_deadline "$wall" "${DUO_LAUNCH_ACK_GUARD_SECONDS:-60}"; then
       echo "::error::ui-launch-watchdog: fake clock ack did not reach $t" >&2
       return 0
     fi
-    sleep 0.01
+    sleep "${DUO_LAUNCH_ACK_SLEEP:-0.01}"
   done
 }
 
@@ -355,10 +384,46 @@ wait_kill() {
 # is kill -0 only, and macOS kill -0 succeeds on an unreaped zombie, so a
 # natural copier EOF was "command log was lost".
 ps_state_alive() {
-  local st rc
+  local st rc np
+  if [[ -n ${DUO_LAUNCH_RELAUNCH_PID_FILE:-} && -s ${DUO_LAUNCH_RELAUNCH_PID_FILE} ]]; then
+    np=$(tr -dc '0-9' < "$DUO_LAUNCH_RELAUNCH_PID_FILE")
+    if [[ -n $np && $np != "$cmd_pid" ]]; then
+      cmd_pid=$np
+      # The timeout memo is the old leader. A new pid has not been looked at.
+      unset cmd_ps_retry_at cmd_ps_retry_for
+    fi
+  fi
+  # A timed-out state ps did not see the leader die. Repeating it on the
+  # next poll is another 2s cap. On the Duo those caps run long enough that
+  # fail-fast loses to the harness alarm (iOS run 48521830405, job
+  # 149066911283: 53s, exit 142, want 124). Skip for 3s, then look again.
+  # A permanent skip hides a later zombie: macOS kill -0 stays true, so
+  # death is state Z, and the launch sits until the hang deadline (124).
+  # 3s is inside ps-state-block-alive-alarm (one 2s cap, then fail-fast,
+  # alarm 5) and still short of that hang.
+  # Skip only for the leader that timed out. A new pid has not been
+  # looked at, even when nothing unset the memo (CASE ps-retry-for-pid,
+  # 6.767s with the pid unchecked).
+  if [[ -n ${cmd_ps_retry_at:-} && ${cmd_ps_retry_for:-} == "$cmd_pid" ]] && (( SECONDS < cmd_ps_retry_at )); then
+    return 0
+  fi
   st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
   rc=$?
   if (( rc > 128 )); then
+    if [[ -n ${work:-} ]]; then
+      : > "$work/ps_timed_out"
+    fi
+    cmd_ps_retry_at=$((SECONDS + 3))
+    cmd_ps_retry_for=$cmd_pid
+    # Test hook, not DUO_LAUNCH_RELAUNCH_CMD. The new leader is adopted and
+    # the backoff variables are left set. The skip must compare the pid.
+    if [[ -n ${DUO_LAUNCH_SWAP_CMD:-} && ${in_monitor:-0} -eq 0 && -z ${cmd_swapped:-} ]]; then
+      cmd_swapped=1
+      echo "$cmd_pid" > "$work/swap_old"
+      perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$DUO_LAUNCH_SWAP_CMD" >/dev/null 2>&1 &
+      cmd_pid=$!
+      echo "$cmd_pid" > "$work/swap_pid"
+    fi
     return 0
   fi
   if (( rc != 0 )); then
@@ -413,6 +478,13 @@ cmd_alive_real() {
 cmd_job_seen=0
 fake_cmd_gone() {
   local line
+  if [[ -n ${DUO_LAUNCH_STALE_JOBS:-} ]]; then
+    # Jobs still say Running. A later Z is the only death signal.
+    if ps_state_alive; then
+      return 1
+    fi
+    return 0
+  fi
   line=$(jobs -l 2>/dev/null | awk -v p="$cmd_pid" '{ for (i = 1; i <= NF; i++) if ($i == p) { print; exit } }')
   case $line in
     *Running*|*Suspended*)
@@ -452,28 +524,59 @@ fake_cmd_gone() {
 # FORCE_SIGNAL_PID being honored. Poll with WNOHANG instead. The pid stays
 # our child until we reap it, so the timeout kill cannot hit a reused pid.
 ps_bounded() {
-  # The child is its own process group so a wedged ps, and anything it
-  # forks, dies with it. kill of the pid alone leaves a grandchild.
-  # That grandchild must not inherit this command substitution's stdout:
-  # bash reads that pipe until every writer closes, so a ps that survives
-  # SIGKILL (uninterruptible, inside a wedged simulator) holds the shell
-  # past the 2s cap. The harness alarm is then deferred and lands before
-  # fake_clock_hook, which the skip-count check reads as the hook being
-  # honored (iOS run 48477214119, CASE force-pgid-no-clock, 115s, exit 142).
+  # The 2s bound is this shell, not perl. A command substitution waits
+  # for every writer of its pipe and for waitpid, and macOS perl does not
+  # run the timeout while waitpid is stuck inside a wedged ps (iOS run
+  # 48539309923, job 149127185715: ps-state-block-alive 61s, exit 142,
+  # alarm was 43s). The worker is not a child and does not hold that
+  # pipe. This loop kills it at 2s even if it is blocked in waitpid.
+  local dir start w rc
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/psb.XXXXXX") || return 127
+  : > "$dir/out"
   perl -e '
     use POSIX qw(WNOHANG);
-    pipe(my $rd, my $wr) or exit 127;
+    my $dir = shift @ARGV;
+    my $worker = fork();
+    exit 127 unless defined $worker;
+    exit 0 if $worker;
+    open(STDIN, "<", "/dev/null");
+    open(STDOUT, ">", "/dev/null");
+    open(STDERR, ">", "/dev/null");
+    eval { POSIX::setsid(); };
+    open(my $pf, ">", "$dir/pid") or exit 127;
+    print $pf $$;
+    close $pf;
+    my $finish = sub {
+      my ($code, $buf) = @_;
+      if (defined $buf && length $buf) {
+        open(my $of, ">", "$dir/out") or exit 127;
+        print $of $buf;
+        close $of;
+      }
+      open(my $rf, ">", "$dir/rc.tmp") or exit 127;
+      print $rf $code;
+      close $rf;
+      rename("$dir/rc.tmp", "$dir/rc");
+      exit $code;
+    };
+    pipe(my $rd, my $wr) or $finish->(127, "");
     my $pid = fork();
-    exit 127 unless defined $pid;
+    $finish->(127, "") unless defined $pid;
     if ($pid == 0) {
       close $rd;
       open(STDOUT, ">&", $wr) or exit 127;
       close $wr;
-      setpgrp(0, 0);
+      # Stay in the worker group when the helper is blocked in waitpid,
+      # so the shell kill of that group also kills this ps.
+      setpgrp(0, 0) unless $ENV{DUO_LAUNCH_PS_HELPER_BLOCK};
       exec @ARGV;
       exit 127;
     }
     close $wr;
+    if ($ENV{DUO_LAUNCH_PS_HELPER_BLOCK}) {
+      waitpid($pid, 0);
+      $finish->(0, "");
+    }
     my $hires = eval { require Time::HiRes; 1 };
     my $now = sub {
       return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
@@ -501,19 +604,14 @@ ps_bounded() {
     if (!$got) {
       kill 9, -$pid;
       kill 9, $pid;
-      # Do not block in waitpid. A ps inside a wedged simulator is
-      # uninterruptible and would sit here until that call returns,
-      # which is the hang this bound exists to avoid. Exiting reparents
-      # it. Its stdout is the private pipe, not the shell pipe.
       my $i = 0;
       while ($i < 5) {
-        my $w = waitpid($pid, WNOHANG);
-        last if $w == $pid || $w < 0;
+        my $ww = waitpid($pid, WNOHANG);
+        last if $ww == $pid || $ww < 0;
         select(undef, undef, undef, 0.02);
         $i++;
       }
-      print $buf;
-      exit 142;
+      $finish->(142, $buf);
     }
     while (1) {
       my $rin = "";
@@ -526,10 +624,44 @@ ps_bounded() {
       $buf .= $chunk;
     }
     my $st = $?;
-    print $buf;
-    if ($st & 127) { exit 142; }
-    exit($st >> 8);
-  ' ps "$@"
+    if ($st & 127) { $finish->(142, $buf); }
+    $finish->($st >> 8, $buf);
+  ' "$dir" ps "$@"
+  # Test hook. Capture the clock just before it ticks. A whole-second
+  # SECONDS compare then fires after about 1s (CASE ps-cap-seconds, 1.121s).
+  # The deadline below is CLOCK_MONOTONIC, so that alignment does not
+  # shorten it.
+  if [[ -n ${DUO_LAUNCH_PS_CAP_ALIGN:-} ]]; then
+    perl -e 'use Time::HiRes qw(time sleep); my $f = time() - int(time()); sleep(0.92 - $f) if $f < 0.92;'
+  fi
+  start=$(mono_now)
+  token=$(basename "$dir")
+  if [[ -n ${DUO_LAUNCH_PS_CAP_MARK:-} ]]; then
+    printf '%s\n' "$start" > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.start"
+  fi
+  while [[ ! -s $dir/rc ]]; do
+    if mono_deadline "$start" 2; then
+      if [[ -n ${DUO_LAUNCH_PS_CAP_MARK:-} ]]; then
+        mono_now > "${DUO_LAUNCH_PS_CAP_MARK}.${token}.fired"
+      fi
+      w=
+      if [[ -s $dir/pid ]]; then
+        w=$(tr -dc '0-9' < "$dir/pid")
+      fi
+      if [[ -n ${w:-} ]]; then
+        pkill -KILL -P "$w" 2>/dev/null || true
+        kill -KILL -- "-$w" 2>/dev/null || true
+        kill -KILL "$w" 2>/dev/null || true
+      fi
+      rm -rf "$dir"
+      return 142
+    fi
+    sleep 0.05
+  done
+  cat "$dir/out" 2>/dev/null || true
+  rc=$(tr -dc '0-9' < "$dir/rc")
+  rm -rf "$dir"
+  return "${rc:-1}"
 }
 
 # True when pgid still has a member that is not a zombie. A ps that does
@@ -682,8 +814,9 @@ bounded() {
   local seconds=$1
   shift
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    local start nowv pid spins line
+    local start nowv pid spins line wall0
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
+    wall0=$(mono_now)
     case $start in
       ''|*[!0-9]*) start=0 ;;
     esac
@@ -711,12 +844,15 @@ bounded() {
       # No ps in this loop: on the Duo runner that is seconds per call.
       # A child that is still running is killed when the injected clock
       # has moved by the bound, or after 200 yields. The cap stays 200.
-      if (( nowv - start >= seconds || spins >= 200 )); then
+      # 200 yields are not 2s when sleep is scheduled late (iOS run
+      # 48539309923, job 149127185715, CASE ps-state-block-real, 49s).
+      # Same for SECONDS, which is a whole second. The clock is monotonic.
+      if mono_deadline "$wall0" 2 || (( nowv - start >= seconds || spins >= 200 )); then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         return 142
       fi
-      sleep 0.01
+      sleep "${DUO_LAUNCH_YIELD_SLEEP:-0.01}"
     done
     wait "$pid"
     return $?
@@ -930,6 +1066,32 @@ log_pid=$!
 # restore SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
 perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$@" > "$work/out" 2>&1 &
 cmd_pid=$!
+
+# Defined before the monitor is forked. A function defined later is not in
+# that subshell, and the monitor is the production ps poll.
+mono_now() {
+  perl -e '
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    print $now->();
+  '
+}
+
+# 0 when the same clock is at least $2 seconds after $1. One perl.
+mono_deadline() {
+  perl -e '
+    my $hires = eval { require Time::HiRes; 1 };
+    my $now = sub {
+      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
+      return time();
+    };
+    exit((($now->() - $ARGV[0]) >= $ARGV[1]) ? 0 : 1);
+  ' "$1" "$2"
+}
+
 monitor &
 monitor_pid=$!
 
@@ -1006,6 +1168,16 @@ fi
 copier_reaped=0
 copier_wait_status=
 copier_ps_done=0
+# Kill a signalled copier and wait it. A zombie wait returns at once. A
+# reader that outlived the subshell is killed first so wait cannot sit
+# out the command (bash 3.2, iOS run 48500722007).
+reap_copier_now() {
+  pkill -KILL -P "$log_pid" 2>/dev/null || true
+  kill -KILL "$log_pid" 2>/dev/null || true
+  wait "$log_pid" 2>/dev/null
+  copier_wait_status=$?
+  copier_reaped=1
+}
 reap_copier_if_dead() {
   [[ -n ${log_pid:-} && $copier_reaped -eq 0 ]] || return 0
   # Already gone. Do not wait: a recycled pid that is our child would block,
@@ -1020,72 +1192,55 @@ reap_copier_if_dead() {
     *Running*|*Suspended*)
       # Still alive, even if the kill hook's file already exists (the file
       # is written before the signal). wait would block (bash 3.2, iOS run
-      # 48432768393). No ps: a state ps here is a 2s cap per spin.
+      # 48432768393). One state ps: a macOS zombie can keep this word while
+      # kill -0 stays true, and giving up leaves sleep 30 running until the
+      # harness alarm (iOS run 48500722007, job 148994228707, 28s, exit 142).
+      if [[ -e ${work:-/nonexistent}/copier_killed && $copier_ps_done -eq 0 ]]; then
+        copier_ps_done=1
+        local live
+        live=$(ps_bounded -o state= -p "$log_pid" 2>/dev/null || true)
+        live=${live//[[:space:]]/}
+        case $live in
+          ""|*Z*) reap_copier_now; return 0 ;;
+        esac
+      fi
       return 0
       ;;
     *Done*|*Exit*|*Killed*|*Terminated*)
-      # Exited, including a macOS zombie that still answers kill -0. wait
-      # returns at once. A state ps is not required, and repeating one every
-      # spin is what took CASE reap-deadline to 11s (run 48446168945; the
-      # run before this ps, 48417781804, was 7s).
+      # Exited, including a macOS zombie that still answers kill -0. A
+      # reader child can outlive the subshell; bash 3.2 wait then sits
+      # until that reader exits (the command's sleep). Kill those first
+      # when the hook already asked for death.
+      if [[ -e ${work:-/nonexistent}/copier_killed ]]; then
+        reap_copier_now
+        return 0
+      fi
       wait "$log_pid" 2>/dev/null
       copier_wait_status=$?
       copier_reaped=1
       return 0
       ;;
   esac
-  # No jobs row. The kill hook's file is the only hint, and the pid may
-  # still be alive. One state ps; only Z is waited. A miss is not retried
-  # every 50ms.
+  # No jobs row. The kill hook's file means this pid was signalled. kill -0
+  # staying true is a zombie whose row bash already dropped, not a live
+  # reader (iOS run 48500722007). One missed state ps used to give up here.
   [[ -e ${work:-/nonexistent}/copier_killed ]] || return 0
-  if [[ $copier_ps_done -eq 1 ]]; then
-    return 0
-  fi
-  copier_ps_done=1
-  local st
-  st=$(ps_bounded -o state= -p "$log_pid" 2>/dev/null || true)
-  case $st in
-    *Z*) ;;
-    *) return 0 ;;
-  esac
-  wait "$log_pid" 2>/dev/null
-  copier_wait_status=$?
-  copier_reaped=1
-}
-
-# Same clock helper as ps_bounded. A shell helper cannot waitpid our child
-# (it would be a different parent), so this loop polls instead of blocking.
-# The 2s CLOCK_MONOTONIC bound is the one ps_bounded's WNOHANG loop uses.
-mono_now() {
-  perl -e '
-    my $hires = eval { require Time::HiRes; 1 };
-    my $now = sub {
-      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
-      return time();
-    };
-    print $now->();
-  '
-}
-
-# 0 when the same clock is at least $2 seconds after $1. One perl. The reap
-# loop calls this only once fake_cmd_gone is true, so a live command's
-# 50ms poll does not fork. bash SECONDS follows wall-clock jumps, the same
-# stall the grace clock ignores, so this compare stays CLOCK_MONOTONIC.
-mono_deadline() {
-  perl -e '
-    my $hires = eval { require Time::HiRes; 1 };
-    my $now = sub {
-      return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
-      return time();
-    };
-    exit((($now->() - $ARGV[0]) >= $ARGV[1]) ? 0 : 1);
-  ' "$1" "$2"
+  reap_copier_now
 }
 
 reap_spins=0
 reap_deadline=0
 reap_start=$(mono_now)
 while true; do
+  # Test hook. A recovery starts a new leader. The ps timeout memo is for
+  # the pid that timed out; the parent records the new pid here.
+  if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} && -f ${work}/ps_timed_out && ! -s ${work}/relaunched_pid ]]; then
+    echo "$cmd_pid" > "$work/relaunch_old"
+    perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$DUO_LAUNCH_RELAUNCH_CMD" >/dev/null 2>&1 &
+    echo $! > "$work/relaunched_pid"
+    cmd_pid=$(tr -dc '0-9' < "$work/relaunched_pid")
+    unset cmd_ps_retry_at cmd_ps_retry_for
+  fi
   # Copier death is a kill -0. cmd_alive is a ps. Check the copier first so
   # a wedged ps cannot sit in front of the lost-copier path (and in front of
   # fake_clock_hook) for the whole ps. Nightly 48142643560: that order plus
@@ -1197,6 +1352,17 @@ if [[ -n ${copier_wait_status:-} ]]; then
   log_status=$copier_wait_status
   log_pid=
 elif [[ -n $log_pid ]]; then
+  # The relaunch hook leaves the old leader holding the log fifo. Waiting
+  # out that holder is not the death check. Kill it, then the copier.
+  if [[ -s ${work}/relaunch_old || -s ${work}/swap_old ]]; then
+    if [[ -s ${work}/relaunch_old ]]; then
+      kill -KILL "$(tr -dc '0-9' < "$work/relaunch_old")" 2>/dev/null || true
+    fi
+    if [[ -s ${work}/swap_old ]]; then
+      kill -KILL "$(tr -dc '0-9' < "$work/swap_old")" 2>/dev/null || true
+    fi
+    kill -KILL "$log_pid" 2>/dev/null || true
+  fi
   wait "$log_pid" 2>/dev/null
   log_status=$?
   log_pid=
