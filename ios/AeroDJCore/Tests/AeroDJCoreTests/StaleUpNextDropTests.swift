@@ -42,8 +42,9 @@ final class StaleUpNextDropTests: XCTestCase {
 
     /// A seeded station, a song holding (edits wait for the boundary), and a planned queue.
     @MainActor
-    private func rig(tracks: Int = 8) async -> Rig {
-        let config = Self.seeded("old")
+    private func rig(tracks: Int = 8, commentary: CommentaryFrequency = .frequent) async -> Rig {
+        var config = Self.seeded("old")
+        config.commentary = commentary
         let station = StationConfigurationModel(
             store: InMemoryStationConfigurationStore(snapshot: .init(state: .init(active: config))),
             consent: StaticIntegrationConsent([:]))
@@ -262,6 +263,14 @@ final class StaleUpNextDropTests: XCTestCase {
         return copy
     }
 
+    /// True when a planned break has a cue attributed only to `id` (the next song).
+    private func solely(_ id: String, on planned: DJBreak) -> Bool {
+        planned.attributions.values.contains { attribution in
+            if case .trackMetadata(let ids, _) = attribution { return ids == [id] }
+            return false
+        }
+    }
+
     /// The closing line is the cue attributed to the next song (`trackMetadata`).
     private func closingTrackIDs(_ prepared: PreparedDJBreak) -> [String] {
         let cueID = prepared.talkOverCueID ?? prepared.cues.last?.id
@@ -369,9 +378,90 @@ final class StaleUpNextDropTests: XCTestCase {
 
         await r.session.queueReordered(nextIsT2(djTracks(original.count)))
 
-        XCTAssertEqual(r.session.testQueueTrackIDs, original,
-                       "a reorder captured for song 0 is not applied after the song advances")
+        // Song 0's reorder put t2 next. The song now playing is t1, and in that
+        // order the song after t1 is t3. The played t0 stays in front.
+        XCTAssertEqual(r.session.testQueueTrackIDs, ["t0", "t1", "t3", "t4", "t5", "t6", "t7"],
+                       "the new order is applied after the song now playing")
         XCTAssertEqual(stopCount(), 0, "advancing the song is not a cut")
+    }
+
+    /// (B) The song advances during the hop and no break airs. The new order is
+    /// applied after the song now playing, and that song's planned break names the new next song.
+    @MainActor
+    func testReorderFollowsTheSongThatAdvancedDuringTheHop() async throws {
+        let r = await rig(commentary: .chatty)
+        let stopCount = stops(on: r)
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let original = r.session.testQueueTrackIDs
+        r.session.testReorderBoundaryWon = {
+            r.session.testReorderBoundaryWon = nil
+            await r.session.songStarted(index: 1, remaining: .seconds(180))
+        }
+
+        await r.session.queueReordered(nextIsT2(djTracks(original.count)))
+
+        XCTAssertEqual(r.session.testQueueTrackIDs, ["t0", "t1", "t3", "t4", "t5", "t6", "t7"])
+        let planned = try XCTUnwrap(r.session.testPlannedBreaks[1], "the song now playing gets a break")
+        XCTAssertTrue(solely("t3", on: planned), "that break names the song after the one now playing")
+        XCTAssertFalse(solely("t2", on: planned))
+        XCTAssertEqual(stopCount(), 0)
+    }
+
+    /// (A) Shuffle starts, then shuffle-off restores the original order while the
+    /// first call is still suspended. The original order is the one that stays.
+    @MainActor
+    func testALaterReorderBackToTheOriginalOrderBeatsTheOneStillSuspended() async throws {
+        let r = await rig()
+        let stopCount = stops(on: r)
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let original = r.session.testQueueTrackIDs
+        let restored = djTracks(original.count)
+        r.session.testReorderBoundaryWon = {
+            r.session.testReorderBoundaryWon = nil
+            await r.session.queueReordered(restored)
+        }
+
+        await r.session.queueReordered(nextIsT2(restored))
+
+        XCTAssertEqual(r.session.testQueueTrackIDs, original)
+        let planned = try XCTUnwrap(r.session.testPlannedBreaks[0])
+        XCTAssertTrue(solely("t1", on: planned), "the planned break still names the original next song")
+        XCTAssertFalse(solely("t2", on: planned))
+        XCTAssertEqual(stopCount(), 0)
+    }
+
+    /// (C) The boundary has taken the break and is suspended in purge, before onAir
+    /// is set. A reorder in that gap must not swap the queue or prepare a second break.
+    @MainActor
+    func testReorderDuringTheBoundaryPurgeGapDoesNotSwapOrPrepareASecondBreak() async throws {
+        let r = await rig()
+        let stopCount = stops(on: r)
+        let expired = ConnectionItem(id: UUID(), integration: .calendar, title: "[TEST] expired",
+                                     state: .approved, expiresAt: Date(timeIntervalSince1970: 0),
+                                     sensitivity: .medium)
+        let purger = HoldingPurger()
+        r.session.purger = purger
+        await r.session.queueStarted(djTracks(8), sources: [expired])
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let original = r.session.testQueueTrackIDs
+        var entered = false
+        purger.hold = {
+            entered = true
+            await r.session.queueReordered(self.nextIsT2(djTracks(8)))
+        }
+
+        let handedBreak = await r.session.naturalBoundary(afterTrack: 0)
+        let handed = try XCTUnwrap(handedBreak, "the break already taken still airs")
+        XCTAssertTrue(entered, "the boundary reached the purge await")
+        XCTAssertEqual(names("t1", in: handed).count, 1, "the t1 script airs once")
+        XCTAssertEqual(r.session.testQueueTrackIDs, original, "tracks are not swapped under that break")
+        XCTAssertFalse(await r.preparer.isReady(afterTrack: 0), "no second break is prepared for this boundary")
+        let again = await r.session.naturalBoundary(afterTrack: 0)
+        XCTAssertNil(again, "the break does not air a second time")
+        XCTAssertEqual(stopCount(), 0)
     }
 
     /// Two reorders overlap on the preparer hop. The later one is the order that stays.
@@ -401,4 +491,14 @@ final class StaleUpNextDropTests: XCTestCase {
 /// Main-actor counter the stop hook can touch. A class so the hook and the test share it.
 private final class Count: @unchecked Sendable {
     var value = 0
+}
+
+/// Suspends inside `naturalBoundary`'s purge await so a reorder can run after
+/// the break is taken and before it is marked on air.
+private final class HoldingPurger: NarrationPurging, @unchecked Sendable {
+    var hold: (@MainActor () async -> Void)?
+    func purge(sourceItemIDs: Set<UUID>) async {
+        let hook = hold
+        await hook?()
+    }
 }
