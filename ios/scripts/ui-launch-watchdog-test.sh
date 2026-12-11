@@ -1322,7 +1322,10 @@ require_fake_clock
 printf 'CASE copier-exit-0\n' >&2
 cop0_t0=$SECONDS
 set +e
-cop0=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+# The reap loop used to count sleeps after the copier was already Killed,
+# and this case had no alarm, so the Duo step died with no FAIL line
+# (iOS run 48704347286, job 149712548479). 45s is only the hang guard.
+cop0=$(perl -e 'alarm 45; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -1337,6 +1340,7 @@ cop0=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
 cop0_code=$?
 set -e
 printf 'CASE copier-exit-0 done %ss exit %s\n' "$((SECONDS - cop0_t0))" "$cop0_code" >&2
+[[ $cop0_code -ne 142 ]] || fail "copier-exit-0 hung until the 45s alarm"
 [[ $cop0_code -ne 0 ]] || fail "killed copier + exit 0 exited $cop0_code, want non-zero"
 [[ $cop0 == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "killed copier + exit 0 printed no ::error::"
 
@@ -1349,7 +1353,7 @@ require_fake_clock
 printf 'CASE infinite-writer\n' >&2
 inf_t0=$SECONDS
 set +e
-inf=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+inf=$(perl -e 'alarm 45; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -1364,6 +1368,7 @@ inf=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
 inf_code=$?
 set -e
 printf 'CASE infinite-writer done %ss exit %s\n' "$((SECONDS - inf_t0))" "$inf_code" >&2
+[[ $inf_code -ne 142 ]] || fail "infinite-writer hung until the 45s alarm"
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 [[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 

@@ -1154,6 +1154,7 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
         ''|*[!0-9]*) start=0 ;;
       esac
       spins=0
+      wall=$(mono_now)
       while :; do
         cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
         case $cur in
@@ -1161,9 +1162,12 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
         esac
         [[ $(( cur - start )) -ge $DUO_LAUNCH_KILL_COPIER_SECONDS ]] && break
         # The monitor is what advances the clock. If it never does, still
-        # kill the copier. An open-ended wait here is the step timeout.
+        # kill the copier. 200 slow sleeps are not a short cap (the same
+        # shape as the reap loop that ate the Duo step).
         spins=$((spins + 1))
-        [[ $spins -ge 200 ]] && break
+        if (( spins >= 200 )) || mono_deadline "$wall" 5; then
+          break
+        fi
         sleep 0.01
       done
     else
@@ -1190,8 +1194,14 @@ if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
   waited=0
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     # Yield until the monitor records the skip. The cap is a deadlock
-    # backstop, not a grace measurement.
+    # backstop, not a grace measurement. 200 slow sleeps were minutes
+    # on the Duo (job 149712548479: minutes of silence before
+    # CASE copier-exit-0). 8s of monotonic time is the hang guard.
+    wall=$(mono_now)
     while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt 200 ]]; do
+      if mono_deadline "$wall" 8; then
+        break
+      fi
       sleep 0.01
       waited=$((waited + 1))
     done
@@ -1241,17 +1251,16 @@ reap_copier_if_dead() {
     *Running*|*Suspended*)
       # Still alive, even if the kill hook's file already exists (the file
       # is written before the signal). wait would block (bash 3.2, iOS run
-      # 48432768393). One state ps: a macOS zombie can keep this word while
-      # kill -0 stays true, and giving up leaves sleep 30 running until the
-      # harness alarm (iOS run 48500722007, job 148994228707, 28s, exit 142).
-      if [[ -e ${work:-/nonexistent}/copier_killed && $copier_ps_done -eq 0 ]]; then
-        copier_ps_done=1
-        local live
-        live=$(ps_bounded -o state= -p "$log_pid" 2>/dev/null || true)
-        live=${live//[[:space:]]/}
-        case $live in
-          ""|*Z*) reap_copier_now; return 0 ;;
-        esac
+      # 48432768393) only if we waited a live reader. The hook asked for
+      # death: kill and wait. One state ps used to run first and, when it
+      # raced the signal and still saw a live state, set copier_ps_done and
+      # never looked again. kill -0 stays true for that unreaped zombie, so
+      # the reap loop counted sleeps instead of breaking (iOS run
+      # 48704347286, job 149712548479: copier Killed: 9, then the step
+      # timeout inside CASE copier-exit-0, no FAIL line).
+      if [[ -e ${work:-/nonexistent}/copier_killed ]]; then
+        reap_copier_now
+        return 0
       fi
       return 0
       ;;
@@ -1323,8 +1332,11 @@ while true; do
     fi
     reap_spins=$((reap_spins + 1))
     # 15s. A fake-clock command still running here is stuck. Production
-    # keeps this loop for a live leader and does not call ps.
-    if (( reap_spins >= 300 )); then
+    # keeps this loop for a live leader and does not call ps. 300 sleeps
+    # are not 15s when each one is scheduled late, and a tight command
+    # loop makes that the step timeout (job 149712548479, CASE
+    # copier-exit-0). The clock is monotonic.
+    if (( reap_spins >= 300 )) || mono_deadline "$reap_start" 15; then
       echo "::error::ui-launch-watchdog: fake-clock command still alive after 15s" >&2
       stop_command_tree
       exit 2
