@@ -255,6 +255,13 @@ final class StaleUpNextDropTests: XCTestCase {
         return copy
     }
 
+    /// Playing song stays at index 0. `t3` is the next song.
+    private func nextIsT3(_ tracks: [DJTrack]) -> [DJTrack] {
+        var copy = tracks
+        copy.swapAt(1, 3)
+        return copy
+    }
+
     /// The closing line is the cue attributed to the next song (`trackMetadata`).
     private func closingTrackIDs(_ prepared: PreparedDJBreak) -> [String] {
         let cueID = prepared.talkOverCueID ?? prepared.cues.last?.id
@@ -345,6 +352,49 @@ final class StaleUpNextDropTests: XCTestCase {
         XCTAssertEqual(stopCount(), 0)
         let again = await r.session.naturalBoundary(afterTrack: 0)
         XCTAssertNil(again, "the break does not air a second time")
+    }
+
+    /// The song advances while reorder is suspended. The reorder was captured for
+    /// the old index and must not be applied.
+    @MainActor
+    func testReorderBailsWhenTheSongAdvancesDuringTheHop() async throws {
+        let r = await rig()
+        let stopCount = stops(on: r)
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let original = r.session.testQueueTrackIDs
+        r.session.testReorderBoundaryWon = {
+            await r.session.songStarted(index: 1, remaining: .seconds(180))
+        }
+
+        await r.session.queueReordered(nextIsT2(djTracks(original.count)))
+
+        XCTAssertEqual(r.session.testQueueTrackIDs, original,
+                       "a reorder captured for song 0 is not applied after the song advances")
+        XCTAssertEqual(stopCount(), 0, "advancing the song is not a cut")
+    }
+
+    /// Two reorders overlap on the preparer hop. The later one is the order that stays.
+    @MainActor
+    func testAnOlderReorderDoesNotOverwriteANewerOne() async throws {
+        let r = await rig()
+        let stopCount = stops(on: r)
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let original = r.session.testQueueTrackIDs
+        let newer = nextIsT3(djTracks(original.count))
+        r.session.testReorderBoundaryWon = {
+            r.session.testReorderBoundaryWon = nil
+            await r.session.queueReordered(newer)
+        }
+
+        await r.session.queueReordered(nextIsT2(djTracks(original.count)))
+
+        XCTAssertEqual(r.session.testQueueTrackIDs, newer.map(\.id),
+                       "the later reorder is the one that stays")
+        XCTAssertNotEqual(r.session.testQueueTrackIDs.dropFirst().first, "t2",
+                          "the older reorder must not win")
+        XCTAssertEqual(stopCount(), 0)
     }
 }
 
