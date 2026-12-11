@@ -65,7 +65,7 @@ final class JRailOpenBookFoldTests: XCTestCase {
         XCTAssertTrue(compact.contains("if continuityProbe") && compact.contains("jRailContinuityScroller"),
                       "the folded J keeps the continuity probe's scroller (#492)")
         let scroller = try XCTUnwrap(Self.body(of: "private func jRailContinuityScroller", in: source))
-        XCTAssertTrue(scroller.contains("continuityRows") && scroller.contains("playerScrollPosition(scrollHandle"),
+        XCTAssertTrue(scroller.contains("jRailContinuityRows") && scroller.contains("playerScrollPosition(scrollHandle"),
                       "the probe's rows, on the player's anchor binding")
     }
 

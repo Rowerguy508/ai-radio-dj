@@ -1988,12 +1988,9 @@ extension FoldedPlayer {
     private func jRailContinuityScroller(over box: JRailLayout.Rect) -> some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 0) {
-                // Invisible: the scroller sits over the art, so the rows must not draw on it. The text
-                // is clear, not removed or hidden, so `continuity.row.N` still exists, scrolls and is
-                // hittable for the continuity test (-Nova).
-                continuityRows
+                // Invisible: the scroller sits over the art, so the rows must not draw on it.
+                jRailContinuityRows
             }
-            .foregroundStyle(Color.clear)
             .scrollTargetLayout()
         }
         .scrollBounceBehavior(.basedOnSize)
@@ -2002,6 +1999,22 @@ extension FoldedPlayer {
         .modifier(ContinuityScrollerID(enabled: true))
         .frame(width: CGFloat(max(1, box.width)), height: CGFloat(max(1, box.height)))
         .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
+    }
+
+    /// The J's probe rows: the same ids, anchors, label text and 160 pt height as `continuityRows`, drawn
+    /// as clear boxes that are accessibility elements. Clear-inked `Text` rows kept their identifiers but
+    /// reported a zero frame ({0, 0, 0, 0}), so XCUI never found `continuity.row.4` hittable (run
+    /// 48693934921 attempt 2, iPad). A clear box with its own element has a real frame and draws nothing (-Nova).
+    private var jRailContinuityRows: some View {
+        ForEach(0..<8, id: \.self) { index in
+            Color.clear
+                .frame(maxWidth: .infinity, minHeight: 160)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Continuity row \(index)")
+                .playerScrollAnchor(DisplayContinuity.rowAnchor(index))
+                .accessibilityIdentifier(DisplayContinuity.rowAnchor(index))
+        }
     }
 
     /// The continuity capture's scroll rows (probe launches only). Shared by compactBody and

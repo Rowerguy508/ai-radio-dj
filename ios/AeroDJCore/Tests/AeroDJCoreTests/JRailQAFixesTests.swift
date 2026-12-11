@@ -168,15 +168,29 @@ final class JRailQAFixesTests: XCTestCase {
 
     // MARK: probe scroller
 
+    /// jrail-19 (-Nova): the iPad run 48693934921 attempt 2 showed `Text` rows with clear ink report a
+    /// zero frame ({0, 0, 0, 0}), so `continuity.row.4` was never hittable. The rows are now clear boxes that
+    /// are accessibility elements (a real frame, nothing drawn). This replaces the earlier clear-ink check.
     func testTheProbeScrollerDrawsNothingAndKeepsItsRows() throws {
         let source = try String(contentsOf: Self.appFile("FoldedPlayer.swift"), encoding: .utf8)
         let scroller = try XCTUnwrap(Self.body(of: "private func jRailContinuityScroller", in: source))
-        XCTAssertTrue(scroller.contains(".foregroundStyle(Color.clear)"), "the rows are clear ink over the art")
-        XCTAssertTrue(scroller.contains("continuityRows") && scroller.contains("ContinuityScrollerID(enabled: true)"),
+        XCTAssertTrue(scroller.contains("jRailContinuityRows") && scroller.contains("ContinuityScrollerID(enabled: true)"),
                       "the rows and the scroller id stay, so continuity.row.4 is found and swiped")
         XCTAssertFalse(scroller.contains(".hidden()") || scroller.contains("accessibilityHidden")
                        || scroller.contains(".opacity(0)") || scroller.contains("allowsHitTesting(false)"),
                        "hidden or untouchable rows would hide row 4 from the test")
+        XCTAssertFalse(scroller.contains("foregroundStyle"), "clear ink gave the rows a zero frame")
+        let start = try XCTUnwrap(source.range(of: "private var jRailContinuityRows"))
+        let end = try XCTUnwrap(source.range(of: "private var continuityRows"))
+        let jRows = String(source[start.lowerBound..<end.lowerBound])
+        XCTAssertTrue(jRows.contains("Color.clear") && jRows.contains("minHeight: 160"),
+                      "an undrawn box of the same 160 pt height")
+        XCTAssertTrue(jRows.contains("accessibilityElement(children: .ignore)")
+                      && jRows.contains("accessibilityLabel(\"Continuity row \\(index)\")")
+                      && jRows.contains("playerScrollAnchor(DisplayContinuity.rowAnchor(index))")
+                      && jRows.contains("accessibilityIdentifier(DisplayContinuity.rowAnchor(index))"),
+                      "the same label, scroll anchor and identifier as the shared rows, as a real element")
+        XCTAssertTrue(jRows.contains("contentShape(Rectangle())"), "a hit area for the row")
         let rows = try XCTUnwrap(Self.body(of: "private var continuityRows", in: source))
         XCTAssertFalse(rows.contains("foregroundStyle"), "every other layout's rows draw as before")
     }
