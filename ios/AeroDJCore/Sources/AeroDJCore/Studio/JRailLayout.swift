@@ -472,8 +472,12 @@ public enum JRailLayout {
         return min(max(1, scaled), cap)
     }
 
+    /// `heartSlotRemoved`: the open book with a song, whose heart sits beside the art on the leading
+    /// page. Its empty slot in the right page's row is gone: the title, the station and the status row
+    /// may run down into that row, and ⋯ keeps its place. False keeps the row for the heart (the
+    /// no-song placeholder, and every other layout) (-Nova).
     public static func place(_ frame: Frame, text: TextReserve = .standard,
-                             contentTopInset: Double = 0) -> Placement {
+                             contentTopInset: Double = 0, heartSlotRemoved: Bool = false) -> Placement {
         let width = finite(frame.width)
         let height = finite(frame.height)
         let safeTop = finite(frame.safeTop)
@@ -531,7 +535,8 @@ public enum JRailLayout {
         let contentTop = max(path.topY, safeTop) + max(0, finite(contentTopInset))
         let contentBottom = min(elapsed.minY, duration.minY) - controlClearance
         let textBlock = contentBlock(minX: contentMinX, maxX: contentMaxX, top: contentTop,
-                                     bottom: max(contentTop, contentBottom), text: text, fold: foldMax != nil)
+                                     bottom: max(contentTop, contentBottom), text: text, fold: foldMax != nil,
+                                     heartSlotRemoved: heartSlotRemoved && foldMax != nil)
 
         let fitted = Frame(width: width, height: height, safeTop: safeTop, safeBottom: safeBottom,
                            safeLeading: safeLeading, safeTrailing: finite(frame.safeTrailing),
@@ -588,7 +593,7 @@ public enum JRailLayout {
     /// shrinks (to nothing, on a fold, where the leading page holds it) so the
     /// text stays above the time labels and clear of the column.
     private static func contentBlock(minX: Double, maxX: Double, top: Double, bottom: Double,
-                                     text: TextReserve, fold: Bool) -> ContentBlock {
+                                     text: TextReserve, fold: Bool, heartSlotRemoved: Bool = false) -> ContentBlock {
         let width = max(0, maxX - minX)
         let gap = controlClearance
         let titleHeight = cappedHeight(lines: text.titleLines, lineHeight: text.titleLineHeight)
@@ -610,6 +615,9 @@ public enum JRailLayout {
         }
         let art = Rect(x: minX, y: top, width: artSide, height: artSide)
         var cursor = top + artSide + (artSide > 0 ? gap : 0)
+        if fold, heartSlotRemoved, artSide < row {
+            return slotRemovedBlock(minX: minX, maxX: maxX, top: top, bottom: bottom, text: text)
+        }
         let title = Rect(x: minX, y: cursor, width: width, height: min(titleHeight, max(0, bottom - cursor)))
         cursor = title.maxY + gap
         let station = Rect(x: minX, y: cursor, width: width, height: min(stationHeight, max(0, bottom - cursor)))
@@ -629,6 +637,37 @@ public enum JRailLayout {
             moreX = min(minX + controlSide + gap, max(minX, maxX - controlSide))
         }
         let more = Rect(x: moreX, y: cursor, width: min(controlSide, width), height: controlSide)
+        return ContentBlock(art: art, title: title, station: station, status: status, heart: heart, more: more)
+    }
+
+    /// The open book with a song (Orion, Dec 10 2026): the heart's empty slot left of ⋯ is removed
+    /// from the row. ⋯ stays exactly where the row put it.
+    ///
+    /// The title, the station and the status row already span the slot's width: they start at the
+    /// content's leading edge, where the slot did, and end a gap before the column. So there is no width
+    /// for them to gain, and the boxes keep the full content width. What the removed row frees is its
+    /// height, below ⋯; the text above it is unchanged, and never runs into ⋯.
+    private static func slotRemovedBlock(minX: Double, maxX: Double, top: Double, bottom: Double,
+                                         text: TextReserve) -> ContentBlock {
+        let width = max(0, maxX - minX)
+        let gap = controlClearance
+        let row = controlSide
+        let titleHeight = cappedHeight(lines: text.titleLines, lineHeight: text.titleLineHeight)
+        let stationHeight = cappedHeight(lines: text.stationLines, lineHeight: text.stationLineHeight)
+        let statusHeight = max(0, finite(text.statusHeight))
+
+        // The row, as `contentBlock` places it, so ⋯ does not move.
+        let title = Rect(x: minX, y: top, width: width, height: min(titleHeight, max(0, bottom - top)))
+        var c = title.maxY + gap
+        let station = Rect(x: minX, y: c, width: width, height: min(stationHeight, max(0, bottom - c)))
+        c = station.maxY + gap
+        let status = Rect(x: minX, y: c, width: width,
+                          height: statusHeight > 0 ? min(statusHeight, max(0, bottom - row - gap - c)) : 0)
+        let rowTop = min((statusHeight > 0 ? status.maxY : station.maxY) + gap, max(top, bottom - row))
+        let more = Rect(x: min(minX + row + gap, max(minX, maxX - row)), y: rowTop, width: min(row, width), height: row)
+        // The removed slot, where the heart led the row: reported as an empty rect.
+        let heart = Rect(x: minX, y: rowTop, width: 0, height: 0)
+        let art = Rect(x: minX, y: top, width: 0, height: 0)
         return ContentBlock(art: art, title: title, station: station, status: status, heart: heart, more: more)
     }
 

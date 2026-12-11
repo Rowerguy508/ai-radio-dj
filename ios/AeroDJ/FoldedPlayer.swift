@@ -593,7 +593,10 @@ struct FoldedPlayer: View {
             let first = JRailLayout.place(bookFrame, text: text, contentTopInset: 56)
             text.statusHeight = jRailStatusRowHeight(width: first.status.width, floor: text.statusHeight)
         }
-        let placement = JRailLayout.place(bookFrame, text: text, contentTopInset: 56)
+        // With a song the heart is beside the art on the leading page, so its empty slot left of ⋯ is
+        // removed and the text may run into that row. With no song the placeholder heart keeps the slot.
+        let placement = JRailLayout.place(bookFrame, text: text, contentTopInset: 56,
+                                          heartSlotRemoved: heroTrack != nil)
         let orb = OnAirOrbPresentation.resolve(content: content, isOnAir: dj.state.isOnAir, pose: .openDuoSpread)
         return ZStack(alignment: .topLeading) {
             JRailChrome(placement: placement, title: jRailTitle, station: jRailStation, tier: tier,
