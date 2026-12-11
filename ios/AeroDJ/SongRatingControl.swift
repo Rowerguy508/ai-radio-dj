@@ -77,6 +77,12 @@ struct SongRatingButton: View {
     let controller: SongRatingController
     let track: TrackInfo
     var ink: Color
+    /// #537 keeps `nowPlaying.rating` for the closed ⋯ row; the J's heart uses its own id.
+    var identifier = "nowPlaying.rating"
+    /// The first-time "Rate" text. The J's 44 pt heart lane has no room for it.
+    var showsFirstTimeLabel = true
+    /// The J's heart reads "Favourite, current: …", so "Rate song" finds only the ⋯ row (#537).
+    var readsAsFavourite = false
     @State private var confirmingClearStation = false
 
     var body: some View {
@@ -103,7 +109,7 @@ struct SongRatingButton: View {
             HStack(spacing: 6) {
                 Image(systemName: SongRatingPresentation.symbol(current))
                     .font(.body.weight(.semibold))
-                if !controller.labelSeen {
+                if showsFirstTimeLabel && !controller.labelSeen {
                     Text(SongRatingPresentation.firstTimeLabel).font(.subheadline.weight(.semibold))
                 }
             }
@@ -112,8 +118,9 @@ struct SongRatingButton: View {
             .contentShape(Rectangle())
         }
         .menuIndicator(.hidden)
-        .accessibilityLabel(SongRatingPresentation.accessibilityLabel(current))
-        .accessibilityIdentifier("nowPlaying.rating")
+        .accessibilityLabel(readsAsFavourite ? SongRatingPresentation.favouriteAccessibilityLabel(current)
+                                              : SongRatingPresentation.accessibilityLabel(current))
+        .accessibilityIdentifier(identifier)
         .confirmationDialog(SongRatingPresentation.clearStationTitle, isPresented: $confirmingClearStation,
                             titleVisibility: .visible) {
             Button(SongRatingPresentation.clearStationTitle, role: .destructive) {

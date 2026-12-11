@@ -252,8 +252,14 @@ enum StudioCaptureScenario: String {
             var playing = PlaybackFixtures.playing
             playing.canSeek = true
             return playing
-        case .railDLandscapeSpreadVoiceUnavailable, .railDLandscapeCentredVoiceUnavailable,
-             .railDLandscapeSidebarVoiceUnavailable:
+        case .railDLandscapeSpreadVoiceUnavailable:
+            // The song plays on; the DJ line could not (speechFailed, the caption style). The
+            // spread is the J, which checks the fixture song, so the playing song stays (-Nova).
+            var playing = PlaybackFixtures.playing
+            playing.canSeek = true
+            playing.error = PlaybackFixtures.recoverableError.error
+            return playing
+        case .railDLandscapeCentredVoiceUnavailable, .railDLandscapeSidebarVoiceUnavailable:
             // The song plays on; the DJ line could not (speechFailed, the caption style).
             var failed = PlaybackFixtures.recoverableError
             failed.canSeek = true

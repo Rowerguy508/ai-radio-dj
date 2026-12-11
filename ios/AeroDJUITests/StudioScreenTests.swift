@@ -156,7 +156,8 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(shows(app, "Morning Light"), "Now Playing shows the fixture song")
         XCTAssertTrue(shows(app, "TEST STATION"), "Capture mode is always labelled")
         XCTAssertTrue(app.buttons["transport.playPause"].isHittable)
-        XCTAssertTrue(app.buttons["transport.skip"].isHittable)
+        XCTAssertTrue(app.buttons["transport.next"].isHittable, "Next is the column's forward control")
+        XCTAssertFalse(app.buttons["transport.skip"].exists, "the J has no second Skip")
         // Nothing is speaking, so nothing may say On Air.
         XCTAssertFalse(shows(app, "On Air"))
         // #537 declutter: the closed player has no NEXT row, no Playing-from row (its Queue and
@@ -164,9 +165,8 @@ final class StudioScreenTests: XCTestCase {
         let any = app.descendants(matching: .any)
         XCTAssertFalse(any["folded.outer.upNext"].exists, "#537: no NEXT row when closed")
         XCTAssertFalse(shows(app, "Playing from"), "#537: no Playing-from row when closed")
-        // Mockup D (-Nova): Queue moved from ⋯ to the rail; Tune stays in ⋯.
-        XCTAssertTrue(app.buttons["queue.affordance"].isHittable, "D: Queue is a rail button")
-        XCTAssertTrue(any["folded.closedRail"].buttons["queue.affordance"].exists, "D: Queue on the rail")
+        // The integrated J keeps Queue inside ⋯, with Tune.
+        XCTAssertFalse(app.buttons["queue.affordance"].exists, "Queue is in ⋯, not a second rail button")
         XCTAssertFalse(app.buttons["transport.tune"].exists, "#537: Tune is in ⋯, not on the closed screen")
         XCTAssertFalse(any["dj.micDown"].exists, "#537: no Mic down chip")
         XCTAssertTrue(any["station.title"].exists, "the header still names the station")
@@ -178,12 +178,9 @@ final class StudioScreenTests: XCTestCase {
         XCTAssertTrue(closedMenuItem(app, "transport.tune", labelPrefix: "Tune station").waitForExistence(timeout: 5),
                       "Tune in ⋯\n\(app.debugDescription)")
         save(app, "closed-more-menu")
-        // Close the menu, then use the rail's Queue.
-        closeClosedMore(app, row: closedMenuItem(app, "transport.tune", labelPrefix: "Tune station"))
-        let queue = app.buttons["queue.affordance"].firstMatch
-        XCTAssertTrue(queue.waitForExistence(timeout: 5))
-        // Nothing (a sheet, the menu) may sit over the rail's Queue, or the tap goes nowhere.
-        XCTAssertTrue(queue.isHittable, "the rail's Queue is covered: \(queue.frame)\n\(app.debugDescription)")
+        // Queue lives in ⋯ on the integrated J.
+        let queue = closedMenuItem(app, "queue.affordance", labelPrefix: "Queue")
+        XCTAssertTrue(queue.waitForExistence(timeout: 5), "Queue missing from ⋯\n\(app.debugDescription)")
         queue.tap()
         XCTAssertTrue(app.segmentedControls["workspace.segment"].waitForExistence(timeout: 5),
                       "Queue did not open the queue sheet\n\(app.debugDescription)")
@@ -1295,13 +1292,11 @@ final class StudioScreenTests: XCTestCase {
                            "a phone-width layout does not show the up-next timeline")
             let play = app.buttons["transport.playPause"]
             let ready = app.descendants(matching: .any)["dj.ready"]
-            // Mockup D (-Nova): Play/Pause is on the full-height trailing rail, so it is beside
-            // the DJ line, never over it: the line sits in the column leading of the rail.
-            let rail = app.descendants(matching: .any)["folded.closedRail"]
-            XCTAssertTrue(rail.exists, "D: the closed rail\n\(app.debugDescription)")
-            XCTAssertTrue(rail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY)), "D: play on the rail")
-            XCTAssertLessThanOrEqual(ready.frame.maxX, rail.frame.minX + 1,
-                                     "the DJ line stays in the column, clear of the rail")
+            let rail = app.descendants(matching: .any)["jrail.container"]
+            XCTAssertTrue(rail.waitForExistence(timeout: 5), "the J rail\n\(app.debugDescription)")
+            XCTAssertTrue(rail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY)), "play is on the J")
+            XCTAssertFalse(ready.frame.intersects(play.frame), "the DJ line overlaps Pause")
+            XCTAssertLessThanOrEqual(ready.frame.maxX, play.frame.minX + 1, "the DJ line stays leading of the column")
         }
         XCTAssertTrue(app.buttons["transport.playPause"].exists)
         save(app, isOpenLayout ? "open-ready-no-break" : "closed-ready-line")
@@ -1364,13 +1359,13 @@ final class StudioScreenTests: XCTestCase {
         let frames = "window \(window) onAir \(pill) scrubber \(scrubber.frame) play \(play.frame)"
         XCTAssertGreaterThanOrEqual(pill.minY, window.minY, "ON AIR on screen without scrolling: \(frames)")
         XCTAssertLessThanOrEqual(pill.maxY, window.maxY, "ON AIR on screen without scrolling: \(frames)")
-        // Mockup D (-Nova): the scrubber and the transport are on the trailing rail, so ON AIR
-        // is pinned in the column leading of them rather than above them.
-        let rail = any["folded.closedRail"]
-        XCTAssertTrue(rail.exists, "D: the closed rail\n\(app.debugDescription)")
+        // The J holds the scrubber. ON AIR stays leading of the column.
+        let rail = any["jrail.container"]
+        XCTAssertTrue(rail.exists, "the J rail\n\(app.debugDescription)")
         XCTAssertTrue(rail.frame.contains(CGPoint(x: scrubber.frame.midX, y: scrubber.frame.midY)),
-                      "D: the scrubber is on the rail: \(frames)")
-        XCTAssertLessThanOrEqual(pill.maxX, rail.frame.minX + 1, "ON AIR clear of the rail's scrubber and transport: \(frames)")
+                      "the scrubber is on the J: \(frames)")
+        XCTAssertFalse(pill.intersects(play.frame), "ON AIR overlaps Pause: \(frames)")
+        XCTAssertLessThanOrEqual(pill.maxX, play.frame.minX + 1, "ON AIR stays leading of the column: \(frames)")
         XCTAssertTrue(play.isHittable, "Play/pause stays reachable at AX5")
         // #345 review: the pinned pill must not cover the TEST STATION tag (capture mode
         // always shows it; a real station has none, so only check it when it exists).
@@ -1810,15 +1805,89 @@ final class StudioScreenTests: XCTestCase {
 
     /// Closes ⋯ after a rating-label check so the next tap can hit Undo, and so the
     /// undone screenshot is the player rather than the open menu.
+    ///
+    /// The dismissing tap does not rely on a fixed screen position (a fixed point landed on
+    /// the menu's Connections row once ⋯ moved, run 48592045999). It reads the open menu's
+    /// frame, taps the point on screen farthest from the menu, every control and the rail,
+    /// then waits for the menu to go. If the frame can't be read it tries ⋯ itself and two
+    /// fixed points in the empty band under the header, at most four taps, and then fails
+    /// with the app tree (-Nova).
     @MainActor
-    private func closeRatingMenu(_ app: XCUIApplication) {
+    private func closeRatingMenu(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
         guard !isOpenLayout else { return }
+        let row = closedMenuItem(app, "nowPlaying.rating", labelPrefix: "Rate song")
+        guard row.exists else { return }  // no menu is open
+        func tap(_ point: CGPoint) {
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: point.x, dy: point.y)).tap()
+        }
+        if let point = ratingMenuDismissPoint(app, openRow: row) {
+            tap(point)
+            if row.waitForNonExistence(timeout: 2) { return }
+        }
+        // Frame unreadable, or the tap did not close it: bounded fallbacks, no loops.
         let more = app.buttons["folded.more"]
         if more.exists && more.isHittable {
             more.tap()
-            return
+            if row.waitForNonExistence(timeout: 2) { return }
         }
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.55)).tap()
+        let size = app.frame.size
+        for normalized in [CGVector(dx: 0.5, dy: 0.17), CGVector(dx: 0.35, dy: 0.2)] {
+            tap(CGPoint(x: size.width * normalized.dx, y: size.height * normalized.dy))
+            if row.waitForNonExistence(timeout: 2) { return }
+        }
+        XCTAssertFalse(row.exists, "⋯ menu did not close\n\(app.debugDescription)", file: file, line: line)
+    }
+
+    /// A point in the app's coordinates that is outside the open ⋯ menu, ⋯, the rail, the toast
+    /// and every other control, chosen as the grid point with the most clearance from them.
+    /// Nil when the tree can't be read or nothing has at least 16 pt of clearance.
+    @MainActor
+    private func ratingMenuDismissPoint(_ app: XCUIApplication, openRow: XCUIElement) -> CGPoint? {
+        guard let tree = try? app.snapshot() else { return nil }
+        let screen = app.frame
+        let rowFrame = openRow.frame
+        guard screen.width > 1, screen.height > 1, rowFrame.width > 1, rowFrame.height > 1 else { return nil }
+        let interactive: Set<XCUIElement.ElementType> = [.button, .switch, .slider, .textField, .secureTextField,
+                                                         .searchField, .link, .cell, .stepper, .segmentedControl,
+                                                         .picker, .pickerWheel, .menuItem, .menu]
+        let named: Set<String> = ["jrail.container", "nowPlaying.ratingToast", "folded.more"]
+        var blockers: [CGRect] = []
+        var menu = rowFrame
+        func walk(_ node: XCUIElementSnapshot) {
+            let frame = node.frame
+            let usable = frame.width > 1 && frame.height > 1 && frame.width < screen.width * 0.9 && frame.origin.x.isFinite
+            if usable && (interactive.contains(node.elementType) || named.contains(node.identifier)) {
+                blockers.append(frame)
+                // The menu's container, and the rows that sit in the same band as the rating row.
+                let sameBand = frame.minX < rowFrame.maxX && frame.maxX > rowFrame.minX
+                    && abs(frame.midY - rowFrame.midY) < 320
+                if node.elementType == .menu || (node.elementType == .button && sameBand
+                                                 && frame.height < 120 && node.identifier != "folded.more") {
+                    menu = menu.union(frame)
+                }
+            }
+            node.children.forEach(walk)
+        }
+        walk(tree)
+        blockers.append(menu)
+        func clearance(_ point: CGPoint, _ rect: CGRect) -> CGFloat {
+            let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+            let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+            return (dx * dx + dy * dy).squareRoot()
+        }
+        var best: (point: CGPoint, clearance: CGFloat)?
+        // Keep off the status bar, the home indicator and the screen edges.
+        let top = screen.minY + 70, bottom = screen.maxY - 50
+        for xStep in 1...13 {
+            for yStep in 0...20 {
+                let point = CGPoint(x: screen.minX + screen.width * CGFloat(xStep) / 14,
+                                    y: top + (bottom - top) * CGFloat(yStep) / 20)
+                let room = blockers.map { clearance(point, $0) }.min() ?? 0
+                if room > (best?.clearance ?? 0) { best = (point, room) }
+            }
+        }
+        guard let found = best, found.clearance >= 16 else { return nil }
+        return found.point
     }
 
     /// The never toast while it is still on screen. The ratingNever fixture holds it, so this shot is not racing the 6s dismissal. No Undo tap.
@@ -2059,9 +2128,14 @@ final class StudioScreenTests: XCTestCase {
         // Mockup D (-Nova): the closed screen's full-height `folded.closedRail` (sort priority 0
         // after the column) is the same case.
         let openRail = app.descendants(matching: .any)["folded.systemBar"]
+        let jRail = app.descendants(matching: .any)["jrail.container"]
         let rail = openRail.exists ? openRail : app.descendants(matching: .any)["folded.closedRail"]
+        let onJRail = jRail.exists && jRail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY))
         let onRail = rail.exists && rail.frame.contains(CGPoint(x: play.frame.midX, y: play.frame.midY))
-        if onRail {
+        if onJRail {
+            XCTAssertLessThanOrEqual(titleEl.frame.maxX, play.frame.minX + 1,
+                                     "\(title) is left of Pause on the J")
+        } else if onRail {
             XCTAssertLessThanOrEqual(titleEl.frame.maxX, rail.frame.minX + 1, "\(title) is in a column read before the rail transport")
         } else {
             XCTAssertLessThan(titleEl.frame.minY, play.frame.minY, "\(title) is read before the transport")
@@ -2069,10 +2143,13 @@ final class StudioScreenTests: XCTestCase {
         if let status {
             let statusEl = tightest(app, status)
             XCTAssertTrue(statusEl.exists, status)
-            XCTAssertLessThanOrEqual(titleEl.frame.minY, statusEl.frame.minY, "\(title) is read before \(status)")
-            if onRail {
+            if onJRail {
+                XCTAssertFalse(statusEl.frame.intersects(play.frame), "\(status) overlaps Pause")
+            } else if onRail {
+                XCTAssertLessThanOrEqual(titleEl.frame.minY, statusEl.frame.minY, "\(title) is read before \(status)")
                 XCTAssertLessThanOrEqual(statusEl.frame.maxX, rail.frame.minX + 1, "\(status) is in a column read before the rail transport")
             } else {
+                XCTAssertLessThanOrEqual(titleEl.frame.minY, statusEl.frame.minY, "\(title) is read before \(status)")
                 XCTAssertLessThanOrEqual(statusEl.frame.minY, play.frame.minY, "\(status) is read before the transport")
             }
         }
@@ -2368,11 +2445,12 @@ final class StudioScreenTests: XCTestCase {
             XCTAssertTrue(any["layout.compact"].waitForExistence(timeout: 8), app.debugDescription)
             XCTAssertFalse(any["layout.studio"].exists)
             let play = app.buttons["transport.playPause"]
-            let skip = app.buttons["transport.skip"]
+            let advance = app.buttons["jrail.container"].exists
+                ? app.buttons["transport.next"] : app.buttons["transport.skip"]
             XCTAssertTrue(play.waitForExistence(timeout: 8))
-            XCTAssertTrue(skip.waitForExistence(timeout: 8))
+            XCTAssertTrue(advance.waitForExistence(timeout: 8))
             try assertInside(play, box: box, leading: leading, trailing: trailing, name: "play")
-            try assertInside(skip, box: box, leading: leading, trailing: trailing, name: "skip")
+            try assertInside(advance, box: box, leading: leading, trailing: trailing, name: "advance")
             XCTAssertTrue(play.isHittable, "play is not hittable")
             if sideBar {
                 let bar = any["folded.systemBar"]
