@@ -112,6 +112,11 @@
 #                                   A poll does not start the next tick until this catches up
 #                                   or the command has exited, so the result does not depend on
 #                                   how slow the runner is to schedule either process.
+#   DUO_LAUNCH_ACK_REFUSE           test-only. pace() counts the tick and reports the ack
+#                                   missed immediately. It does not wait on the wall clock.
+#                                   Unset in production; not in ios.yml.
+# The fake-clock fifos (decide, tick, cmdwait) are created in the
+# per-run work directory from mktemp and removed by the EXIT trap.
 #   DUO_LAUNCH_FORCE_SIGNAL_PID     test-only, and only when DUO_LAUNCH_FAKE_CLOCK is set.
 #                                   The pid-only kill signals this instead of cmd_pid.
 #                                   Without the fake clock it is ignored and one skip line
@@ -261,6 +266,9 @@ cleanup() {
     wait "$copier_killer_pid" 2>/dev/null || true
   fi
   if [[ -n $log_pid ]]; then kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null; fi
+  # Drop the write ends so a command blocked on cmdwait sees EOF, then
+  # remove the fifos with the rest of the work directory.
+  exec 3>&- 4>&- 5>&- 2>/dev/null || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -316,34 +324,28 @@ pace() {
   t=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
   t=$(( t + 1 ))
   echo "$t" > "$DUO_LAUNCH_FAKE_CLOCK"
+  note_tick
+  # The hook is the event. The clock tick above is that event, not a
+  # wall-clock give-up. A late ack must not move the clock by itself.
+  if [[ -n ${DUO_LAUNCH_ACK_REFUSE:-} ]]; then
+    echo "::error::ui-launch-watchdog: fake clock ack did not reach $t" >&2
+    return 0
+  fi
   if [[ -z ${DUO_LAUNCH_FAKE_CLOCK_ACK:-} ]]; then
     # No handshake (copier-death cases). Yield once so the copier killer,
-    # which watches this same file, is scheduled. The tick is still 1.
+    # blocked on the tick fifo, is scheduled. The tick is still 1.
     sleep 0.01
     return
   fi
-  local wall
-  wall=$(mono_now)
+  # The ack, or the command exiting, is the event. This yield is not a
+  # give-up and does not advance the clock again.
   while cmd_alive; do
     a=$(cat "$DUO_LAUNCH_FAKE_CLOCK_ACK" 2>/dev/null || echo 0)
     case $a in
       ''|*[!0-9]*) a=0 ;;
     esac
     [[ $a -ge $t ]] && return 0
-    # The command acks within a few yields, after it prints the step line
-    # (hold_until leaves that tick unacked on purpose). A missing ack must
-    # not sit until the Duo step's 5 minute timeout (run 47777726925, job
-    # 146490189847: no FAIL line, then an orphan bash). Giving up at 1s,
-    # or after 200 sleep 0.01 yields, fires while that print is still
-    # scheduled. 200 fast yields are ~2s. On the Duo each yield was late,
-    # so the same cap printed "ack did not reach" at 51s and 25s and
-    # healthy still exited 0 (job 149346441366). The ack itself is the
-    # fast path. 60s is only the hang guard.
-    if mono_deadline "$wall" "${DUO_LAUNCH_ACK_GUARD_SECONDS:-60}"; then
-      echo "::error::ui-launch-watchdog: fake clock ack did not reach $t" >&2
-      return 0
-    fi
-    sleep "${DUO_LAUNCH_ACK_SLEEP:-0.01}"
+    sleep 0.05
   done
 }
 
@@ -351,7 +353,7 @@ pace() {
 # that many seconds and yields until the command has exited or is clearly
 # still alive (a trap that exits 0 runs; a process that ignores TERM does not).
 wait_kill() {
-  local i t
+  local t a target
   if [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     # The line is the test's proof that this sleep ran. Wall time is not:
     # on a booted Duo, ps_bounded's 2s cap plus the monitor's poll add up
@@ -365,12 +367,26 @@ wait_kill() {
   fi
   if (( KILL_WAIT > 0 )); then
     t=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
-    echo $(( t + KILL_WAIT )) > "$DUO_LAUNCH_FAKE_CLOCK"
+    target=$(( t + KILL_WAIT ))
+    echo "$target" > "$DUO_LAUNCH_FAKE_CLOCK"
+    note_tick
+  else
+    target=0
   fi
-  i=0
-  while cmd_alive && (( i < 200 )); do
-    sleep 0.01
-    i=$(( i + 1 ))
+  # KILL_WAIT is a count of fake ticks the command acks, not wall yields.
+  while cmd_alive; do
+    if (( KILL_WAIT == 0 || target == 0 )); then
+      break
+    fi
+    if [[ -z ${DUO_LAUNCH_FAKE_CLOCK_ACK:-} ]]; then
+      break
+    fi
+    a=$(cat "$DUO_LAUNCH_FAKE_CLOCK_ACK" 2>/dev/null || echo 0)
+    case $a in
+      ''|*[!0-9]*) a=0 ;;
+    esac
+    (( a >= target )) && break
+    sleep 0.05
   done
 }
 
@@ -404,7 +420,17 @@ ps_state_alive() {
   # Skip only for the leader that timed out. A new pid has not been
   # looked at, even when nothing unset the memo (CASE ps-retry-for-pid,
   # 6.767s with the pid unchecked).
-  if [[ -n ${cmd_ps_retry_at:-} && ${cmd_ps_retry_for:-} == "$cmd_pid" ]] && (( SECONDS < cmd_ps_retry_at )); then
+  # Fake clock: skip until the command has acked 3 more ticks. Real
+  # clock: bash SECONDS, the production backoff.
+  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+    if [[ -n ${cmd_ps_retry_clock:-} && ${cmd_ps_retry_for:-} == "$cmd_pid" ]]; then
+      local nowv
+      nowv=$(now)
+      if (( nowv < cmd_ps_retry_clock )); then
+        return 0
+      fi
+    fi
+  elif [[ -n ${cmd_ps_retry_at:-} && ${cmd_ps_retry_for:-} == "$cmd_pid" ]] && (( SECONDS < cmd_ps_retry_at )); then
     return 0
   fi
   st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null)
@@ -413,7 +439,11 @@ ps_state_alive() {
     if [[ -n ${work:-} ]]; then
       : > "$work/ps_timed_out"
     fi
-    cmd_ps_retry_at=$((SECONDS + 3))
+    if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+      cmd_ps_retry_clock=$(( $(now) + 3 ))
+    else
+      cmd_ps_retry_at=$((SECONDS + 3))
+    fi
     cmd_ps_retry_for=$cmd_pid
     # Test hook, not DUO_LAUNCH_RELAUNCH_CMD. The new leader is adopted and
     # the backoff variables are left set. The skip must compare the pid.
@@ -782,6 +812,17 @@ fake_clock_hook() {
   return 1
 }
 
+# ps state Z means the leader has already exited. KILL must not replace
+# that status (natural EOF, CASE zombie-eof). A live state is not Z.
+leader_is_zombie() {
+  local st
+  st=$(ps_bounded -o state= -p "$cmd_pid" 2>/dev/null || true)
+  case $st in
+    *Z*) return 0 ;;
+  esac
+  return 1
+}
+
 # TERM, then KILL after KILL_WAIT, every live member of the command's group.
 # Called when the copier is gone or a recovery ends, including after the
 # leader has exited: `sleep 300 &` outlives `exec yes` and holds the fifo.
@@ -832,7 +873,7 @@ stop_command_tree() {
     if cmd_alive; then
       signal_checked TERM pid "$signal_pid"
       wait_kill
-      if cmd_alive; then
+      if cmd_alive && ! leader_is_zombie; then
         signal_checked KILL pid "$signal_pid"
       fi
     fi
@@ -846,7 +887,9 @@ stop_command_tree() {
   # 15s fake-clock cap, and after grace has already been decided.
   if pid_above_one "$pgid" && kill -0 -- "-$pgid" 2>/dev/null; then
     wait_kill
-    signal_checked KILL pgid "$pgid"
+    if pid_above_one "$pgid" && kill -0 -- "-$pgid" 2>/dev/null && ! leader_is_zombie; then
+      signal_checked KILL pgid "$pgid"
+    fi
   fi
 }
 
@@ -873,9 +916,8 @@ bounded() {
   local seconds=$1
   shift
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    local start nowv pid line wall0
+    local start nowv pid line
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
-    wall0=$(mono_now)
     case $start in
       ''|*[!0-9]*) start=0 ;;
     esac
@@ -899,20 +941,15 @@ bounded() {
         ''|*[!0-9]*) nowv=$start ;;
       esac
       # No ps in this loop: on the Duo runner that is seconds per call.
-      # Kill when the injected clock has moved by the bound (the same
-      # number production's perl alarm uses). Wall time is only the hang
-      # guard. A 2s wall kill, and 200 yields of sleep 0.01 (also about
-      # 2s when sleep is on time), both killed a simctl that was slow to
-      # start, before terminate wrote KILLED. Grace then fail-fasted a
-      # recoverable hang (job 149788190274, #789: "still stuck 3 s",
-      # exit 124). A healthy simctl is done when it exits. 30s only
-      # bounds a child that never exits and never moves the clock.
-      if (( nowv - start >= seconds )) || mono_deadline "$wall0" "${DUO_LAUNCH_BOUNDED_WALL_SECONDS:-30}"; then
+      # Kill when the injected clock has moved by the production bound,
+      # or when fail-fast is already recorded. A wall kill at 2s or 30s
+      # stopped a simctl that was only slow to start (job 149788190274).
+      if (( nowv - start >= seconds )) || [[ -e $work/failfast ]]; then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         return 142
       fi
-      sleep "${DUO_LAUNCH_YIELD_SLEEP:-0.01}"
+      sleep 0.05
     done
     wait "$pid"
     return $?
@@ -944,6 +981,8 @@ fail_fast() {
   echo "::error::Duo UI launch watchdog: ${why}. Failing fast instead of waiting for the test allowance (test: ${test:-unknown}). The simulator is shut down and xcodebuild stopped; see the log above for the last recorded step."
   echo "AERODJ-LAUNCH-WATCHDOG-FAILFAST: ${why}"
   : > "$work/failfast"
+  # Shutdown before decide. The parent is blocked on the decide fifo and
+  # will exit as soon as it wakes, so the simctl call has to finish first.
   bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" shutdown "$udid" >/dev/null 2>&1 || true
   # Only record a stop if the command is still running. A recovered xcodebuild
   # may already have exited 65 (launch() unblocked) while the grace timer also
@@ -955,6 +994,7 @@ fail_fast() {
   # member cannot keep the log fifo open. failfast_stopped is set only
   # when the leader was still alive, so a recovered 65 stays 65.
   stop_command_tree
+  decide
 }
 
 skip_failfast() {
@@ -962,6 +1002,7 @@ skip_failfast() {
   if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
     : > "$DUO_LAUNCH_GRACE_SKIP_FILE"
   fi
+  decide
 }
 
 monitor() {
@@ -1006,6 +1047,7 @@ monitor() {
         skip_failfast
         stop_command_tree
       fi
+      decide
       return
     fi
     # Logs can no longer be updated; do not keep waiting for a hung writer.
@@ -1030,6 +1072,7 @@ monitor() {
         else
           stop_command_tree
         fi
+        decide
         return
       fi
     fi
@@ -1038,6 +1081,7 @@ monitor() {
       if [[ -z $killed_at ]]; then
         # Leader exited. Group members can still hold the fifo.
         stop_command_tree
+        decide
         return
       fi
       pace
@@ -1071,6 +1115,7 @@ monitor() {
       else
         stop_command_tree
       fi
+      decide
       return
     fi
     if [[ -n $state_file ]]; then echo $((used + 1)) > "$state_file"; fi
@@ -1102,6 +1147,17 @@ monitor() {
 # makes the command's pid (after the setpgrp exec) the process that opened
 # the fifo, not a process-substitution wrapper, under bash 3.2. Open the
 # reader first so the command's open-for-write does not hang.
+# Fake-clock wakeups. All four fifos live in this mktemp directory and
+# are removed by cleanup. RDWR keeps an open from blocking and keeps a
+# read from seeing EOF while this process holds the write end. CLOEXEC
+# so the command does not inherit the write ends; it opens cmdwait and
+# acked by path. Closing them in cleanup is the command's EOF.
+mkfifo "$work/decide" "$work/tick" "$work/cmdwait"
+exec 3<>"$work/decide"
+exec 4<>"$work/tick"
+exec 5<>"$work/cmdwait"
+export DUO_LAUNCH_CMDWAIT="$work/cmdwait"
+perl -e 'use Fcntl; for (3,4,5) { fcntl($_, F_SETFD, FD_CLOEXEC) or die $! }'
 mkfifo "$work/out"
 # The subshell is what blocks in open(fifo). Doing that open in the parent
 # (macOS bash 3.2 applies a background redirection before fork) never reaches
@@ -1154,6 +1210,14 @@ mono_deadline() {
   ' "$1" "$2"
 }
 
+# One byte on the decide fifo. The parent blocks on that fifo instead of
+# polling. Defined before the monitor is forked.
+decide() { echo x >&3 2>/dev/null || true; }
+# One byte per fake tick, for the copier killer (fd 4) and the command (fd 5).
+note_tick() {
+  echo x >&4 2>/dev/null || true
+  echo x >&5 2>/dev/null || true
+}
 monitor &
 monitor_pid=$!
 
@@ -1166,28 +1230,27 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
       case $start in
         ''|*[!0-9]*) start=0 ;;
       esac
-      spins=0
-      wall=$(mono_now)
-      while :; do
-        cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo 0)
+      need=$DUO_LAUNCH_KILL_COPIER_SECONDS
+      case $need in
+        ''|*[!0-9]*) need=1 ;;
+      esac
+      # Block on the tick fifo. Each pace() writes one byte after it
+      # advances the clock. No wall cap and no spin cap.
+      exec 7<"$work/tick"
+      while true; do
+        cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo "$start")
         case $cur in
           ''|*[!0-9]*) cur=$start ;;
         esac
-        [[ $(( cur - start )) -ge $DUO_LAUNCH_KILL_COPIER_SECONDS ]] && break
-        # The monitor is what advances the clock. If it never does, still
-        # kill the copier. 200 yields are that backstop. A 5s wall cap
-        # fires while a slow host has not ticked yet (the same shape as
-        # the reap loop on job 149757593702). 90s is only the hang guard.
-        spins=$((spins + 1))
-        if mono_deadline "$wall" 90; then
-          echo "FAIL: copier-killer loop hit its hang guard" >&2
+        if (( cur - start >= need )); then
           break
         fi
-        if (( spins >= 200 )); then
+        if ! read -r _ <&7; then
           break
         fi
-        sleep 0.01
       done
+      exec 7<&-
+      echo "ui-launch-watchdog: copier kill after $((cur - start)) fake ticks" >&2
     else
       sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"
     fi
@@ -1196,11 +1259,15 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
     # open so the copier does not see EOF. reap must not wait on that
     # still-live pid (bash 3.2 wait blocks). Cleanup kills this sleeper.
     if [[ -n ${DUO_LAUNCH_COPIER_KILL_DELAY:-} ]]; then
-      exec 3>"$work/out" || true
+      # fd 3 is the decide fifo. Hold the log fifo on fd 8.
+      exec 8>"$work/out" || true
       sleep "$DUO_LAUNCH_COPIER_KILL_DELAY"
-      exec 3>&-
+      exec 8>&-
     fi
     kill -KILL "$log_pid" 2>/dev/null
+    # Wake the parent. With the macOS zombie lie, the monitor's kill -0
+    # still looks live, so it never writes the decide fifo itself.
+    echo x >&3 2>/dev/null || true
   ) &
   copier_killer_pid=$!
 fi
@@ -1209,28 +1276,11 @@ fi
 # has recorded the fail-fast skip (command already exited at grace). A
 # sleep race (parent reaps before grace) would miss that path.
 if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
-  waited=0
-  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    # Yield until the monitor records the skip. The iteration cap is the
-    # backstop. 8s of wall time fires before a slow host records the skip
-    # (job 149757593702: healthy still running at 28s). 90s is only the
-    # hang guard.
-    wall=$(mono_now)
-    while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt 200 ]]; do
-      if mono_deadline "$wall" 90; then
-        echo "FAIL: grace-skip loop hit its hang guard" >&2
-        break
-      fi
-      sleep 0.01
-      waited=$((waited + 1))
-    done
-  else
-    bound=$((GRACE + HANG + 10))
-    while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt $bound ]]; do
-      sleep 1
-      waited=$((waited + 1))
-    done
-  fi
+  # Block until the monitor records the skip and writes the decide fifo.
+  # The step's own cap is the only wall bound.
+  while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE ]]; do
+    read -r _ <&3 || break
+  done
 fi
 # Reap the command. If the copier is gone, stop the group even when the
 # leader has already died (the loop never runs in that case). A natural
@@ -1305,15 +1355,11 @@ reap_copier_if_dead() {
   reap_copier_now
 }
 
-reap_spins=0
 reap_deadline=0
-reap_start=$(mono_now)
 # Fail-fast is already recorded. Signal the leader's group and leave.
 # The group id is the leader pid (setpgid). No ps. An unreaped leader
 # still holds the log fifo, so the copier stays up, and macOS kill -0
-# stays true. The jobs row may not say Done. This loop then ran until
-# its hang guard and exited 2, after FAILFAST was already printed
-# (iOS run 48743483872, job 149842882726, CASE e2e-repeat, 112s, want 124).
+# stays true (iOS run 48743483872, job 149842882726).
 stop_failfast_leader() {
   local self_pgid
   self_pgid=$(perl -e 'print getpgrp')
@@ -1324,81 +1370,65 @@ stop_failfast_leader() {
     fi
   fi
 }
-while true; do
-  # Test hook. A recovery starts a new leader. The ps timeout memo is for
-  # the pid that timed out; the parent records the new pid here.
+# Test hook. A recovery starts a new leader. The ps timeout memo is for
+# the pid that timed out; the parent records the new pid here.
+maybe_relaunch() {
   if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} && -f ${work}/ps_timed_out && ! -s ${work}/relaunched_pid ]]; then
     echo "$cmd_pid" > "$work/relaunch_old"
     perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$DUO_LAUNCH_RELAUNCH_CMD" >/dev/null 2>&1 &
     echo $! > "$work/relaunched_pid"
     cmd_pid=$(tr -dc '0-9' < "$work/relaunched_pid")
-    unset cmd_ps_retry_at cmd_ps_retry_for
+    unset cmd_ps_retry_at cmd_ps_retry_for cmd_ps_retry_clock
   fi
-  # Copier death is a kill -0. cmd_alive is a ps. Check the copier first so
-  # a wedged ps cannot sit in front of the lost-copier path (and in front of
-  # fake_clock_hook) for the whole ps. Nightly 48142643560: that order plus
-  # a deferred SIGALRM made the no-clock FORCE_SIGNAL_PID case exit 142
-  # before the skip line.
-  # kill -0 is not an exit for a macOS zombie: it stays true until this
-  # shell reaps. The jobs table is (fake_cmd_gone). ps is not used here.
-  # cmd_alive's ps on every pass starved the monitor on the booted Duo
-  # (iOS run 48220643242: CASE ps-state-block-alive exited 0, want 124,
-  # sleep 30 finished before fail-fast). The monitor is the ps poll.
-  # This loop is entered while the command is still running (setpgrp exec
-  # above). A live leader stays here and keeps the copier kill -0 check.
-  # The 2s deadline runs only when the jobs table already says the leader
-  # is gone and DUO_LAUNCH_REAP_HOLD suppressed that break (Echo on #776,
-  # Echo/Fry on #779).
-  # Reap first. A macOS zombie still answers kill -0, so the break below
-  # never fires and the monitor's POLL sleep is what eventually TERMs the
-  # command (run 48417781804: 4s copier kill, then polls, exit 143 at 12s).
-  # REAP_HOLD is only waiting out the 2s deadline. A state ps here is a
-  # 2s cap on every spin while the copier job looks finished (run
-  # 48446168945, CASE reap-deadline, 11s).
+}
+# 0 when this pass should leave the loop. REAP_HOLD suppresses copier
+# death and the jobs table. Fail-fast is never suppressed.
+reap_should_leave() {
+  maybe_relaunch
   if [[ -e $work/failfast ]]; then
     stop_failfast_leader
-    break
+    return 0
   fi
-  if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]]; then
-    reap_copier_if_dead
+  if [[ -n ${DUO_LAUNCH_REAP_HOLD:-} ]]; then
+    return 1
   fi
-  if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && [[ -n $log_pid ]] && { [[ $copier_reaped -eq 1 ]] || ! kill -0 "$log_pid" 2>/dev/null; }; then
-    break
+  reap_copier_if_dead
+  if [[ -n $log_pid ]] && { [[ $copier_reaped -eq 1 ]] || ! kill -0 "$log_pid" 2>/dev/null; }; then
+    return 0
   fi
-  if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && fake_cmd_gone; then
+  if fake_cmd_gone; then
+    return 0
+  fi
+  return 1
+}
+if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
+  # Block on $work/decide. The monitor writes a byte when it decides
+  # (fail-fast, copier gone, command gone). REAP_HOLD still ignores death,
+  # so stuck-reap-hold wakes only on that byte. No sleep and no
+  # mono_deadline (job 149870025949: 1200 spins were 64s before the file
+  # was noticed).
+  while true; do
+    if reap_should_leave; then
       break
     fi
-    reap_spins=$((reap_spins + 1))
-    # The loop runs while a live command still holds the fifo. A healthy
-    # run on a slow Duo is still in that window at 28s (job 149757593702,
-    # exit 2, "still alive after 15s"). 1200 yields of sleep 0.05 are 60s
-    # when sleep is on time, past that run. 90s monotonic is only the
-    # hang guard, and one hung loop stays far under the 10 minute step.
-    if (( reap_spins >= 1200 )) || mono_deadline "$reap_start" 90; then
-      # The file can appear in the same spin as the guard.
-      if [[ -e $work/failfast ]]; then
-        stop_failfast_leader
-        break
-      fi
-      if (( reap_spins >= 1200 )); then
-        echo "FAIL: reap loop hit its iteration bound" >&2
-      else
-        echo "FAIL: reap loop hit its hang guard" >&2
-      fi
-      echo "::error::ui-launch-watchdog: reap loop: fake-clock command still alive" >&2
-      stop_command_tree
-      exit 2
+    read -r _ <&3 || true
+  done
+else
+  # Real clock. The 2s deadline runs only when the jobs table already
+  # says the leader is gone and REAP_HOLD suppressed that break.
+  reap_start=$(mono_now)
+  while true; do
+    if reap_should_leave; then
+      break
     fi
-  elif [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]] && fake_cmd_gone; then
-    break
-  elif [[ -z ${DUO_LAUNCH_FAKE_CLOCK:-} ]] && fake_cmd_gone && mono_deadline "$reap_start" 2; then
-    echo "ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing" >&2
-    reap_deadline=1
-    break
-  fi
-  sleep 0.05
-done
+    if [[ -n ${DUO_LAUNCH_REAP_HOLD:-} ]] && fake_cmd_gone && mono_deadline "$reap_start" 2; then
+      echo "ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing" >&2
+      reap_deadline=1
+      break
+    fi
+    sleep 0.05
+  done
+fi
 if [[ $reap_deadline -eq 1 ]]; then
   # The 2s bound has passed. A state or pgid ps here is another 2s cap,
   # and the monitor treats a capped ps as alive so it calls state ps
