@@ -62,6 +62,9 @@ public final class DJBreakSession {
     private var deliveredBriefing: Set<UUID> = []
     /// Index of the song playing now; breaks after it may be replanned, its own may not.
     private var playing: Int?
+    /// Bumped at the start of every `queueReordered` that suspends. A call that
+    /// resumes and finds a newer value is stale: the later reorder owns `tracks`.
+    private var reorderGeneration = 0
     /// Time left in the playing song, as last reported by `songStarted` or `songSeeked`,
     /// and when that snapshot was taken. `paidVoiceAccessChanged` subtracts
     /// `now() - snapshotAt` so a grant mid-song does not use a stale remaining (#267, Fry).
@@ -965,9 +968,10 @@ public final class DJBreakSession {
     /// and the break is planned again for the new order.
     ///
     /// A break already on air is left alone. `cancelAndWait` suspends on the
-    /// preparer; a natural boundary can take the old break during that hop and
-    /// put it on air. After the await, on-air state is read again. If the break
-    /// aired, the queue is not replaced under it. This does not cut the playing
+    /// preparer. After that await, three things are read again. A newer reorder
+    /// owns the queue. A playing index that moved belongs to the boundary path,
+    /// and this call's track list is not applied. A break that aired during the
+    /// hop keeps the queue it was written for. This does not cut the playing
     /// song: no `songCut`, no `takeBreak(natural: false)`, no `requestStop`.
     public func queueReordered(_ tracks: [DJTrack]) async {
         guard let playing,
@@ -979,10 +983,19 @@ public final class DJBreakSession {
         guard oldNext != newNext else { return }
         if onAir?.afterTrack == playing { return }
 
+        reorderGeneration &+= 1
+        let generation = reorderGeneration
         // The test stands in for a boundary that wins the preparer hop and
-        // takes the break before `cancelAndWait` discards it.
+        // takes the break before `cancelAndWait` discards it, or for a second
+        // reorder / a song start that lands in the same window.
         await testReorderBoundaryWon?()
         await preparer.cancelAndWait(afterTrack: playing)
+        // A newer reorder started while this one was suspended. It owns the queue.
+        guard reorderGeneration == generation else { return }
+        // The song advanced, or a boundary put this break on air. Either way the
+        // captured index is not the song the player is on now, so this snapshot
+        // of `tracks` is not applied. The boundary path owns the new song.
+        guard self.playing == playing else { return }
         if onAir?.afterTrack == playing { return }
 
         self.tracks = tracks
