@@ -802,10 +802,22 @@ stop_command_tree() {
   if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PID:-} ]] && fake_clock_hook DUO_LAUNCH_FORCE_SIGNAL_PID; then
     signal_pid=$DUO_LAUNCH_FORCE_SIGNAL_PID
     self_pgid=
+    # Refuse before any ps. The skip is the pass. A pgid lookup that does
+    # not return, plus the harness SIGALRM deferred across that wait,
+    # killed the shell before this line existed (iOS run 48730160468,
+    # job 149798110232: CASE signal-pid, 83s, exit 142, skip line absent).
+    if ! pid_above_one "$signal_pid"; then
+      signal_checked TERM pid "$signal_pid"
+      return 0
+    fi
   fi
   pgid=
   if [[ -n ${DUO_LAUNCH_FORCE_SIGNAL_PGID:-} ]] && fake_clock_hook DUO_LAUNCH_FORCE_SIGNAL_PGID; then
     pgid=$DUO_LAUNCH_FORCE_SIGNAL_PGID
+    if ! pid_above_one "$pgid"; then
+      signal_checked TERM pgid "$pgid"
+      return 0
+    fi
   fi
   if [[ -z $pgid ]]; then
     pgid=$(ps_bounded -o pgid= -p "$cmd_pid" 2>/dev/null | awk '{print $1; exit}')
@@ -861,7 +873,7 @@ bounded() {
   local seconds=$1
   shift
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    local start nowv pid spins line wall0
+    local start nowv pid line wall0
     start=$(cat "$DUO_LAUNCH_FAKE_CLOCK")
     wall0=$(mono_now)
     case $start in
@@ -869,7 +881,6 @@ bounded() {
     esac
     "$@" &
     pid=$!
-    spins=0
     while kill -0 "$pid" 2>/dev/null; do
       # macOS kill -0 stays true for a zombie. The jobs table already says
       # Done. Reap that immediately. Waiting out 200 sleep 0.01 yields made
@@ -887,14 +898,16 @@ bounded() {
       case $nowv in
         ''|*[!0-9]*) nowv=$start ;;
       esac
-      spins=$((spins + 1))
       # No ps in this loop: on the Duo runner that is seconds per call.
-      # A child that is still running is killed when the injected clock
-      # has moved by the bound, or after 200 yields. The cap stays 200.
-      # 200 yields are not 2s when sleep is scheduled late (iOS run
-      # 48539309923, job 149127185715, CASE ps-state-block-real, 49s).
-      # Same for SECONDS, which is a whole second. The clock is monotonic.
-      if mono_deadline "$wall0" 2 || (( nowv - start >= seconds || spins >= 200 )); then
+      # Kill when the injected clock has moved by the bound (the same
+      # number production's perl alarm uses). Wall time is only the hang
+      # guard. A 2s wall kill, and 200 yields of sleep 0.01 (also about
+      # 2s when sleep is on time), both killed a simctl that was slow to
+      # start, before terminate wrote KILLED. Grace then fail-fasted a
+      # recoverable hang (job 149788190274, #789: "still stuck 3 s",
+      # exit 124). A healthy simctl is done when it exits. 30s only
+      # bounds a child that never exits and never moves the clock.
+      if (( nowv - start >= seconds )) || mono_deadline "$wall0" "${DUO_LAUNCH_BOUNDED_WALL_SECONDS:-30}"; then
         kill -KILL "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         return 142
