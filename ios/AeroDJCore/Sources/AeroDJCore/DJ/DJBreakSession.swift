@@ -959,6 +959,45 @@ public final class DJBreakSession {
         excludedSongIDs = songIDs
     }
 
+    /// The upcoming queue was reordered and the song after `playing` changed.
+    /// The playing song stays at `playing`. A prepared break for it names the old
+    /// next song, so that audio is dropped through `DJBreakPreparer.cancelAndWait`
+    /// and the break is planned again for the new order.
+    ///
+    /// A break already on air is left alone. `cancelAndWait` suspends on the
+    /// preparer; a natural boundary can take the old break during that hop and
+    /// put it on air. After the await, on-air state is read again. If the break
+    /// aired, the queue is not replaced under it. This does not cut the playing
+    /// song: no `songCut`, no `takeBreak(natural: false)`, no `requestStop`.
+    public func queueReordered(_ tracks: [DJTrack]) async {
+        guard let playing,
+              self.tracks.indices.contains(playing),
+              tracks.indices.contains(playing),
+              tracks[playing].id == self.tracks[playing].id else { return }
+        let oldNext = self.tracks.indices.contains(playing + 1) ? self.tracks[playing + 1].id : nil
+        let newNext = tracks.indices.contains(playing + 1) ? tracks[playing + 1].id : nil
+        guard oldNext != newNext else { return }
+        if onAir?.afterTrack == playing { return }
+
+        // The test stands in for a boundary that wins the preparer hop and
+        // takes the break before `cancelAndWait` discards it.
+        await testReorderBoundaryWon?()
+        await preparer.cancelAndWait(afterTrack: playing)
+        if onAir?.afterTrack == playing { return }
+
+        self.tracks = tracks
+        replan(from: playing, keepingThrough: playing - 1)
+        guard let remaining = playingRemainingNow(),
+              let djBreak = breaks[playing],
+              let deadline = DJBreakPreparer.deadline(remainingInSong: remaining) else { return }
+        // `cancelAndWait` closed the boundary `songStarted` had opened.
+        await preparer.openBoundary(afterTrack: playing)
+        let part = breakDayParts[playing]
+        if await prepareBreak(djBreak, deadline: deadline, onDeviceOnly: false) {
+            preparedDayParts[playing] = part
+        }
+    }
+
     /// Song `k` was cut (skip, queue change): its break is dropped, never played after a cut song.
     public func songCut(afterTrack k: Int) async {
         if stationIntroToAir != nil { stationIntroWasNotAired() }
@@ -1397,6 +1436,11 @@ public final class DJBreakSession {
     }
     /// Test hook: runs at the start of `queueStarted` so cancel races can be asserted.
     var testBeforeQueueStarted: (@MainActor () async -> Void)?
+    /// Test hook: a natural boundary that takes the prepared break while
+    /// `queueReordered` is about to suspend on `cancelAndWait`. The method
+    /// re-reads on-air state after that await and does not replace the queue
+    /// when the break aired.
+    var testReorderBoundaryWon: (@MainActor () async -> Void)?
 }
 
 /// #116: a queue setup reserved before `play`. Only the newest one can schedule setup.

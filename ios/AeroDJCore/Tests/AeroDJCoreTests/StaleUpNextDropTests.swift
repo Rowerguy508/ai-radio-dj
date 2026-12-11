@@ -282,12 +282,15 @@ final class StaleUpNextDropTests: XCTestCase {
 
         let moved = nextIsT2(djTracks(original.count))
         await r.session.queueReordered(moved)
-        for _ in 0..<500 where await r.preparer.isReady(afterTrack: 0) == false {
+        var ready = false
+        for _ in 0..<500 {
+            if await r.preparer.isReady(afterTrack: 0) { ready = true; break }
             try? await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertTrue(await r.preparer.isReady(afterTrack: 0), "the rebuilt break renders before the boundary")
+        XCTAssertTrue(ready, "the rebuilt break renders before the boundary")
 
-        let handed = try XCTUnwrap(await r.session.naturalBoundary(afterTrack: 0), "the new script airs")
+        let handedBreak = await r.session.naturalBoundary(afterTrack: 0)
+        let handed = try XCTUnwrap(handedBreak, "the new script airs")
         XCTAssertTrue(names("t1", in: handed).isEmpty, "the stale next song is not named")
         XCTAssertEqual(closingTrackIDs(handed), ["t2"], "the closing cue names the new next song")
         XCTAssertEqual(stopCount(), 0, "the playing song is not cut")
@@ -301,7 +304,8 @@ final class StaleUpNextDropTests: XCTestCase {
         let stopCount = stops(on: r)
         await r.session.songStarted(index: 0, remaining: .seconds(180))
         await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
-        let handed = try XCTUnwrap(await r.session.naturalBoundary(afterTrack: 0))
+        let first = await r.session.naturalBoundary(afterTrack: 0)
+        let handed = try XCTUnwrap(first)
         XCTAssertEqual(names("t1", in: handed).count, 1)
         r.session.playbackStarted(afterTrack: 0)
         XCTAssertTrue(r.dj.studioState.isOnAir)
@@ -312,7 +316,8 @@ final class StaleUpNextDropTests: XCTestCase {
         XCTAssertTrue(r.dj.studioState.isOnAir, "the break that is speaking stays on air")
         XCTAssertEqual(r.session.testQueueTrackIDs, original, "tracks are not swapped under the break on air")
         XCTAssertEqual(stopCount(), 0, "an on-air break is not stopped")
-        XCTAssertNil(await r.session.naturalBoundary(afterTrack: 0), "the aired break is not handed out again")
+        let again = await r.session.naturalBoundary(afterTrack: 0)
+        XCTAssertNil(again, "the aired break is not handed out again")
     }
 
     /// (c) The boundary takes the old break while reorder is suspended on the preparer.
@@ -338,7 +343,8 @@ final class StaleUpNextDropTests: XCTestCase {
         XCTAssertTrue(r.dj.studioState.isOnAir)
         XCTAssertEqual(r.session.testQueueTrackIDs, original, "tracks are not swapped under the break that aired")
         XCTAssertEqual(stopCount(), 0)
-        XCTAssertNil(await r.session.naturalBoundary(afterTrack: 0), "the break does not air a second time")
+        let again = await r.session.naturalBoundary(afterTrack: 0)
+        XCTAssertNil(again, "the break does not air a second time")
     }
 }
 
