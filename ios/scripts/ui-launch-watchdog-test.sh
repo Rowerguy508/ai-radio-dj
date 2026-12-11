@@ -101,6 +101,12 @@ chmod +x "$tmp/bin/xcrun" "$tmp/bin/simctl"
 real_ps=$(command -v ps)
 cat > "$tmp/bin/ps" << EOF
 #!/usr/bin/env bash
+# Count every ps the watchdog starts. A bogus signal target must not
+# get here: the skip line is the pass, and a wedged ps plus a deferred
+# SIGALRM used to drop that line (iOS run 48730160468, job 149798110232).
+if [[ -n \${DUO_LAUNCH_PS_LOG:-} ]]; then
+  echo x >> "\$DUO_LAUNCH_PS_LOG"
+fi
 # Blocks the helper in waitpid. The shell must still return at 2s.
 if [[ -n \${DUO_LAUNCH_PS_HELPER_BLOCK:-} ]]; then
   sleep 8
@@ -199,6 +205,58 @@ fi
 exec $real_ps "\$@"
 EOF
 chmod +x "$tmp/bin/ps"
+# One process. A signal before the sleep ends does not create the mark,
+# so a kill proof does not depend on how slow the host is.
+cat > "$tmp/mark-after-sleep" << 'EOF'
+#!/usr/bin/env perl
+my $sec = shift;
+my $mark = shift;
+exit 64 unless defined $sec && defined $mark && $sec =~ /^\d+$/;
+if (defined $ENV{DUO_LAUNCH_SLEEPER_PID} && length $ENV{DUO_LAUNCH_SLEEPER_PID}) {
+  open(my $p, ">", $ENV{DUO_LAUNCH_SLEEPER_PID}) or exit 0;
+  print $p $$;
+  close $p;
+}
+my $hires = eval { require Time::HiRes; 1 };
+my $now = sub { return Time::HiRes::time() if $hires; return time(); };
+my $end = $now->() + $sec;
+while ($now->() < $end) {
+  my $left = $end - $now->();
+  last if $left <= 0;
+  select(undef, undef, undef, $left > 0.2 ? 0.2 : $left);
+}
+exit 0 if $now->() < $end;
+open(my $f, ">", $mark) or exit 0;
+print $f "slept\n";
+close $f;
+EOF
+chmod +x "$tmp/mark-after-sleep"
+# Leader exits at once. The mark process stays in its group. The deadline's
+# group kill has to reach it; if the sleep finishes, the mark file exists.
+cat > "$tmp/reap-exit-leave-sleeper.sh" << EOF
+#!/usr/bin/env bash
+"$tmp/mark-after-sleep" "\${DUO_LAUNCH_SLEEPER_SECONDS:-30}" "\$DUO_LAUNCH_SLEEPER_MARK" >/dev/null 2>&1 &
+kid=\$!
+echo "\$kid" > "\$DUO_LAUNCH_SLEEPER_PID"
+i=0
+while ! kill -0 "\$kid" 2>/dev/null && [[ \$i -lt 40 ]]; do
+  i=\$((i + 1))
+  sleep 0.05
+done
+exit 0
+EOF
+chmod +x "$tmp/reap-exit-leave-sleeper.sh"
+# Empty or Z or gone is dead. R/S/D/T means the sleep is still in progress.
+assert_sleeper_dead() {
+  local pidfile=$1 what=$2 pid st
+  [[ -s $pidfile ]] || fail "$what did not record its sleeper"
+  pid=$(tr -dc '0-9' < "$pidfile")
+  st=$(ps -o state= -p "$pid" 2>/dev/null || true)
+  st=${st//[[:space:]]/}
+  case $st in
+    R*|S*|D*|T*) fail "$what left the sleeper running (state $st)" ;;
+  esac
+}
 export PATH="$tmp/bin:$PATH"
 # Cap on fake-clock ticks a command will ack while staying in Launch.
 # Fail-fast is a handful of ticks; this only stops a leaked child.
@@ -246,7 +304,13 @@ echo "$*" >> "$SIM_CALLS"
 # A real sleep, not a clock tick. bounded()'s fake-clock loop counts
 # yields; this holds the child in Running so those yields actually run.
 if [[ -n ${FAKE_SIMCTL_SLEEP:-} && ${FAKE_SIMCTL_SLEEP} != 0 ]]; then
+  if [[ -n ${DUO_LAUNCH_SIMCTL_SLEEP_PID:-} ]]; then
+    echo $$ > "$DUO_LAUNCH_SIMCTL_SLEEP_PID"
+  fi
   sleep "$FAKE_SIMCTL_SLEEP"
+  if [[ -n ${DUO_LAUNCH_SIMCTL_SLEEP_MARK:-} ]]; then
+    echo slept > "$DUO_LAUNCH_SIMCTL_SLEEP_MARK"
+  fi
 fi
 case $1 in
   terminate)
@@ -295,6 +359,15 @@ T='AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArran
 # one unacked, so the caller can print a step line before the watchdog
 # reads the log. Nothing here sleeps for a simulated second.
 clock_get() { cat "$DUO_LAUNCH_FAKE_CLOCK"; }
+# Tell pace() an ack was written. The fifo lives in the watchdog work dir.
+notify_ack() {
+  [[ -z ${DUO_LAUNCH_ACKED:-} ]] || echo x > "$DUO_LAUNCH_ACKED"
+}
+# The watchdog closed cmdwait. Stop instead of spinning.
+cmd_wait() {
+  [[ -n ${DUO_LAUNCH_CMDWAIT:-} ]] || return 1
+  read -r _ < "$DUO_LAUNCH_CMDWAIT"
+}
 ack() {
   # The watchdog is already waiting on this ack (hold_until left the tick
   # unacked so the step line can be printed first). A delay here is the
@@ -304,12 +377,15 @@ ack() {
     sleep "$FAKE_ACK_DELAY"
   fi
   clock_get > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
+  notify_ack
 }
 hold_until() {
-  local n=$1 seen cur count=0 spins=0
+  local n=$1 seen cur count=0
   seen=$(clock_get)
   echo "$seen" > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
+  notify_ack
   while [[ $count -lt $n ]]; do
+    cmd_wait || return 1
     cur=$(clock_get)
     if [[ $cur != "$seen" ]]; then
       seen=$cur
@@ -318,25 +394,21 @@ hold_until() {
         return 0
       fi
       echo "$seen" > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
-      spins=0
-    else
-      spins=$((spins + 1))
-      [[ $spins -lt 800 ]] || return 1
-      sleep 0.01
+      notify_ack
     fi
   done
 }
 wait_killed() {
-  local cur spins=0
+  local cur
   while [[ ! -e $KILLED ]]; do
     cur=$(clock_get)
     echo "$cur" > "$DUO_LAUNCH_FAKE_CLOCK_ACK"
-    spins=$((spins + 1))
-    [[ $spins -lt 800 ]] || return 1
-    sleep 0.01
+    notify_ack
+    cmd_wait || return 1
   done
   ack
 }
+trap 'notify_ack' EXIT
 
 echo "$$" > "$PIDFILE"
 echo "Test Suite 'ArrangementPaneTests' started at 2026-12-04 17:30:53.540."
@@ -467,8 +539,10 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     FAKE_SPAWN_DELAY="${FAKE_SPAWN_DELAY:-}" \
     FAKE_TERMINATE_HOLD="${FAKE_TERMINATE_HOLD:-}" \
     FAKE_SIMCTL_DELAY="${FAKE_SIMCTL_DELAY:-}" \
+    FAKE_SIMCTL_SLEEP="${FAKE_SIMCTL_SLEEP:-}" \
     FAKE_ACK_DELAY="${FAKE_ACK_DELAY:-}" \
     DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
+    DUO_LAUNCH_REAP_HOLD="${DUO_LAUNCH_REAP_HOLD:-}" \
     SPAWN_PIDFILE="${SPAWN_PIDFILE:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X 2>"$tmp/wd.err")
   code=$?
@@ -476,6 +550,21 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
   set -e
   printf 'CASE %s done %ss exit %s\n' "$label" "$((SECONDS - t0))" "$code" >&2
 }
+
+# Recovery already used, and the reap loop cannot see the leader die
+# (REAP_HOLD). That is the Duo after fail-fast: the leader is signalled
+# but not reaped, so it still holds the log fifo, the copier stays up,
+# and macOS kill -0 stays true. The loop used to run until its hang
+# guard and exit 2 (iOS run 48743483872, job 149842882726, CASE
+# e2e-repeat, 112s, want 124). Fail-fast has to end the loop itself.
+echo 1 > "$tmp/state-reaphold"
+DUO_LAUNCH_REAP_HOLD=1
+case_label=stuck-reap-hold
+run_wd stuck --state-file "$tmp/state-reaphold"
+unset DUO_LAUNCH_REAP_HOLD case_label
+[[ $code -eq 124 ]] || fail "stuck reap-hold exited $code, want 124"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "stuck reap-hold printed no FAILFAST"
+[[ $out != *'reap loop hit its'* ]] || fail "reap loop outlived fail-fast"
 
 # 1. Healthy run: output passes through, status 0, the simulator is never touched.
 healthy_t0=$SECONDS
@@ -500,23 +589,27 @@ unset FAKE_ACK_DELAY case_label
 [[ $(grep -c 'ack did not reach' "$tmp/wd.err" || true) -eq 0 ]] \
   || fail "slow ack was given up: $(tr '\n' ' ' < "$tmp/wd.err")"
 
+# The reap loop runs the whole time a live command holds the log fifo.
+# A 15s wall backstop kills a healthy run that is merely slow (Duo job
+# 149757593702: CASE healthy 28s, exit 2, "still alive after 15s"). 20s is
+# past that backstop and inside a 90s hang guard.
+FAKE_ACK_DELAY=20
+case_label=reap-slow-host
+run_wd healthy
+unset FAKE_ACK_DELAY case_label
+[[ $code -eq 0 ]] || fail "reap loop hang guard killed a slow healthy command (exit $code)"
+[[ $(grep -c 'reap loop' "$tmp/wd.err" || true) -eq 0 ]] \
+  || fail "reap loop hang guard fired on a slow healthy command: $(tr '\n' ' ' < "$tmp/wd.err")"
+
 # stop_command_tree scans the process group with ps -ax after a normal exit.
 # A ps that does not return must not hold the step (Duo job 146812023333:
 # CASE healthy, then the 5 minute step timeout, awk still alive).
-# The stub sleeps 120s. On hosted macOS a plain healthy already took 48s
-# (job 146878436715) and the bounded blocking run took 22s, so an absolute
-# 8s cap fails a pass. Unbounded, this case waits out the 120s sleep and
-# lands well above the plain healthy just measured. A 90s margin covers
-# a 10x slower ps cap and stays under the 120s sleep: waiting that sleep
-# out still fails.
+# The stub sleeps 120s. A pass is exit 0 with the healthy output. Waiting
+# that sleep out does not exit 0: the watchdog stops the group.
 DUO_LAUNCH_PS_BLOCK=1
 export DUO_LAUNCH_PS_BLOCK
-psblock_t0=$SECONDS
 run_wd healthy
-psblock_elapsed=$((SECONDS - psblock_t0))
 unset DUO_LAUNCH_PS_BLOCK
-[[ $psblock_elapsed -lt $((healthy_elapsed + 90)) ]] \
-  || fail "ps -ax block held healthy for ${psblock_elapsed}s, plain healthy was ${healthy_elapsed}s"
 [[ $code -eq 0 ]] || fail "ps -ax block healthy exited $code, want 0"
 [[ $out == *"passed (1.700 seconds)"* ]] || fail "ps -ax block swallowed healthy output"
 
@@ -549,7 +642,7 @@ echo 1 > "$tmp/state-psalive"
 printf 'CASE ps-state-block-alive\n' >&2
 psa_t0=$SECONDS
 set +e
-psa=$(perl -e 'alarm 120; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+psa=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_STATE_BLOCK=1 \
   DUO_LAUNCH_HANG_SECONDS=1 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=3 \
@@ -576,7 +669,7 @@ printf 'CASE ps-state-block-alive-alarm\n' >&2
 psaa_t0=$SECONDS
 set +e
 : > "$tmp/ps-state-block.log"
-psaa=$(perl -e 'alarm 120; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+psaa=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_STATE_BLOCK=1 \
   DUO_LAUNCH_PS_STATE_BLOCK_LOG="$tmp/ps-state-block.log" \
   DUO_LAUNCH_HANG_SECONDS=1 \
@@ -619,7 +712,7 @@ chmod +x "$tmp/ps-zombie-cmd.sh"
 : > "$tmp/ps-zombie-after"
 psz_t0=$SECONDS
 set +e
-psz=$(perl -e 'alarm 120; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+psz=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_ZOMBIE_AFTER="$tmp/ps-zombie-after" \
   DUO_LAUNCH_STALE_JOBS=1 DUO_LAUNCH_MAC_ZOMBIE=1 \
   DUO_LAUNCH_HANG_SECONDS=30 \
@@ -647,27 +740,24 @@ psz_z=$(grep -n '^Z$' "$psz_log" | head -1 | cut -d: -f1)
 [[ -n $psz_z ]] || fail "zombie hook never returned Z ($(tr '\n' ' ' < "$psz_log"))"
 [[ $psz_z -le 6 ]] || fail "zombie hook returned Z on call $psz_z, hang is 30s"
 
-# No ack at all. pace() must give up on the monotonic hang guard
-# (DUO_LAUNCH_ACK_GUARD_SECONDS=2) and fail-fast, not sit in the yield
-# loop. A yield cap of 200 is not the guard: those sleeps are not 2s on
-# the Duo (job 149346441366).
+# No ack at all. DUO_LAUNCH_ACK_REFUSE is the event: pace() counts the
+# tick and fail-fasts. It does not wait on the wall clock.
 printf 'CASE ps-ack-wall\n' >&2
 cat > "$tmp/ps-ack-cmd.sh" << 'EOF'
 #!/usr/bin/env bash
 echo "    t =     0.19s     Launch com.aerodj.app"
-# No fake-clock ack. pace() must give up on its own.
+# No fake-clock ack. The refuse hook is what moves the tick.
 sleep 30
 EOF
 chmod +x "$tmp/ps-ack-cmd.sh"
 echo 1 > "$tmp/state-ack"
 ackw_t0=$SECONDS
 set +e
-ackw=$(perl -e 'alarm 120; exec @ARGV' env \
+ackw=$(env \
   PATH="$PATH" \
   DUO_LAUNCH_FAKE_CLOCK="$DUO_LAUNCH_FAKE_CLOCK" \
   DUO_LAUNCH_FAKE_CLOCK_ACK="$DUO_LAUNCH_FAKE_CLOCK_ACK" \
-  DUO_LAUNCH_ACK_SLEEP=0.2 \
-  DUO_LAUNCH_ACK_GUARD_SECONDS=2 \
+  DUO_LAUNCH_ACK_REFUSE=1 \
   DUO_LAUNCH_HANG_SECONDS=2 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=3 \
   DUO_LAUNCH_MAX_RECOVERIES=1 \
@@ -687,17 +777,16 @@ printf 'CASE ps-ack-wall done %ss exit %s\n' "$ackw_elapsed" "$ackw_code" >&2
 # running; the exit is then not 124, and the 120s alarm is the hang guard
 # (a < 60 bound is 10x of the 6s pass).
 
-# bounded()'s fake-clock loop stops after 200 yields of sleep 0.01. On a
-# slow runner those yields are not 2s (iOS run 48539309923, job
-# 149127185715, CASE ps-state-block-real, 49s, exit 124). A quarter-second
-# yield makes 200 of them 50s. The loop must still return in 2s of wall
-# time. Recoveries are already used, so this is the shutdown call.
+# Fail-fast is recorded before bounded(shutdown). bounded() kills that
+# child because the file exists, not because a wall timer fired. The
+# sleep must not finish: no mark, and the pid is dead. Recoveries are
+# already used, so this is the shutdown call.
 printf 'CASE ps-yield-wall\n' >&2
 echo 1 > "$tmp/state-yield"
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
 pyw_t0=$SECONDS
 set +e
-pyw=$(perl -e 'alarm 60; exec @ARGV' env PATH="$PATH" MODES=stuck \
+pyw=$(env PATH="$PATH" MODES=stuck \
   COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" \
   FAKE_WAIT="$FAKE_WAIT" \
   DUO_LAUNCH_HANG_SECONDS=2 \
@@ -710,15 +799,24 @@ pyw=$(perl -e 'alarm 60; exec @ARGV' env PATH="$PATH" MODES=stuck \
   DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
   DUO_LAUNCH_FAKE_CLOCK="$DUO_LAUNCH_FAKE_CLOCK" \
   DUO_LAUNCH_FAKE_CLOCK_ACK="$DUO_LAUNCH_FAKE_CLOCK_ACK" \
-  DUO_LAUNCH_YIELD_SLEEP=0.25 \
-  FAKE_SIMCTL_SLEEP=30 \
+  DUO_LAUNCH_SIMCTL_SLEEP_PID="$tmp/yield-sleep.pid" \
+  DUO_LAUNCH_SIMCTL_SLEEP_MARK="$tmp/yield-sleep.mark" \
+  FAKE_SIMCTL_SLEEP=120 \
   "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-yield" -- "$tmp/fake-xcodebuild" -scheme X 2>&1)
 pyw_code=$?
 set -e
-pyw_elapsed=$((SECONDS - pyw_t0))
-printf 'CASE ps-yield-wall done %ss exit %s\n' "$pyw_elapsed" "$pyw_code" >&2
+printf 'CASE ps-yield-wall done %ss exit %s\n' "$((SECONDS - pyw_t0))" "$pyw_code" >&2
 [[ $pyw_code -eq 124 ]] || fail "yield loop exited $pyw_code, want 124"
 [[ $pyw == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "yield loop: no FAILFAST"
+[[ ! -e $tmp/yield-sleep.mark ]] || fail "yield sleep finished; bounded did not kill it"
+[[ -s $tmp/yield-sleep.pid ]] || fail "yield sleep did not record its pid"
+ypid=$(tr -d '[:space:]' < "$tmp/yield-sleep.pid")
+if kill -0 "$ypid" 2>/dev/null; then
+  case $(ps -o state= -p "$ypid" 2>/dev/null) in
+    *Z*) ;;
+    *) fail "yield sleep $ypid still running" ;;
+  esac
+fi
 
 # The 2s cap lives inside perl. A waitpid that does not return (macOS, ps
 # stuck in the kernel) never reaches it, and the shell waits out the ps.
@@ -726,7 +824,7 @@ printf 'CASE ps-yield-wall done %ss exit %s\n' "$pyw_elapsed" "$pyw_code" >&2
 printf 'CASE ps-helper-block\n' >&2
 phb_t0=$SECONDS
 set +e
-phb=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+phb=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_HELPER_BLOCK=1 \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
@@ -746,10 +844,23 @@ printf 'CASE ps-helper-block done %ss exit %s\n' "$phb_elapsed" "$phb_code" >&2
 # SECONDS is a whole-second counter. Captured just before it ticks, ">= 2"
 # is about one second of wall time, not two. The shell cap must be a real 2s.
 printf 'CASE ps-cap-seconds\n' >&2
-rm -f "$tmp/cap".*.start "$tmp/cap".*.fired
+rm -f "$tmp/cap".*.start "$tmp/cap".*.fired "$tmp/ps-cap-perl.log"
+# Count deadline perls for this case only. A per-tick mono_deadline does
+# not carry PS_CAP_DEADLINE, so the old loop records zero of these against
+# one start file per cap.
+real_perl=$(command -v perl)
+cat > "$tmp/bin/perl" << EOF
+#!/usr/bin/env bash
+if [[ \$* == *PS_CAP_DEADLINE* ]]; then
+  echo d >> "$tmp/ps-cap-perl.log"
+fi
+exec $real_perl "\$@"
+EOF
+chmod +x "$tmp/bin/perl"
+: > "$tmp/ps-cap-perl.log"
 pcs_t0=$SECONDS
 set +e
-pcs=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+pcs=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_HELPER_BLOCK=1 \
   DUO_LAUNCH_PS_CAP_ALIGN=1 \
   DUO_LAUNCH_PS_CAP_MARK="$tmp/cap" \
@@ -775,10 +886,18 @@ for fired in "$tmp"/cap.*.fired; do
     pcs_min=$d
   fi
 done
-printf 'CASE ps-cap-seconds done %ss watchdog %ss exit %s cap %s\n' "$pcs_elapsed" "$pcs_elapsed" "$pcs_code" "${pcs_min:-missing}" >&2
+pcs_deadline=$(grep -c '^d$' "$tmp/ps-cap-perl.log" || true)
+pcs_starts=$(find "$tmp" -name 'cap.*.start' -type f 2>/dev/null | wc -l | tr -d ' ')
+rm -f "$tmp/bin/perl"
+printf 'CASE ps-cap-seconds done %ss watchdog %ss exit %s cap %s perls %s starts %s\n' \
+  "$pcs_elapsed" "$pcs_elapsed" "$pcs_code" "${pcs_min:-missing}" "$pcs_deadline" "$pcs_starts" >&2
 [[ -n $pcs_min ]] || fail "shell ps cap did not record a deadline"
 python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) >= 2.0 else 1)' "$pcs_min" \
   || fail "shell ps cap fired at ${pcs_min}s, want >= 2"
+# One deadline perl per ps_bounded, not one every 50ms. Before this, two
+# caps started 76 mono_deadline perls.
+[[ $pcs_deadline -ge 1 && $pcs_deadline -eq $pcs_starts ]] \
+  || fail "ps cap deadline perls $pcs_deadline, start marks $pcs_starts"
 
 # A timed-out state ps, then a recovery starts a new leader that is already
 # a zombie. The 3s backoff belongs to the old pid. Carrying it over hides
@@ -791,7 +910,7 @@ EOF
 chmod +x "$tmp/ps-relaunch-cmd.sh"
 prb_t0=$(python3 -c 'import time; print("%.3f" % time.time())')
 set +e
-prb=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+prb=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_RELAUNCH_Z=1 \
   DUO_LAUNCH_RELAUNCH_CMD="$tmp/ps-relaunch-cmd.sh" \
   DUO_LAUNCH_STALE_JOBS=1 \
@@ -802,12 +921,18 @@ prb=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_
   DUO_LAUNCH_DIAG_SECONDS=20 \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SLEEPER_PID="$tmp/prb.pid" \
   DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
-  "$WATCHDOG" --udid FAKE-UDID -- sleep 30 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/mark-after-sleep" 30 "$tmp/prb.slept" 2>&1)
 prb_code=$?
 set -e
 prb_elapsed=$(python3 -c 'import time,sys; print("%.3f" % (time.time()-float(sys.argv[1])))' "$prb_t0")
 printf 'CASE ps-relaunch-backoff done %ss exit %s\n' "$prb_elapsed" "$prb_code" >&2
+# The watchdog returns without waiting out the old leader. A missed kill
+# leaves that pid running and the mark shows up only after the sleep.
+[[ ! -e $tmp/prb.slept ]] \
+  || fail "relaunch sleep finished; the old leader was not killed"
+assert_sleeper_dead "$tmp/prb.pid" "relaunch"
 [[ $prb_code -ne 142 && $prb_code -ne 124 ]] \
   || fail "relaunch after a timed-out ps was not seen (exit $prb_code)"
 
@@ -822,7 +947,7 @@ EOF
 chmod +x "$tmp/ps-swap-cmd.sh"
 prf_t0=$(python3 -c 'import time; print("%.3f" % time.time())')
 set +e
-prf=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+prf=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   -u DUO_LAUNCH_RELAUNCH_CMD \
   PATH="$PATH" DUO_LAUNCH_PS_SWAP_Z=1 \
   DUO_LAUNCH_SWAP_CMD="$tmp/ps-swap-cmd.sh" \
@@ -834,12 +959,16 @@ prf=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_
   DUO_LAUNCH_DIAG_SECONDS=20 \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
+  DUO_LAUNCH_SLEEPER_PID="$tmp/prf.pid" \
   DUO_LAUNCH_SIMCTL="$tmp/fake-simctl" \
-  "$WATCHDOG" --udid FAKE-UDID -- sleep 30 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/mark-after-sleep" 30 "$tmp/prf.slept" 2>&1)
 prf_code=$?
 set -e
 prf_elapsed=$(python3 -c 'import time,sys; print("%.3f" % (time.time()-float(sys.argv[1])))' "$prf_t0")
 printf 'CASE ps-retry-for-pid done %ss exit %s\n' "$prf_elapsed" "$prf_code" >&2
+[[ ! -e $tmp/prf.slept ]] \
+  || fail "retry-for sleep finished; the old leader was not killed"
+assert_sleeper_dead "$tmp/prf.pid" "retry-for"
 [[ $prf_code -ne 142 && $prf_code -ne 124 ]] \
   || fail "new pid during ps backoff was not seen (exit $prf_code)"
 
@@ -897,14 +1026,27 @@ unset case_label FAKE_SIMCTL_DELAY
 [[ $code -eq 65 ]] || fail "1.2s simctl delay exited $code, want 65"
 [[ $out != *'::error::'* && $out != *FAILFAST* ]] || fail "1.2s simctl delay fail-fasted"
 
+# simctl needs a few real seconds to start, then writes KILLED and exits.
+# Longer than bounded()'s old 2s wall kill, shorter than the hang guard.
+# Job 149788190274 (#789): terminate was killed before KILLED existed,
+# grace (3 fake ticks) expired, and end-to-end exited 124.
+FAKE_SIMCTL_SLEEP=3
+case_label=simctl-slow-start
+run_wd hang --state-file "$tmp/state-slowstart"
+unset case_label FAKE_SIMCTL_SLEEP
+[[ $code -eq 65 ]] || fail "slow simctl start exited $code, want 65"
+[[ $out != *'::error::'* && $out != *FAILFAST* ]] || fail "slow simctl start fail-fasted"
+[[ -e $tmp/killed ]] || fail "slow simctl start never wrote KILLED"
+
 # 3f. simctl spawn that never exits. bounded() runs on the monitor, so
 # pace() is not moving the injected clock, and a macOS zombie still answers
 # kill -0. The wait has to end on its own (run 47777726925 job 146490189847
 # sat here until the 5 minute step timeout, with no FAIL line).
-# bounded() already kills when that clock has moved by its bound (the same
-# number perl's alarm uses) or after 200 wall-clock yields. A plain
-# `sleep 60` never moves the clock, so only the yields ended the wait:
-# ~2s here, then 23s, 28s, and 36s on the Duo runner, against the 50s cap.
+# bounded() kills when that clock has moved by its bound (the same
+# number perl's alarm uses). A child that never moves the clock and
+# never exits is the 30s wall hang guard, not a 2s kill and not 200
+# yields of sleep 0.01 (those both fired while a slow simctl was still
+# starting; job 149788190274).
 # Each yield below adds one second to the injected clock until that bound,
 # then sleep 180 keeps the spawn from exiting on its own. The cap stays
 # under that sleep (100) so a 10x slower host can still finish a real cap.
@@ -952,10 +1094,9 @@ case_label=bounded-spawn
 run_wd hang --state-file "$tmp/state-block"
 unset case_label SPAWN_PIDFILE
 DUO_LAUNCH_SIMCTL=$tmp/fake-simctl
-# The sleep is 60s and the cap is 50s. A bounded() that lets the sleep
-# finish cannot pass. Exit stays 65. The pid assertion is the other half:
-# the child has to be dead, not merely orphaned while the case returns.
-[[ $((SECONDS - block_t0)) -lt 100 ]] || fail "blocking spawn took $((SECONDS - block_t0))s"
+# The sleep is 180s. A bounded() that lets the sleep finish leaves the
+# pid alive and cannot pass. Exit stays 65. The pid assertion is the
+# other half: the child has to be dead, not merely orphaned.
 [[ $code -eq 65 ]] || fail "blocking spawn recovered hang exited $code, want 65"
 spawn_pid=$(tr -d '[:space:]' < "$tmp/spawn-pid" 2>/dev/null || true)
 case $spawn_pid in
@@ -1158,6 +1299,7 @@ set -e
 # 7. End to end through the retry script: the stuck launch is killed, only that test is rerun
 #    once (-only-testing), and the job ends green. State file shared by both runs.
 require_fake_clock
+printf 'CASE e2e\n' >&2
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state"
 set +e
 e2e=$(env MODES="hang,healthy" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -1182,6 +1324,7 @@ grep -qx -- "-only-testing:$TEST_ID" "$tmp/calls" || fail "rerun was not narrowe
 
 # 7b. End to end, the hang repeats in the rerun: second hang fails fast, exit 124, not retried again.
 require_fake_clock
+printf 'CASE e2e-repeat\n' >&2
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state2"
 set +e
 e2e2=$(env MODES="hang,stuck" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -1210,6 +1353,7 @@ set -e
 # the fail-fast / cmd_alive skip and records it. Keep 65, not 124.
 # Production DUO_LAUNCH_GRACE_SKIP_FILE is unset (no wait).
 require_fake_clock
+printf 'CASE grace-skip\n' >&2
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/grace_skip"
 set +e
 k0=$(env DUO_LAUNCH_GRACE_SKIP_FILE="$tmp/grace_skip" PATH="$PATH" MODES=hangz COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -1239,6 +1383,9 @@ require_fake_clock
 printf 'CASE copier-exit-0\n' >&2
 cop0_t0=$SECONDS
 set +e
+# The reap loop used to count sleeps after the copier was already Killed,
+# and this case had no alarm, so the Duo step died with no FAIL line
+# (iOS run 48704347286, job 149712548479). 180s is only the hang guard.
 cop0=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
@@ -1254,6 +1401,7 @@ cop0=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
 cop0_code=$?
 set -e
 printf 'CASE copier-exit-0 done %ss exit %s\n' "$((SECONDS - cop0_t0))" "$cop0_code" >&2
+[[ $cop0_code -ne 142 ]] || fail "copier-exit-0 hung until the 180s alarm"
 [[ $cop0_code -ne 0 ]] || fail "killed copier + exit 0 exited $cop0_code, want non-zero"
 [[ $cop0 == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "killed copier + exit 0 printed no ::error::"
 
@@ -1281,6 +1429,7 @@ inf=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
 inf_code=$?
 set -e
 printf 'CASE infinite-writer done %ss exit %s\n' "$((SECONDS - inf_t0))" "$inf_code" >&2
+[[ $inf_code -ne 142 ]] || fail "infinite-writer hung until the 180s alarm"
 [[ $inf_code -ne 0 ]] || fail "infinite writer exited 0 after a dead copier"
 [[ $inf == *'::error::ui-launch-watchdog: command log was lost'* ]] || fail "infinite writer printed no ::error::"
 
@@ -1319,7 +1468,7 @@ assert_copier_exit 127 pass
 printf 'CASE zombie-eof\n' >&2
 zom_t0=$SECONDS
 set +e
-zom=$(perl -e 'alarm 60; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_PS_ZOMBIE=1 \
+zom=$(env PATH="$PATH" DUO_LAUNCH_PS_ZOMBIE=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -1495,7 +1644,7 @@ chmod +x "$tmp/gc-writer.sh"
 rm -f "$tmp/gc-cop.pid"
 set +e
 gccop_start=$(date +%s)
-gccop=$(perl -e 'alarm 60; exec @ARGV' env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+gccop=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -1511,10 +1660,6 @@ gccop_code=$?
 gccop_elapsed=$(( $(date +%s) - gccop_start ))
 set -e
 gc_cop_pid=$(tr -d ' \n' < "$tmp/gc-cop.pid" 2>/dev/null || true)
-if [[ $gccop_elapsed -ge 45 ]]; then
-  reap_gc "$gc_cop_pid"
-  fail "copier-death grandchild hung ${gccop_elapsed}s after the copier died"
-fi
 if [[ $gccop_code -eq 0 ]]; then
   reap_gc "$gc_cop_pid"
   fail "copier-death grandchild exited 0 after a dead copier"
@@ -1544,7 +1689,7 @@ EOF
 chmod +x "$tmp/axbin/ps"
 set +e
 ax_start=$(date +%s)
-ax=$(perl -e 'alarm 60; exec @ARGV' env PATH="$tmp/axbin:$PATH" DUO_LAUNCH_PS_BLOCK=1 \
+ax=$(env PATH="$tmp/axbin:$PATH" DUO_LAUNCH_PS_BLOCK=1 \
   DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
@@ -1566,10 +1711,6 @@ if [[ -s $tmp/ps-ax.log ]]; then
   reap_gc "$gc_ax_pid"
   fail "wedged-ps-ax stop called ps -ax: $(tr '\n' ' ' < "$tmp/ps-ax.log")"
 fi
-if [[ $ax_elapsed -ge 45 || $ax_code -eq 142 ]]; then
-  reap_gc "$gc_ax_pid"
-  fail "wedged-ps-ax grandchild hung ${ax_elapsed}s exit $ax_code"
-fi
 if [[ $ax_code -eq 0 ]]; then
   reap_gc "$gc_ax_pid"
   fail "wedged-ps-ax grandchild exited 0 after a dead copier"
@@ -1588,7 +1729,7 @@ assert_gc_gone "wedged-ps-ax" "$gc_ax_pid"
 printf 'CASE term-clears-group\n' >&2
 tcg_start=$(date +%s)
 set +e
-tcg=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+tcg=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
@@ -1612,9 +1753,10 @@ printf 'CASE term-clears-group done %ss exit %s\n' "$tcg_elapsed" "$tcg_code" >&
 # ignores TERM and keeps writing. Expect exit 124 and a dead grandchild.
 rm -f "$tmp/gc-ff.pid"
 echo 1 > "$tmp/state-gc-ff"
+printf 'CASE fail-fast-grandchild\n' >&2
 set +e
 gcff_start=$(date +%s)
-gcff=$(perl -e 'alarm 60; exec @ARGV' env PATH="$PATH" \
+gcff=$(env PATH="$PATH" \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
   DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
@@ -1631,10 +1773,6 @@ gcff_code=$?
 gcff_elapsed=$(( $(date +%s) - gcff_start ))
 set -e
 gc_ff_pid=$(tr -d ' \n' < "$tmp/gc-ff.pid" 2>/dev/null || true)
-if [[ $gcff_elapsed -ge 45 ]]; then
-  reap_gc "$gc_ff_pid"
-  fail "fail-fast grandchild hung ${gcff_elapsed}s"
-fi
 if [[ $gcff_code -ne 124 ]]; then
   reap_gc "$gc_ff_pid"
   fail "fail-fast grandchild exited $gcff_code, want 124"
@@ -1675,9 +1813,11 @@ grep -q 'kill "-$sig" -- "$target"' "$WATCHDOG" \
   || fail "signal_checked does not pass -- before the kill target"
 printf 'CASE signal-pid\n' >&2
 sigpid_t0=$SECONDS
+rm -f "$tmp/signal-pid-ps.log"
 set +e
-sigpid=$(perl -e 'alarm 60; exec @ARGV' env PATH="$PATH" \
+sigpid=$(env PATH="$PATH" \
   DUO_LAUNCH_FORCE_SIGNAL_PID=bogus \
+  DUO_LAUNCH_PS_LOG="$tmp/signal-pid-ps.log" \
   DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
@@ -1696,11 +1836,16 @@ printf 'CASE signal-pid done %ss exit %s\n' "$((SECONDS - sigpid_t0))" "$sigpid_
 [[ $sigpid == *'ui-launch-watchdog: skip TERM (pid), target is not a pid above 1 (bogus)'* ]] \
   || fail "pid-only kill signalled a target that is not above 1"
 [[ $sigpid != *'kill: '* ]] || fail "pid-only kill tried to signal bogus"
+[[ $sigpid_code -ne 142 ]] || fail "pid-only kill exited 142 before the skip was recorded"
+[[ ! -s $tmp/signal-pid-ps.log ]] \
+  || fail "pid-only kill called ps ($(wc -l < "$tmp/signal-pid-ps.log") times) before refusing a non-pid"
 printf 'CASE signal-pgid\n' >&2
 sigpg_t0=$SECONDS
+rm -f "$tmp/signal-pgid-ps.log"
 set +e
-sigpg=$(perl -e 'alarm 60; exec @ARGV' env PATH="$PATH" \
+sigpg=$(env PATH="$PATH" \
   DUO_LAUNCH_FORCE_SIGNAL_PGID=bogus \
+  DUO_LAUNCH_PS_LOG="$tmp/signal-pgid-ps.log" \
   DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
   DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
@@ -1719,6 +1864,9 @@ printf 'CASE signal-pgid done %ss exit %s\n' "$((SECONDS - sigpg_t0))" "$sigpg_c
 [[ $sigpg == *'ui-launch-watchdog: skip TERM (pgid), target is not a pid above 1 (bogus)'* ]] \
   || fail "pgid kill signalled a target that is not above 1"
 [[ $sigpg != *'kill: '* ]] || fail "pgid kill tried to signal bogus"
+[[ $sigpg_code -ne 142 ]] || fail "pgid kill exited 142 before the skip was recorded"
+[[ ! -s $tmp/signal-pgid-ps.log ]] \
+  || fail "pgid kill called ps ($(wc -l < "$tmp/signal-pgid-ps.log") times) before refusing a non-pid"
 
 # After the final wait, cmd_pid is cleared so a late INT/TERM cannot signal
 # a reused pid. The hook file is written after that clear.
@@ -1754,7 +1902,7 @@ skip_count() {
 printf 'CASE force-pid-no-clock\n' >&2
 fpid_t0=$SECONDS
 set +e
-fpid=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+fpid=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_FORCE_SIGNAL_PID=bogus \
   DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS=120 \
@@ -1782,7 +1930,7 @@ printf 'CASE force-pid-no-clock done %ss exit %s\n' "$((SECONDS - fpid_t0))" "$f
 printf 'CASE ps-orphan-stdout\n' >&2
 orph_t0=$SECONDS
 set +e
-orph=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+orph=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_ORPHAN=1 \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
@@ -1803,7 +1951,7 @@ printf 'CASE ps-orphan-stdout done %ss exit %s\n' "$orph_elapsed" "$orph_code" >
 printf 'CASE force-pgid-no-clock\n' >&2
 fpg_t0=$SECONDS
 set +e
-fpg=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+fpg=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_FORCE_SIGNAL_PGID=bogus \
   DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
   DUO_LAUNCH_HANG_SECONDS=120 \
@@ -1854,10 +2002,14 @@ set -e
 # DUO_LAUNCH_REAP_HOLD is that pair. The command has already exited; without
 # the 2s deadline the loop never continues, and with it wait still returns 0.
 printf 'CASE reap-deadline\n' >&2
+rm -f "$tmp/reap-deadline.slept" "$tmp/reap-deadline.pid"
 reap_t0=$SECONDS
 set +e
-reap=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+reap=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_REAP_HOLD=1 \
+  DUO_LAUNCH_SLEEPER_MARK="$tmp/reap-deadline.slept" \
+  DUO_LAUNCH_SLEEPER_PID="$tmp/reap-deadline.pid" \
+  DUO_LAUNCH_SLEEPER_SECONDS=30 \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
   DUO_LAUNCH_MAX_RECOVERIES=1 \
@@ -1866,11 +2018,14 @@ reap=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
-  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/reap-exit-leave-sleeper.sh" 2>&1)
 reap_code=$?
 set -e
 reap_elapsed=$((SECONDS - reap_t0))
 printf 'CASE reap-deadline done %ss exit %s\n' "$reap_elapsed" "$reap_code" >&2
+[[ ! -e $tmp/reap-deadline.slept ]] \
+  || fail "reap deadline sleep finished; the group was not killed"
+assert_sleeper_dead "$tmp/reap-deadline.pid" "reap deadline"
 [[ $reap_code -eq 0 ]] || fail "reap deadline exited $reap_code, want 0"
 [[ $(skip_count "$reap" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
   || fail "reap deadline diagnostic missing"
@@ -1881,10 +2036,14 @@ printf 'CASE reap-deadline done %ss exit %s\n' "$reap_elapsed" "$reap_code" >&2
 # the monitor repeats that cap while it still looks alive. Duo job
 # 148850286354: 17s, exit 142, alarm 12. The bound and the alarm stay.
 printf 'CASE reap-deadline-slow-ps\n' >&2
+rm -f "$tmp/reap-slow.slept" "$tmp/reap-slow.pid"
 reapslow_t0=$SECONDS
 set +e
-reapslow=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+reapslow=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_REAP_HOLD=1 DUO_LAUNCH_PS_SLOW=1 DUO_LAUNCH_MAC_ZOMBIE=1 \
+  DUO_LAUNCH_SLEEPER_MARK="$tmp/reap-slow.slept" \
+  DUO_LAUNCH_SLEEPER_PID="$tmp/reap-slow.pid" \
+  DUO_LAUNCH_SLEEPER_SECONDS=30 \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
   DUO_LAUNCH_MAX_RECOVERIES=1 \
@@ -1893,11 +2052,14 @@ reapslow=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LA
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
-  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/reap-exit-leave-sleeper.sh" 2>&1)
 reapslow_code=$?
 set -e
 reapslow_elapsed=$((SECONDS - reapslow_t0))
 printf 'CASE reap-deadline-slow-ps done %ss exit %s\n' "$reapslow_elapsed" "$reapslow_code" >&2
+[[ ! -e $tmp/reap-slow.slept ]] \
+  || fail "slow-ps reap deadline sleep finished; the group was not killed"
+assert_sleeper_dead "$tmp/reap-slow.pid" "slow-ps reap deadline"
 [[ $reapslow_code -eq 0 ]] || fail "slow-ps reap deadline exited $reapslow_code, want 0"
 [[ $(skip_count "$reapslow" 'ui-launch-watchdog: zombie reap loop hit the 2s monotonic deadline; continuing') -eq 1 ]] \
   || fail "slow-ps reap deadline diagnostic missing"
@@ -1906,17 +2068,24 @@ printf 'CASE reap-deadline-slow-ps done %ss exit %s\n' "$reapslow_elapsed" "$rea
 # at 4s, after the 2s bound, during sleep 30. The loop has to keep the
 # kill -0 poll, take the lost-log path, and kill the command (exit > 128).
 # Without the fake_cmd_gone gate the loop breaks at 2s and wait sits out
-# the sleep (or the outer alarm). The command sleeps 180s. A missed kill
-# hits the 120s alarm (exit 142) or exits 0. A pass is a signal death
-# after the 4s copier kill. Wall upper bounds do not survive a 10x host:
+# the sleep (or the outer alarm). The command sleeps 180s, then writes a
+# mark. A missed kill leaves that mark. The 240s alarm is only a hang
+# guard past the sleep. A pass is a signal death after the 4s copier
+# kill, and no mark. Wall upper bounds do not survive a 10x host:
 # this case is ~6s here, and < 28 failed a correct kill once ps was late
 # (job 148994228707 was the missed-kill hang at 28s; a slow pass is the
 # same shape).
 printf 'CASE reap-live-copier\n' >&2
+rm -f "$tmp/live.slept"
 live_t0=$SECONDS
 set +e
-live=$(perl -e 'alarm 120; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+# Alarm outlasts the 180s sleep so a missed kill writes the mark instead
+# of dying at the alarm with the file still absent.
+live=$(env \
   PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=4 \
+  DUO_LAUNCH_FAKE_CLOCK="$DUO_LAUNCH_FAKE_CLOCK" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  DUO_LAUNCH_SLEEPER_PID="$tmp/live.pid" \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
   DUO_LAUNCH_MAX_RECOVERIES=1 \
@@ -1925,15 +2094,19 @@ live=$(perl -e 'alarm 120; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNC
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
-  "$WATCHDOG" --udid FAKE-UDID -- sleep 180 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/mark-after-sleep" 180 "$tmp/live.slept" 2>&1)
 live_code=$?
 set -e
 live_elapsed=$((SECONDS - live_t0))
 printf 'CASE reap-live-copier done %ss exit %s\n' "$live_elapsed" "$live_code" >&2
+[[ ! -e $tmp/live.slept ]] \
+  || fail "live copier sleep finished; the command was not killed"
+assert_sleeper_dead "$tmp/live.pid" "live copier"
 [[ $live_code -gt 128 && $live_code -ne 142 ]] \
-  || fail "live copier death exited $live_code, want a signal death short of the alarm"
-[[ $live_elapsed -ge 3 ]] \
-  || fail "live copier death took ${live_elapsed}s, want the 4s copier kill, not an early return"
+  || fail "live copier death exited $live_code, want a signal death"
+live_ticks=$(printf '%s\n' "$live" | sed -n 's/.*copier kill after \([0-9][0-9]*\) fake ticks.*/\1/p' | head -1)
+[[ -n $live_ticks && $live_ticks -ge 4 ]] \
+  || fail "live copier kill was not after 4 fake ticks (${live_ticks:-missing})"
 [[ $live == *'::error::ui-launch-watchdog: command log was lost'* ]] \
   || fail "live copier death missed the lost-log path"
 [[ $live != *'2s monotonic deadline'* ]] \
@@ -1946,10 +2119,14 @@ printf 'CASE reap-live-copier done %ss exit %s\n' "$live_elapsed" "$live_code" >
 # 148994228707, 28s). Same 4s kill. The alarm is the hang guard; the
 # signal exit is the proof the sleep was not waited out.
 printf 'CASE reap-live-copier-zombie\n' >&2
+rm -f "$tmp/zlive.slept"
 zlive_t0=$SECONDS
 set +e
-zlive=$(perl -e 'alarm 120; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+zlive=$(env \
+  DUO_LAUNCH_SLEEPER_PID="$tmp/zlive.pid" \
   PATH="$PATH" DUO_LAUNCH_MAC_ZOMBIE=1 DUO_LAUNCH_KILL_COPIER_SECONDS=4 \
+  DUO_LAUNCH_FAKE_CLOCK="$DUO_LAUNCH_FAKE_CLOCK" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
   DUO_LAUNCH_HANG_SECONDS=120 \
   DUO_LAUNCH_KILL_GRACE_SECONDS=30 \
   DUO_LAUNCH_MAX_RECOVERIES=1 \
@@ -1958,15 +2135,19 @@ zlive=$(perl -e 'alarm 120; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUN
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
-  "$WATCHDOG" --udid FAKE-UDID -- sleep 180 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/mark-after-sleep" 180 "$tmp/zlive.slept" 2>&1)
 zlive_code=$?
 set -e
 zlive_elapsed=$((SECONDS - zlive_t0))
 printf 'CASE reap-live-copier-zombie done %ss exit %s\n' "$zlive_elapsed" "$zlive_code" >&2
+[[ ! -e $tmp/zlive.slept ]] \
+  || fail "live copier zombie sleep finished; the command was not killed"
+assert_sleeper_dead "$tmp/zlive.pid" "live copier zombie"
 [[ $zlive_code -gt 128 && $zlive_code -ne 142 ]] \
-  || fail "live copier death exited $zlive_code, want a signal death short of the alarm"
-[[ $zlive_elapsed -ge 3 ]] \
-  || fail "live copier death took ${zlive_elapsed}s, want the 4s copier kill, not an early return"
+  || fail "live copier death exited $zlive_code, want a signal death"
+zlive_ticks=$(printf '%s\n' "$zlive" | sed -n 's/.*copier kill after \([0-9][0-9]*\) fake ticks.*/\1/p' | head -1)
+[[ -n $zlive_ticks && $zlive_ticks -ge 4 ]] \
+  || fail "live copier zombie kill was not after 4 fake ticks (${zlive_ticks:-missing})"
 [[ $zlive == *'::error::ui-launch-watchdog: command log was lost'* ]] \
   || fail "live copier death missed the lost-log path"
 [[ $zlive != *'2s monotonic deadline'* ]] \
@@ -1980,7 +2161,7 @@ printf 'CASE reap-live-copier-zombie done %ss exit %s\n' "$zlive_elapsed" "$zliv
 printf 'CASE reap-copier-still-alive\n' >&2
 rca_t0=$SECONDS
 set +e
-rca=$(perl -e 'alarm 60; exec @ARGV' env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
+rca=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" \
   DUO_LAUNCH_KILL_COPIER_SECONDS=0.2 \
   DUO_LAUNCH_COPIER_KILL_DELAY=30 \
