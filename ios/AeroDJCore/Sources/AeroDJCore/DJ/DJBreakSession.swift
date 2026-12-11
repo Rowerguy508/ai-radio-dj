@@ -76,6 +76,10 @@ public final class DJBreakSession {
     private var observing = false
     /// The break handed to the player at the last natural boundary, until its audio ends.
     private var onAir: (afterTrack: Int, sources: Set<UUID>, includesBriefing: Bool)?
+    /// Set once `naturalBoundary` has taken boundary `k` and cleared on every return.
+    /// `onAir` is written later, after the purge await, so a reorder in that gap
+    /// must treat the boundary as already taken.
+    private var boundaryInFlight: Int?
     /// #318: the planned break handed out at `afterTrack` (its first cue). Template ids are
     /// recorded only once its lines have actually aired, then this is cleared with `onAir`.
     private var handedBreak: (afterTrack: Int, id: UUID)?
@@ -820,6 +824,8 @@ public final class DJBreakSession {
                 return aired
             }
         }
+        boundaryInFlight = k
+        defer { boundaryInFlight = nil }
         let taken = await preparer.takeBreak(afterTrack: k)
         let durationUnknown = durationUnknownSongs.remove(k) != nil
         if case .skipped(let reason) = taken {
@@ -967,36 +973,71 @@ public final class DJBreakSession {
     /// next song, so that audio is dropped through `DJBreakPreparer.cancelAndWait`
     /// and the break is planned again for the new order.
     ///
-    /// A break already on air is left alone. `cancelAndWait` suspends on the
-    /// preparer. After that await, three things are read again. A newer reorder
-    /// owns the queue. A playing index that moved belongs to the boundary path,
-    /// and this call's track list is not applied. A break that aired during the
-    /// hop keeps the queue it was written for. This does not cut the playing
-    /// song: no `songCut`, no `takeBreak(natural: false)`, no `requestStop`.
+    /// A break already on air, or a boundary that has taken its break and not
+    /// yet marked it on air, is left alone. Every call bumps a generation before
+    /// any early return, so an older call suspended in `cancelAndWait` cannot
+    /// write over a later one, including a later call that restores the order
+    /// and then returns. If the playing index moves during the hop, the new
+    /// order is applied again after the song now playing. This does not cut the
+    /// playing song: no `songCut`, no `takeBreak(natural: false)`, no `requestStop`.
     public func queueReordered(_ tracks: [DJTrack]) async {
-        guard let playing,
+        reorderGeneration &+= 1
+        await runReorder(tracks, generation: reorderGeneration, suspend: true)
+    }
+
+    /// True when boundary `playing` has been handed out or is between take and on-air.
+    private func reorderBlocked(at playing: Int) -> Bool {
+        onAir?.afterTrack == playing || boundaryInFlight == playing
+    }
+
+    /// `proposed` with the song now playing kept at `playedCount`, and the
+    /// proposed songs that follow that song placed after it.
+    private func aligned(_ proposed: [DJTrack], playingID: String, playedCount: Int) -> [DJTrack]? {
+        guard self.tracks.count >= playedCount,
+              let at = proposed.firstIndex(where: { $0.id == playingID }) else { return nil }
+        return Array(self.tracks.prefix(playedCount)) + [proposed[at]] + Array(proposed.dropFirst(at + 1))
+    }
+
+    private func runReorder(_ tracks: [DJTrack], generation: Int, suspend: Bool) async {
+        guard reorderGeneration == generation else { return }
+        guard let playing = self.playing,
               self.tracks.indices.contains(playing),
               tracks.indices.contains(playing),
               tracks[playing].id == self.tracks[playing].id else { return }
+        if reorderBlocked(at: playing) { return }
         let oldNext = self.tracks.indices.contains(playing + 1) ? self.tracks[playing + 1].id : nil
         let newNext = tracks.indices.contains(playing + 1) ? tracks[playing + 1].id : nil
         guard oldNext != newNext else { return }
-        if onAir?.afterTrack == playing { return }
 
-        reorderGeneration &+= 1
-        let generation = reorderGeneration
-        // The test stands in for a boundary that wins the preparer hop and
-        // takes the break before `cancelAndWait` discards it, or for a second
-        // reorder / a song start that lands in the same window.
-        await testReorderBoundaryWon?()
-        await preparer.cancelAndWait(afterTrack: playing)
-        // A newer reorder started while this one was suspended. It owns the queue.
+        if suspend { await testReorderBoundaryWon?() }
         guard reorderGeneration == generation else { return }
-        // The song advanced, or a boundary put this break on air. Either way the
-        // captured index is not the song the player is on now, so this snapshot
-        // of `tracks` is not applied. The boundary path owns the new song.
-        guard self.playing == playing else { return }
-        if onAir?.afterTrack == playing { return }
+        guard let now = self.playing, self.tracks.indices.contains(now) else { return }
+        if reorderBlocked(at: now) { return }
+        if now != playing {
+            if !reorderBlocked(at: playing) {
+                await preparer.cancelAndWait(afterTrack: playing)
+            }
+            guard reorderGeneration == generation else { return }
+            guard let later = self.playing, self.tracks.indices.contains(later),
+                  !reorderBlocked(at: later),
+                  let realigned = aligned(tracks, playingID: self.tracks[later].id, playedCount: later) else { return }
+            // Same generation, so a newer call that started during the hop still wins.
+            // `suspend` stays false so this continuation does not re-enter the test hook.
+            await runReorder(realigned, generation: generation, suspend: false)
+            return
+        }
+
+        await preparer.cancelAndWait(afterTrack: playing)
+        guard reorderGeneration == generation else { return }
+        if self.playing != playing || reorderBlocked(at: playing) {
+            guard reorderGeneration == generation, let later = self.playing,
+                  self.tracks.indices.contains(later), !reorderBlocked(at: later),
+                  let realigned = aligned(tracks, playingID: self.tracks[later].id, playedCount: later) else { return }
+            await runReorder(realigned, generation: generation, suspend: false)
+            return
+        }
+        guard self.tracks.indices.contains(playing),
+              self.tracks[playing].id == tracks[playing].id else { return }
 
         self.tracks = tracks
         replan(from: playing, keepingThrough: playing - 1)

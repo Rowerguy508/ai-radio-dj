@@ -271,6 +271,15 @@ final class StaleUpNextDropTests: XCTestCase {
         }
     }
 
+    /// True when every track a planned break names is one of `ids`.
+    /// A back-announce names the song that just played; a forward-sell names the next one.
+    private func namesOnly(_ ids: Set<String>, on planned: DJBreak) -> Bool {
+        planned.attributions.values.allSatisfy { attribution in
+            guard case .trackMetadata(let trackIDs, _) = attribution else { return true }
+            return Set(trackIDs).isSubset(of: ids)
+        }
+    }
+
     /// The closing line is the cue attributed to the next song (`trackMetadata`).
     private func closingTrackIDs(_ prepared: PreparedDJBreak) -> [String] {
         let cueID = prepared.talkOverCueID ?? prepared.cues.last?.id
@@ -363,8 +372,8 @@ final class StaleUpNextDropTests: XCTestCase {
         XCTAssertNil(again, "the break does not air a second time")
     }
 
-    /// The song advances while reorder is suspended. The reorder was captured for
-    /// the old index and must not be applied.
+    /// The song advances while reorder is suspended. The new order is applied
+    /// after the song now playing, not from the index captured before the hop.
     @MainActor
     func testReorderBailsWhenTheSongAdvancesDuringTheHop() async throws {
         let r = await rig()
@@ -403,8 +412,12 @@ final class StaleUpNextDropTests: XCTestCase {
 
         XCTAssertEqual(r.session.testQueueTrackIDs, ["t0", "t1", "t3", "t4", "t5", "t6", "t7"])
         let planned = try XCTUnwrap(r.session.testPlannedBreaks[1], "the song now playing gets a break")
-        XCTAssertTrue(solely("t3", on: planned), "that break names the song after the one now playing")
-        XCTAssertFalse(solely("t2", on: planned))
+        // The shape picker does not rewind, so this boundary may back-announce the song
+        // now playing instead of forward-selling. Either way it follows the new order:
+        // the song now playing is t1 and the song after it is t3, never the stale t2.
+        XCTAssertTrue(namesOnly(["t1", "t3"], on: planned),
+                      "that break names the song now playing or the new next song")
+        XCTAssertFalse(solely("t2", on: planned), "the stale next song is not named")
         XCTAssertEqual(stopCount(), 0)
     }
 
