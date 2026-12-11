@@ -1308,6 +1308,22 @@ reap_copier_if_dead() {
 reap_spins=0
 reap_deadline=0
 reap_start=$(mono_now)
+# Fail-fast is already recorded. Signal the leader's group and leave.
+# The group id is the leader pid (setpgid). No ps. An unreaped leader
+# still holds the log fifo, so the copier stays up, and macOS kill -0
+# stays true. The jobs row may not say Done. This loop then ran until
+# its hang guard and exited 2, after FAILFAST was already printed
+# (iOS run 48743483872, job 149842882726, CASE e2e-repeat, 112s, want 124).
+stop_failfast_leader() {
+  local self_pgid
+  self_pgid=$(perl -e 'print getpgrp')
+  if [[ -n ${cmd_pid:-} && $cmd_pid != "$self_pgid" && $cmd_pid != 0 ]]; then
+    signal_checked TERM pgid "$cmd_pid" || true
+    if pid_above_one "$cmd_pid" && kill -0 -- "-$cmd_pid" 2>/dev/null; then
+      signal_checked KILL pgid "$cmd_pid" || true
+    fi
+  fi
+}
 while true; do
   # Test hook. A recovery starts a new leader. The ps timeout memo is for
   # the pid that timed out; the parent records the new pid here.
@@ -1339,6 +1355,10 @@ while true; do
   # REAP_HOLD is only waiting out the 2s deadline. A state ps here is a
   # 2s cap on every spin while the copier job looks finished (run
   # 48446168945, CASE reap-deadline, 11s).
+  if [[ -e $work/failfast ]]; then
+    stop_failfast_leader
+    break
+  fi
   if [[ -z ${DUO_LAUNCH_REAP_HOLD:-} ]]; then
     reap_copier_if_dead
   fi
@@ -1355,14 +1375,17 @@ while true; do
     # exit 2, "still alive after 15s"). 1200 yields of sleep 0.05 are 60s
     # when sleep is on time, past that run. 90s monotonic is only the
     # hang guard, and one hung loop stays far under the 10 minute step.
-    if (( reap_spins >= 1200 )); then
-      echo "FAIL: reap loop hit its iteration bound" >&2
-      echo "::error::ui-launch-watchdog: reap loop: fake-clock command still alive" >&2
-      stop_command_tree
-      exit 2
-    fi
-    if mono_deadline "$reap_start" 90; then
-      echo "FAIL: reap loop hit its hang guard" >&2
+    if (( reap_spins >= 1200 )) || mono_deadline "$reap_start" 90; then
+      # The file can appear in the same spin as the guard.
+      if [[ -e $work/failfast ]]; then
+        stop_failfast_leader
+        break
+      fi
+      if (( reap_spins >= 1200 )); then
+        echo "FAIL: reap loop hit its iteration bound" >&2
+      else
+        echo "FAIL: reap loop hit its hang guard" >&2
+      fi
       echo "::error::ui-launch-watchdog: reap loop: fake-clock command still alive" >&2
       stop_command_tree
       exit 2
@@ -1461,7 +1484,9 @@ fi
 # 47621141037). A signal death (> 128) means we stopped it. Exit 0 after
 # fail-fast is the same stop: the command trapped TERM and exited 0, which
 # must not go green. A real 65 or any other nonzero status is kept.
-if [[ -e "$work/failfast_stopped" ]] && (( status > 128 || status == 0 )); then
+# failfast alone covers the parent leaving the reap loop before the
+# monitor has written failfast_stopped. A real 65 is not > 128 and is kept.
+if [[ -e "$work/failfast_stopped" || -e "$work/failfast" ]] && (( status > 128 || status == 0 )); then
   exit "$FAILFAST_STATUS"
 fi
 # Fail closed on a lost log. Keep an already-nonzero command status;

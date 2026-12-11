@@ -531,6 +531,7 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
     FAKE_SIMCTL_SLEEP="${FAKE_SIMCTL_SLEEP:-}" \
     FAKE_ACK_DELAY="${FAKE_ACK_DELAY:-}" \
     DUO_LAUNCH_CLOCK_JUMP_SECONDS="${DUO_LAUNCH_CLOCK_JUMP_SECONDS:-}" \
+    DUO_LAUNCH_REAP_HOLD="${DUO_LAUNCH_REAP_HOLD:-}" \
     SPAWN_PIDFILE="${SPAWN_PIDFILE:-}" \
     "$WATCHDOG" --udid FAKE-UDID "$@" -- "$tmp/fake-xcodebuild" -scheme X 2>"$tmp/wd.err")
   code=$?
@@ -538,6 +539,24 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
   set -e
   printf 'CASE %s done %ss exit %s\n' "$label" "$((SECONDS - t0))" "$code" >&2
 }
+
+# Recovery already used, and the reap loop cannot see the leader die
+# (REAP_HOLD). That is the Duo after fail-fast: the leader is signalled
+# but not reaped, so it still holds the log fifo, the copier stays up,
+# and macOS kill -0 stays true. The loop used to run until its hang
+# guard and exit 2 (iOS run 48743483872, job 149842882726, CASE
+# e2e-repeat, 112s, want 124). Fail-fast has to end the loop itself.
+echo 1 > "$tmp/state-reaphold"
+DUO_LAUNCH_REAP_HOLD=1
+case_label=stuck-reap-hold
+reaphold_t0=$SECONDS
+run_wd stuck --state-file "$tmp/state-reaphold"
+unset DUO_LAUNCH_REAP_HOLD case_label
+reaphold_elapsed=$((SECONDS - reaphold_t0))
+[[ $code -eq 124 ]] || fail "stuck reap-hold exited $code, want 124 (${reaphold_elapsed}s)"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "stuck reap-hold printed no FAILFAST"
+[[ $out != *'reap loop hit its'* ]] || fail "reap loop outlived fail-fast"
+[[ $reaphold_elapsed -lt 30 ]] || fail "stuck reap-hold took ${reaphold_elapsed}s"
 
 # 1. Healthy run: output passes through, status 0, the simulator is never touched.
 healthy_t0=$SECONDS
