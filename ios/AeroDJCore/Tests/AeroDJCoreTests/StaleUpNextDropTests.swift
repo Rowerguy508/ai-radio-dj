@@ -247,4 +247,102 @@ final class StaleUpNextDropTests: XCTestCase {
                            "if only the stale intro was left, the break is skipped as cancelled")
         }
     }
+
+    /// Queue order with the playing song kept at index 0 and `t2` moved into the next slot.
+    private func nextIsT2(_ tracks: [DJTrack]) -> [DJTrack] {
+        var copy = tracks
+        copy.swapAt(1, 2)
+        return copy
+    }
+
+    /// The closing line is the cue attributed to the next song (`trackMetadata`).
+    private func closingTrackIDs(_ prepared: PreparedDJBreak) -> [String] {
+        let cueID = prepared.talkOverCueID ?? prepared.cues.last?.id
+        guard let cueID, case .trackMetadata(let ids, _)? = prepared.attributions[cueID] else { return [] }
+        return ids
+    }
+
+    @MainActor
+    private func stops(on r: Rig) -> (@MainActor () -> Int) {
+        let count = Count()
+        r.session.onBreakMustStop = { _, _ in count.value += 1 }
+        return { count.value }
+    }
+
+    /// (a) A ready break names t1. Reorder makes t2 next. The boundary does not hand
+    /// out a t1 cue, and the rebuilt closing cue is attributed to t2.
+    @MainActor
+    func testReorderDropsTheStaleBreakAndRebuildsTheClosingCueForTheNewNextSong() async throws {
+        let r = await rig()
+        let stopCount = stops(on: r)
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready before the reorder")
+        let original = r.session.testQueueTrackIDs
+        XCTAssertEqual(Array(original.prefix(3)), ["t0", "t1", "t2"])
+
+        let moved = nextIsT2(djTracks(original.count))
+        await r.session.queueReordered(moved)
+        for _ in 0..<500 where await r.preparer.isReady(afterTrack: 0) == false {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(await r.preparer.isReady(afterTrack: 0), "the rebuilt break renders before the boundary")
+
+        let handed = try XCTUnwrap(await r.session.naturalBoundary(afterTrack: 0), "the new script airs")
+        XCTAssertTrue(names("t1", in: handed).isEmpty, "the stale next song is not named")
+        XCTAssertEqual(closingTrackIDs(handed), ["t2"], "the closing cue names the new next song")
+        XCTAssertEqual(stopCount(), 0, "the playing song is not cut")
+        XCTAssertEqual(r.session.testQueueTrackIDs, moved.map(\.id))
+    }
+
+    /// (b) A break already on air stays on air. The queue is not replaced under it.
+    @MainActor
+    func testReorderLeavesABreakThatIsAlreadyOnAir() async throws {
+        let r = await rig()
+        let stopCount = stops(on: r)
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let handed = try XCTUnwrap(await r.session.naturalBoundary(afterTrack: 0))
+        XCTAssertEqual(names("t1", in: handed).count, 1)
+        r.session.playbackStarted(afterTrack: 0)
+        XCTAssertTrue(r.dj.studioState.isOnAir)
+        let original = r.session.testQueueTrackIDs
+
+        await r.session.queueReordered(nextIsT2(djTracks(original.count)))
+
+        XCTAssertTrue(r.dj.studioState.isOnAir, "the break that is speaking stays on air")
+        XCTAssertEqual(r.session.testQueueTrackIDs, original, "tracks are not swapped under the break on air")
+        XCTAssertEqual(stopCount(), 0, "an on-air break is not stopped")
+        XCTAssertNil(await r.session.naturalBoundary(afterTrack: 0), "the aired break is not handed out again")
+    }
+
+    /// (c) The boundary takes the old break while reorder is suspended on the preparer.
+    /// The old script airs intact, the queue is not replaced under it, and it does not air twice.
+    @MainActor
+    func testReorderDoesNotSwapTracksWhenTheBoundaryAirsDuringCancel() async throws {
+        let r = await rig()
+        let stopCount = stops(on: r)
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let original = r.session.testQueueTrackIDs
+        var aired: PreparedDJBreak?
+        r.session.testReorderBoundaryWon = {
+            aired = await r.session.naturalBoundary(afterTrack: 0)
+            r.session.playbackStarted(afterTrack: 0)
+        }
+
+        await r.session.queueReordered(nextIsT2(djTracks(original.count)))
+
+        let handed = try XCTUnwrap(aired, "the old break aired during the reorder")
+        XCTAssertEqual(names("t1", in: handed).count, 1, "the old script aired intact")
+        XCTAssertEqual(closingTrackIDs(handed), ["t1"])
+        XCTAssertTrue(r.dj.studioState.isOnAir)
+        XCTAssertEqual(r.session.testQueueTrackIDs, original, "tracks are not swapped under the break that aired")
+        XCTAssertEqual(stopCount(), 0)
+        XCTAssertNil(await r.session.naturalBoundary(afterTrack: 0), "the break does not air a second time")
+    }
+}
+
+/// Main-actor counter the stop hook can touch. A class so the hook and the test share it.
+private final class Count: @unchecked Sendable {
+    var value = 0
 }
