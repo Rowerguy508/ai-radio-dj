@@ -27,6 +27,10 @@ public struct StationConfiguration: Codable, Equatable, Sendable {
     public var seeds: [StationSeed]
     /// How far the station may go from `seeds`. `discovery` is the familiar-vs-new mix within it.
     public var reach: StationReach
+    /// #196: host language and Spanglish (Latin host persona). Default English, no Spanglish,
+    /// which is today's host. Encoded only when it differs from the default, so configs and
+    /// recipes saved before #196 round-trip byte for byte.
+    public var hostLanguage: DJHostLanguagePreference
 
     public init(
         genres: [String] = [],
@@ -38,7 +42,8 @@ public struct StationConfiguration: Codable, Equatable, Sendable {
         briefing: BriefingPreferences = .init(),
         requestedIntegrations: Set<StationIntegration> = [],
         seeds: [StationSeed] = [],
-        reach: StationReach = .default
+        reach: StationReach = .default,
+        hostLanguage: DJHostLanguagePreference = .default
     ) {
         self.genres = genres
         self.moods = moods
@@ -50,6 +55,7 @@ public struct StationConfiguration: Codable, Equatable, Sendable {
         self.requestedIntegrations = requestedIntegrations
         self.seeds = seeds
         self.reach = reach
+        self.hostLanguage = hostLanguage
         self = validated()
     }
 
@@ -121,7 +127,11 @@ public struct StationConfiguration: Codable, Equatable, Sendable {
             minSongsBetweenBreaks: everySong ? 0 : base.minSongsBetweenBreaks,
             maxTransitionSeconds: min(base.maxTransitionSeconds, personality.maxTransitionSeconds),
             maxBriefingBreakSeconds: base.maxBriefingBreakSeconds,
-            allowsBackToBack: everySong
+            allowsBackToBack: everySong,
+            maxClosingSeconds: base.maxClosingSeconds,
+            maxOrdinaryBreakSeconds: base.maxOrdinaryBreakSeconds,
+            maxPersonalUpdatesPerBreak: base.maxPersonalUpdatesPerBreak,
+            maxOpenerBreakSeconds: base.maxOpenerBreakSeconds
         )
     }
 
@@ -135,7 +145,7 @@ public struct StationConfiguration: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case genres, moods, energy, discovery, personality, commentary, briefing, requestedIntegrations
-        case seeds, reach
+        case seeds, reach, hostLanguage
     }
 
     /// Decodes one seed, or nothing: an unknown kind drops that seed, not the whole list.
@@ -163,6 +173,7 @@ public struct StationConfiguration: Codable, Equatable, Sendable {
         self.seeds = seeds?.compactMap(\.seed) ?? d.seeds
         self.reach = (try? c.decodeIfPresent(String.self, forKey: .reach))
             .flatMap(StationReach.init(rawValue:)) ?? d.reach
+        self.hostLanguage = (try? c.decodeIfPresent(DJHostLanguagePreference.self, forKey: .hostLanguage)) ?? d.hostLanguage
         self = validated()
     }
 
@@ -178,6 +189,7 @@ public struct StationConfiguration: Codable, Equatable, Sendable {
         try c.encode(requestedIntegrations.map(\.rawValue).sorted(), forKey: .requestedIntegrations)
         try c.encode(seeds, forKey: .seeds)
         try c.encode(reach.rawValue, forKey: .reach)
+        if hostLanguage != .default { try c.encode(hostLanguage, forKey: .hostLanguage) }
     }
 }
 
@@ -187,10 +199,11 @@ public struct StationConfiguration: Codable, Equatable, Sendable {
 public enum DJPersonality: String, Codable, Sendable, CaseIterable {
     case warm, upbeat, laidBack, minimal
 
-    /// Upper bound for a plain (non-briefing) transition. `minimal` keeps it short.
+    /// Upper bound for a plain break's main segment (the talk-over closing line has its own
+    /// `DJCadence.maxClosingSeconds`). `minimal` keeps it short.
     public var maxTransitionSeconds: Int {
         switch self {
-        case .warm, .upbeat, .laidBack: 12
+        case .warm, .upbeat, .laidBack: 15
         case .minimal: 6
         }
     }
@@ -256,6 +269,8 @@ public enum BriefingSection: String, Codable, Sendable, CaseIterable, Hashable {
 }
 
 /// A local time-of-day window, in minutes after midnight. May wrap past midnight.
+/// Since #332 it does not gate personal updates (they may air all day); it is kept so saved
+/// stations still decode and round-trip.
 public struct BriefingWindow: Codable, Equatable, Sendable {
     public var startMinute: Int
     public var durationMinutes: Int

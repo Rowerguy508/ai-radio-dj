@@ -1,0 +1,102 @@
+name: iOS nightly (integration)
+
+# Nightly full iOS run on integration/device-duo (-Atlas, needs Fry's OK: he owns ios.yml).
+#
+# Why this is a separate workflow that dispatches ios.yml, not a `schedule:` inside ios.yml:
+# GitHub fires `schedule` only from the workflow file on the DEFAULT branch (main), and a
+# scheduled run checks out main. A schedule in ios.yml on integration would never fire until it
+# reached main, and it would then test main, not integration. So this tiny file is the only part
+# that has to be on main. It starts ios.yml with `--ref integration/device-duo` and
+# `full_run=true`: that run uses integration's ios.yml and checks out integration's code in every
+# job, and ios.yml's `changes` job forces every path filter to true (no PR diff to read).
+#
+# Inert until this file is on main. Until then it never fires and cannot be dispatched from the
+# Actions tab; start a full run by hand with:
+#   gh workflow run ios.yml --ref integration/device-duo -f full_run=true
+#
+# Cron is UTC, so the local time moves with DST: 07:13 UTC is 2:13 AM EST (winter) and 3:13 AM
+# EDT (summer). Use 06:13 UTC in summer to stay at 2:13 AM EDT. The odd minute avoids the busy
+# top of the hour, when GitHub delays scheduled runs.
+#
+# No push trigger on purpose: this adds one full macOS run per night, not one per push.
+# The dispatched ios.yml run is not cancelled by PR runs, and does not cancel them: see the
+# `concurrency` block in ios.yml (group `iOS-full-refs/heads/integration/device-duo`).
+on:
+  schedule:
+    - cron: "13 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only one dispatcher at a time; a second manual start waits instead of starting a second full run.
+concurrency:
+  group: ios-nightly-dispatch
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Start full iOS run on integration/device-duo
+    # Schedules also run on forks of a public repo; do nothing there.
+    if: github.repository == 'Rowerguy508/ai-radio-dj'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # `gh workflow run` (workflow_dispatch API) needs actions: write. The repo default token is read-only.
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TARGET_REF: integration/device-duo
+    steps:
+      - name: Dispatch ios.yml (full_run) on integration
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/${GH_REPO}/commits/${TARGET_REF}" --jq .sha)"
+          echo "Starting a full iOS run of ${TARGET_REF} at ${sha}"
+          gh workflow run ios.yml --ref "$TARGET_REF" -f full_run=true
+          {
+            echo "### Nightly full iOS run requested"
+            echo "- ref: \`${TARGET_REF}\` at \`${sha}\`"
+            echo "- Result: https://github.com/${GH_REPO}/actions/workflows/ios.yml?query=event%3Aworkflow_dispatch+branch%3A${TARGET_REF//\//%2F}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Same GitHub-hosted runner as the Duo UI job in ios.yml (runs-on: xcode-27).
+  # One pass of the launch scripts can miss a stall around the 1s boundary, so
+  # repeat both on one machine and fail at the first bad iteration. Fakes only:
+  # neither script boots a simulator. No new trigger; this runs when the
+  # schedule or the existing workflow_dispatch above starts this workflow.
+  # 30 min covers 10 passes of a script whose single Duo step is capped at 5,
+  # and still stops a stuck pass. -Atlas
+  watchdog-stress:
+    name: Launch watchdog stress (10x, no simulator)
+    if: github.repository == 'Rowerguy508/ai-radio-dj'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Repeat launch watchdog and retry script tests
+        run: |
+          set -euo pipefail
+          run_iter() {
+            local script="$1"
+            local i="$2"
+            local log
+            log="${RUNNER_TEMP}/stress-$(basename "$script")-${i}.log"
+            echo "iteration ${i}: ${script}"
+            if ! "$script" >"$log" 2>&1; then
+              echo "iteration ${i} failed: ${script}"
+              echo "iteration ${i} FAIL lines:"
+              grep -F 'FAIL:' "$log" || true
+              echo "---- iteration ${i} log (last 120 lines) ----"
+              tail -n 120 "$log"
+              exit 1
+            fi
+          }
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            run_iter ios/scripts/ui-launch-watchdog-test.sh "$i"
+            run_iter ios/scripts/ui-launch-timeout-retry-test.sh "$i"
+          done
