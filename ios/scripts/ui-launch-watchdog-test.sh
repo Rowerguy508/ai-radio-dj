@@ -552,6 +552,18 @@ unset FAKE_ACK_DELAY case_label
 [[ $(grep -c 'ack did not reach' "$tmp/wd.err" || true) -eq 0 ]] \
   || fail "slow ack was given up: $(tr '\n' ' ' < "$tmp/wd.err")"
 
+# The reap loop runs the whole time a live command holds the log fifo.
+# A 15s wall backstop kills a healthy run that is merely slow (Duo job
+# 149757593702: CASE healthy 28s, exit 2, "still alive after 15s"). 20s is
+# past that backstop and inside a 90s hang guard.
+FAKE_ACK_DELAY=20
+case_label=reap-slow-host
+run_wd healthy
+unset FAKE_ACK_DELAY case_label
+[[ $code -eq 0 ]] || fail "reap loop hang guard killed a slow healthy command (exit $code)"
+[[ $(grep -c 'reap loop' "$tmp/wd.err" || true) -eq 0 ]] \
+  || fail "reap loop hang guard fired on a slow healthy command: $(tr '\n' ' ' < "$tmp/wd.err")"
+
 # stop_command_tree scans the process group with ps -ax after a normal exit.
 # A ps that does not return must not hold the step (Duo job 146812023333:
 # CASE healthy, then the 5 minute step timeout, awk still alive).

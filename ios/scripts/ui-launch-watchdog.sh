@@ -1162,10 +1162,15 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
         esac
         [[ $(( cur - start )) -ge $DUO_LAUNCH_KILL_COPIER_SECONDS ]] && break
         # The monitor is what advances the clock. If it never does, still
-        # kill the copier. 200 slow sleeps are not a short cap (the same
-        # shape as the reap loop that ate the Duo step).
+        # kill the copier. 200 yields are that backstop. A 5s wall cap
+        # fires while a slow host has not ticked yet (the same shape as
+        # the reap loop on job 149757593702). 90s is only the hang guard.
         spins=$((spins + 1))
-        if (( spins >= 200 )) || mono_deadline "$wall" 5; then
+        if mono_deadline "$wall" 90; then
+          echo "FAIL: copier-killer loop hit its hang guard" >&2
+          break
+        fi
+        if (( spins >= 200 )); then
           break
         fi
         sleep 0.01
@@ -1193,13 +1198,14 @@ fi
 if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
   waited=0
   if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
-    # Yield until the monitor records the skip. The cap is a deadlock
-    # backstop, not a grace measurement. 200 slow sleeps were minutes
-    # on the Duo (job 149712548479: minutes of silence before
-    # CASE copier-exit-0). 8s of monotonic time is the hang guard.
+    # Yield until the monitor records the skip. The iteration cap is the
+    # backstop. 8s of wall time fires before a slow host records the skip
+    # (job 149757593702: healthy still running at 28s). 90s is only the
+    # hang guard.
     wall=$(mono_now)
     while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE && $waited -lt 200 ]]; do
-      if mono_deadline "$wall" 8; then
+      if mono_deadline "$wall" 90; then
+        echo "FAIL: grace-skip loop hit its hang guard" >&2
         break
       fi
       sleep 0.01
@@ -1331,13 +1337,20 @@ while true; do
       break
     fi
     reap_spins=$((reap_spins + 1))
-    # 15s. A fake-clock command still running here is stuck. Production
-    # keeps this loop for a live leader and does not call ps. 300 sleeps
-    # are not 15s when each one is scheduled late, and a tight command
-    # loop makes that the step timeout (job 149712548479, CASE
-    # copier-exit-0). The clock is monotonic.
-    if (( reap_spins >= 300 )) || mono_deadline "$reap_start" 15; then
-      echo "::error::ui-launch-watchdog: fake-clock command still alive after 15s" >&2
+    # The loop runs while a live command still holds the fifo. A healthy
+    # run on a slow Duo is still in that window at 28s (job 149757593702,
+    # exit 2, "still alive after 15s"). 1200 yields of sleep 0.05 are 60s
+    # when sleep is on time, past that run. 90s monotonic is only the
+    # hang guard, and one hung loop stays far under the 10 minute step.
+    if (( reap_spins >= 1200 )); then
+      echo "FAIL: reap loop hit its iteration bound" >&2
+      echo "::error::ui-launch-watchdog: reap loop: fake-clock command still alive" >&2
+      stop_command_tree
+      exit 2
+    fi
+    if mono_deadline "$reap_start" 90; then
+      echo "FAIL: reap loop hit its hang guard" >&2
+      echo "::error::ui-launch-watchdog: reap loop: fake-clock command still alive" >&2
       stop_command_tree
       exit 2
     fi
