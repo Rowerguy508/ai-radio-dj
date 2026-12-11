@@ -242,8 +242,8 @@ public final class CreatedStationStarter<Item: Sendable> {
         // still see the first song as started. Anything else is a new open, reset now so a
         // Pause during authorize cancels it.
         let keepStartedSong = sameStationAlreadyInProgress(recipeID: recipeID, liveRecipeID: liveRecipeID,
-                                                           active: active, playingStation: playingStation,
-                                                           transport: transport)
+                                                           active: active, nothingQueued: nothingQueued,
+                                                           playingStation: playingStation, transport: transport)
         tapGeneration += 1
         let mine = tapGeneration
         if !keepStartedSong { firstSongStarted = false }
@@ -359,16 +359,18 @@ public final class CreatedStationStarter<Item: Sendable> {
         feed.listenerQueueKeptAfterStationTap()
     }
 
-    /// The station named by this tap is already playing or paused (not a finished queue).
+    /// The station named by this tap is already playing or paused (not a finished queue, and not an
+    /// empty one: `nothingQueued` is the same idle test `open` applies to `wasIdle`).
     /// Synchronous, so it can be read before `authorize`: a Pause during that wait must not
     /// treat a re-tap of the current station as a start that has not begun.
     private func sameStationAlreadyInProgress(recipeID: UUID?,
                                               liveRecipeID: @MainActor () -> UUID?,
                                               active: @MainActor () -> StationConfiguration,
+                                              nothingQueued: @MainActor () -> Bool,
                                               playingStation: @MainActor () -> StationQueueKey?,
                                               transport: @MainActor () -> TransportState) -> Bool {
         guard let recipeID, recipeID == currentRecipeID, liveRecipeID() == recipeID,
-              transport() != .stopped, let current = StationQueueKey(active()) else { return false }
+              !nothingQueued(), transport() != .stopped, let current = StationQueueKey(active()) else { return false }
         return playingStation() == current
     }
 
