@@ -85,12 +85,13 @@ final class StationFinishedQueueRestartTests: XCTestCase {
     }
 
     @discardableResult
-    private func tap(_ r: Rig, applies: (() -> Void)? = nil) async -> CreatedStationOpenOutcome {
+    private func tap(_ r: Rig, applies: (() -> Void)? = nil,
+                     authorize: @escaping @MainActor () async -> Void = {}) async -> CreatedStationOpenOutcome {
         let config = self.config
         let recipe = self.recipe
         return await r.starter.open(
             .userTap, recipeID: recipe, liveRecipeID: { recipe },
-            authorize: {}, apply: { applies?(); return true },
+            authorize: authorize, apply: { applies?(); return true },
             active: { config },
             nothingQueued: { r.player.queue.isEmpty && r.player.transport != .playing },
             playingStation: { r.player.ownsQueue ? r.feed.playingKey : nil },
@@ -198,5 +199,77 @@ final class StationFinishedQueueRestartTests: XCTestCase {
         for _ in 0..<5_000 where r.player.queue.count == 1 { await Task.yield() }
         XCTAssertEqual(r.player.queue.count, 4, "the fill Pause kept still appends after the re-tap")
         XCTAssertNil(r.feed.stagedKey, "and took the staged queue")
+    }
+
+    /// A station that started and whose queue is gone: nothing queued, a transport that is not
+    /// `.stopped` (a Pause or a load that left it there), and the player still naming the station.
+    /// `firstSongStarted` is still true from the first start.
+    private func startThenEmptyTheQueue(_ r: Rig, transport: TransportState = .paused) async {
+        let first = await tap(r)
+        guard case .started = first else { return XCTFail("precondition: \(first)") }
+        r.player.queue = []
+        r.player.transport = transport
+        XCTAssertEqual(r.starter.currentRecipeID, recipe, "precondition: the station is still current")
+    }
+
+    /// #781 review (Fry): `sameStationAlreadyInProgress` ignored `nothingQueued`, so a station whose
+    /// queue is gone still counted as "in progress" while a re-tap waited in `authorize`.
+    func testARetapOfAStationWithNothingQueuedRestartsItAndStaysCurrent() async throws {
+        let r = rig()
+        await startThenEmptyTheQueue(r)
+        var applied = 0
+
+        let again = await tap(r, applies: { applied += 1 })
+
+        guard case .started = again else { return XCTFail("expected a restart, got \(again)") }
+        XCTAssertFalse(r.player.queue.isEmpty, "the station plays again")
+        XCTAssertEqual(r.starter.currentRecipeID, recipe, "and is the current station")
+        XCTAssertEqual(applied, 0, "the recipe is not applied again, so Tune edits stay")
+    }
+
+    /// The same re-tap, with a Pause landing while its `authorize` is still gated. The re-tap is a
+    /// new start (nothing was queued), not a re-tap of a station in progress, so Pause cancels it
+    /// like any start that has not begun: the listener asked for silence, so nothing restarts.
+    func testAPauseDuringAuthorizeCancelsTheRestartOfAStationWithNothingQueued() async throws {
+        let r = rig()
+        await startThenEmptyTheQueue(r)
+        let authorizeGate = BuildGate()
+        var inAuthorize = false
+        let retap = Task { @MainActor in
+            await self.tap(r, authorize: { inAuthorize = true; await authorizeGate.wait() })
+        }
+        for _ in 0..<5_000 where !inAuthorize { await Task.yield() }
+        XCTAssertTrue(inAuthorize, "precondition: the re-tap is waiting in authorize")
+
+        r.starter.cancelPendingForPause()
+        await authorizeGate.release()
+        let outcome = await retap.value
+
+        XCTAssertEqual(outcome, .notStarted(.superseded), "Pause cancels a start that had not begun")
+        XCTAssertTrue(r.player.queue.isEmpty, "nothing is started after the Pause")
+        XCTAssertNil(r.starter.currentRecipeID, "and the cancelled start is no longer current")
+    }
+
+    /// Control: a station that IS in progress (a song queued, paused) keeps the #778 rule, a Pause
+    /// during its re-tap's authorize leaves it current, and the re-tap resumes.
+    func testAPauseDuringAuthorizeStillResumesAPausedStationWithSongsQueued() async throws {
+        let r = rig()
+        await r.gate.release()
+        await tap(r)
+        r.player.transport = .paused
+        let authorizeGate = BuildGate()
+        var inAuthorize = false
+        let retap = Task { @MainActor in
+            await self.tap(r, authorize: { inAuthorize = true; await authorizeGate.wait() })
+        }
+        for _ in 0..<5_000 where !inAuthorize { await Task.yield() }
+        XCTAssertTrue(inAuthorize, "precondition: the re-tap is waiting in authorize")
+
+        r.starter.cancelPendingForPause()
+        await authorizeGate.release()
+
+        let outcome = await retap.value
+        XCTAssertEqual(outcome, .resumed)
+        XCTAssertEqual(r.starter.currentRecipeID, recipe)
     }
 }
