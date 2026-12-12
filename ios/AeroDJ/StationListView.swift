@@ -185,6 +185,8 @@ struct StationSplitRoot<Detail: View>: View {
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
     @State private var containerWidth: Double = 0
     @State private var containerHeight: Double = 0
+    /// The whole column, safe areas and bars included. Only decides `expandsToolbarTargets`.
+    @State private var columnSize: CGSize = .zero
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.splitMeasure) private var splitMeasure
     /// The scheme around the split. Regular width keeps it; compact forces dark (see `body`).
@@ -258,6 +260,23 @@ struct StationSplitRoot<Detail: View>: View {
 
     private var layoutHeight: Double {
         containerHeight > 0 ? containerHeight : (splitMeasure?.containerHeight ?? 0)
+    }
+
+    /// Open Duo only: 44 pt toolbar targets on the compact path, where
+    /// `SplitMinimumTarget` is otherwise off (`insets == nil`). Every iPhone is false,
+    /// so the phone keeps the existing 36 pt system control and its snapshots.
+    ///
+    /// Prefers `windowSize` (the container including safe areas and bars). The
+    /// column reader can come back as the split without the nav bar, and
+    /// 640 − 44 is under `landscapeDuoMinHeight` (600), so the 820 × 640 capture
+    /// would never expand if it were the only reading. `windowSize` is the same
+    /// full-window reading the open-Duo gate already uses.
+    private var expandsToolbarTargets: Bool {
+        // Prefer the full window; also honour a full-size column reading if it is one.
+        StationCarouselLayout.isOpenDuo(columnWidth: Double(columnSize.width),
+                                        columnHeight: Double(columnSize.height),
+                                        windowWidth: Double(windowSize.width),
+                                        windowHeight: Double(windowSize.height))
     }
 
     /// Half is the adapting width where sidebar and detail cannot sit side by side.
@@ -435,8 +454,16 @@ struct StationSplitRoot<Detail: View>: View {
                         leading: .topBarLeading, trailing: .topBarTrailing)) {
                         Button(action: onOpenSettings) {
                             Label("Settings", systemImage: "gearshape")
+                                // On the Label too: XCUI reports this frame, not the Button's
+                                // (StudioScreenTests, iOS 26.5). The 44 pt box is around the
+                                // same glyph; neighbours stay put because the bar already
+                                // reserved a 44 pt slot around the 36 pt system control.
+                                .modifier(OpenDuoToolbarTarget(enabled: expandsToolbarTargets))
                         }
+                        .modifier(OpenDuoToolbarTarget(enabled: expandsToolbarTargets))
+                        .modifier(OpenDuoToolbarButtonStyle(enabled: expandsToolbarTargets))
                         .modifier(SplitMinimumTarget(enabled: insets != nil))
+                        .accessibilityLabel("Settings")
                         .accessibilityIdentifier("stations.settings")
                     }
                 }
@@ -448,12 +475,18 @@ struct StationSplitRoot<Detail: View>: View {
                             showSharedInbox = true
                         } label: {
                             Label("Shared Items", systemImage: "square.and.arrow.up")
+                                .modifier(OpenDuoToolbarTarget(enabled: expandsToolbarTargets))
                         }
+                        .modifier(OpenDuoToolbarTarget(enabled: expandsToolbarTargets))
+                        .modifier(OpenDuoToolbarButtonStyle(enabled: expandsToolbarTargets))
+                        .accessibilityLabel("Shared Items")
+                        // Identifier only (UI tests): no visual or VoiceOver change.
+                        .accessibilityIdentifier("stations.sharedInbox")
                     }
                 }
                 if let onAddStation {
                     ToolbarItem(placement: .primaryAction) {
-                        AddStationToolbarButton(action: onAddStation)
+                        AddStationToolbarButton(action: onAddStation, expandsTarget: expandsToolbarTargets)
                     }
                 }
             }
@@ -485,6 +518,9 @@ struct StationSplitRoot<Detail: View>: View {
         // detail over the sidebar, which is why portrait showed only Show Sidebar.
         .navigationSplitViewStyle(.balanced)
         .background { if insets != nil { splitSizeReader } }
+        // Hidden size only; Color.clear does not paint. Always on so the open Duo can
+        // expand the compact toolbar, and a no-op on every iPhone (`isOpenDuo` is false).
+        .background { openDuoColumnReader }
         .modifier(HalfSplitSidebarColumn(enabled: insets != nil && selectedStationID == nil && isHalfSpan))
         // After the list exists. An earlier copy loses to the list resetting selection,
         // and a stored id can arrive after the first render.
@@ -526,6 +562,19 @@ struct StationSplitRoot<Detail: View>: View {
         }
     }
 
+    /// Full column size, including safe areas and bars. Hidden, no taps, no fill.
+    private var openDuoColumnReader: some View {
+        Color.clear
+            .ignoresSafeArea()
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { size in
+                if size != columnSize { columnSize = size }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
     /// The split's laid-out size. Hidden, and it does not take taps.
     private var splitSizeReader: some View {
         GeometryReader { geo in
@@ -563,7 +612,8 @@ struct StationSplitRoot<Detail: View>: View {
                     selection.wrappedValue = id
                 }
             } else {
-                StationCarousel(stations: stations, selectedID: selectedStationID) { id in
+                StationCarousel(stations: stations, selectedID: selectedStationID,
+                                windowSize: windowSize) { id in
                     selection.wrappedValue = id
                 }
             }
