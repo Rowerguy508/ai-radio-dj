@@ -153,6 +153,25 @@
 # bash 3.2 compatible (the hosted macOS runner's /bin/bash).
 set -uo pipefail
 
+# Close fds without `exec N>&- 2>/dev/null`. An exec that only redirects
+# applies every redirection to this shell, so the 2>/dev/null would
+# permanently drop stderr (CASE force-pid-no-clock: the skip line vanished).
+close_fds() {
+  local fd
+  # Park stderr ourselves. A 2>/dev/null on the exec makes bash park the
+  # old stderr on a free fd, and that fd may be one of the ones we close
+  # (the copier killer has 7, 8, and 10 free). The restore then fails and
+  # stderr stays on /dev/null, so the "copier kill after N fake ticks"
+  # line never reaches the test.
+  exec 50>&2
+  exec 2>/dev/null
+  for fd in "$@"; do
+    eval "exec ${fd}>&-" || true
+  done
+  exec 2>&50
+  exec 50>&-
+}
+
 # Test hook only. Installed before the monitor is forked so that subshell
 # inherits it. A real kill -0 that fails (the process is gone) still returns
 # success until this shell has waited the pid. pgid checks pass -- and are
@@ -268,7 +287,7 @@ cleanup() {
   if [[ -n $log_pid ]]; then kill "$log_pid" 2>/dev/null; wait "$log_pid" 2>/dev/null; fi
   # Drop the write ends so a command blocked on cmdwait sees EOF, then
   # remove the fifos with the rest of the work directory.
-  exec 3>&- 4>&- 5>&- 2>/dev/null || true
+  close_fds 6 7 8 10 11
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -450,7 +469,7 @@ ps_state_alive() {
     if [[ -n ${DUO_LAUNCH_SWAP_CMD:-} && ${in_monitor:-0} -eq 0 && -z ${cmd_swapped:-} ]]; then
       cmd_swapped=1
       echo "$cmd_pid" > "$work/swap_old"
-      perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$DUO_LAUNCH_SWAP_CMD" >/dev/null 2>&1 &
+      launch_cmd "$DUO_LAUNCH_SWAP_CMD" >/dev/null 2>&1 &
       cmd_pid=$!
       echo "$cmd_pid" > "$work/swap_pid"
     fi
@@ -921,8 +940,22 @@ bounded() {
     case $start in
       ''|*[!0-9]*) start=0 ;;
     esac
-    "$@" &
+    # The subshell closes the event-pipe write ends, then execs. $! stays
+    # the sleeper's pid. The write below does not use those fds.
+    (
+      close_fds 7 8 10
+      exec "$@"
+    ) &
     pid=$!
+    # Record the child before any kill. The script body may not run if
+    # fail-fast is already set (Duo job 149924963419: pid file never
+    # appeared). This write does not use the event-pipe fds.
+    if [[ -n ${DUO_LAUNCH_SIMCTL_SLEEP_PID:-} ]]; then
+      printf '%s\n' "$pid" > "$DUO_LAUNCH_SIMCTL_SLEEP_PID"
+    fi
+    if [[ -n ${DUO_LAUNCH_SIMCTL_SLEEP_EVENT:-} ]]; then
+      printf 'x\n' > "$DUO_LAUNCH_SIMCTL_SLEEP_EVENT"
+    fi
     while kill -0 "$pid" 2>/dev/null; do
       # macOS kill -0 stays true for a zombie. The jobs table already says
       # Done. Reap that immediately. Waiting out 200 sleep 0.01 yields made
@@ -1006,6 +1039,9 @@ skip_failfast() {
 }
 
 monitor() {
+  # Close the event-pipe write ends on every exit, including a trap, so a
+  # reader blocked on cmdwait or tick gets EOF instead of hanging.
+  trap 'close_fds 7 8 10' EXIT
   local key='' since test used elapsed line killed_at=''
   local last_tick tick gap slide
   # This subshell does not see the parent's jobs table.
@@ -1147,24 +1183,48 @@ monitor() {
 # makes the command's pid (after the setpgrp exec) the process that opened
 # the fifo, not a process-substitution wrapper, under bash 3.2. Open the
 # reader first so the command's open-for-write does not hang.
-# Fake-clock wakeups. All four fifos live in this mktemp directory and
-# are removed by cleanup. RDWR keeps an open from blocking and keeps a
-# read from seeing EOF while this process holds the write end. CLOEXEC
-# so the command does not inherit the write ends; it opens cmdwait and
-# acked by path. Closing them in cleanup is the command's EOF.
+# Fake-clock wakeups. All three fifos live in this mktemp directory and
+# are removed by cleanup. A holder fd lets the read and write ends open
+# without blocking; it is closed once those ends exist. The command
+# opens cmdwait by path. Exec'd children close the write ends themselves
+# (a child cannot set FD_CLOEXEC on this shell's descriptors). The parent
+# drops its write ends after the monitor is forked; the monitor closes
+# them on EXIT so a reader sees EOF.
 mkfifo "$work/decide" "$work/tick" "$work/cmdwait"
-exec 3<>"$work/decide"
-exec 4<>"$work/tick"
-exec 5<>"$work/cmdwait"
+exec 30<>"$work/decide"
+exec 31<>"$work/tick"
+exec 32<>"$work/cmdwait"
+exec 6<"$work/decide"
+exec 7>"$work/decide"
+exec 8>"$work/tick"
+exec 10>"$work/cmdwait"
+# cmdwait's reader opens only for the one line it wants, then closes.
+# A tick written in that gap used to get SIGPIPE and vanish, and pace()
+# then waited forever for the ack (bash 3.2 under load, CASE hang jump=15).
+# This read end is never read, so the byte stays buffered for the command.
+exec 11<"$work/cmdwait"
+exec 30>&- 31>&- 32>&-
 export DUO_LAUNCH_CMDWAIT="$work/cmdwait"
-perl -e 'use Fcntl; for (3,4,5) { fcntl($_, F_SETFD, FD_CLOEXEC) or die $! }'
+# FD_CLOEXEC is per process. A child perl's fcntl changes only the child's
+# copy, and fcntl on a raw integer dies with "Bad file descriptor at -e
+# line 1" (Duo job 149924963419). Exec'd children drop the write ends
+# themselves in launch_cmd / the copier subshell.
 mkfifo "$work/out"
+# Background subshell: close the event-pipe write ends, then replace this
+# process. The pid does not change across exec, and the command does not
+# keep a write end (so the monitor's EXIT is a real EOF).
+launch_cmd() {
+  close_fds 7 8 10
+  exec perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$@"
+}
 # The subshell is what blocks in open(fifo). Doing that open in the parent
 # (macOS bash 3.2 applies a background redirection before fork) never reaches
 # the writer, so the command never acks the fake clock and the step sits
 # until its timeout. iOS run 47788972279 job 146529119829: healthy was still
 # alive when a 15s alarm killed it.
 (
+  # This subshell must not keep the event-pipe write ends.
+  close_fds 7 8 10
   perl -e '
     my $log = $ARGV[0];
     open(my $f, ">", $log) or exit 1;
@@ -1182,7 +1242,7 @@ log_pid=$!
 # cmd_pid is the command itself: perl setpgid/setpgrp then exec, so the
 # pid does not change and the new group id is that pid. Do not try to
 # restore SIGPIPE here: a shell that inherited SIG_IGN cannot un-ignore it.
-perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$@" > "$work/out" 2>&1 &
+launch_cmd "$@" > "$work/out" 2>&1 &
 cmd_pid=$!
 
 # Defined before the monitor is forked. A function defined later is not in
@@ -1212,14 +1272,22 @@ mono_deadline() {
 
 # One byte on the decide fifo. The parent blocks on that fifo instead of
 # polling. Defined before the monitor is forked.
-decide() { echo x >&3 2>/dev/null || true; }
-# One byte per fake tick, for the copier killer (fd 4) and the command (fd 5).
+decide() { echo x >&7 2>/dev/null || true; }
+# One byte per fake tick: copier killer reads tick, the command reads cmdwait.
 note_tick() {
-  echo x >&4 2>/dev/null || true
-  echo x >&5 2>/dev/null || true
+  # Tick has no reader until the copier killer opens it. A write with no
+  # reader raises SIGPIPE, which would kill this shell (the monitor died
+  # on the first pace). Ignore it only for these two writes.
+  trap '' PIPE
+  echo x >&8 2>/dev/null || true
+  echo x >&10 2>/dev/null || true
+  trap - PIPE
 }
 monitor &
 monitor_pid=$!
+# The monitor inherited the write ends. Drop this shell's copies so the
+# monitor's EXIT is what delivers EOF.
+close_fds 7 8 10
 
 # Test hook only: kill the log copier after N seconds (unset in production).
 # The fake clock waits until the monitor has advanced N ticks, not wall time.
@@ -1236,7 +1304,8 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
       esac
       # Block on the tick fifo. Each pace() writes one byte after it
       # advances the clock. No wall cap and no spin cap.
-      exec 7<"$work/tick"
+      close_fds 7 8 10
+      exec 9<"$work/tick"
       while true; do
         cur=$(cat "$DUO_LAUNCH_FAKE_CLOCK" 2>/dev/null || echo "$start")
         case $cur in
@@ -1245,11 +1314,11 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
         if (( cur - start >= need )); then
           break
         fi
-        if ! read -r _ <&7; then
+        if ! read -r _ <&9; then
           break
         fi
       done
-      exec 7<&-
+      exec 9<&-
       echo "ui-launch-watchdog: copier kill after $((cur - start)) fake ticks" >&2
     else
       sleep "$DUO_LAUNCH_KILL_COPIER_SECONDS"
@@ -1267,7 +1336,7 @@ if [[ -n ${DUO_LAUNCH_KILL_COPIER_SECONDS:-} && ${DUO_LAUNCH_KILL_COPIER_SECONDS
     kill -KILL "$log_pid" 2>/dev/null
     # Wake the parent. With the macOS zombie lie, the monitor's kill -0
     # still looks live, so it never writes the decide fifo itself.
-    echo x >&3 2>/dev/null || true
+    echo x > "$work/decide" 2>/dev/null || true
   ) &
   copier_killer_pid=$!
 fi
@@ -1279,7 +1348,7 @@ if [[ -n ${DUO_LAUNCH_GRACE_SKIP_FILE:-} ]]; then
   # Block until the monitor records the skip and writes the decide fifo.
   # The step's own cap is the only wall bound.
   while [[ ! -e $DUO_LAUNCH_GRACE_SKIP_FILE ]]; do
-    read -r _ <&3 || break
+    read -r _ <&6 || break
   done
 fi
 # Reap the command. If the copier is gone, stop the group even when the
@@ -1375,7 +1444,7 @@ stop_failfast_leader() {
 maybe_relaunch() {
   if [[ -n ${DUO_LAUNCH_RELAUNCH_CMD:-} && -f ${work}/ps_timed_out && ! -s ${work}/relaunched_pid ]]; then
     echo "$cmd_pid" > "$work/relaunch_old"
-    perl -e 'eval { require POSIX; POSIX::setpgid(0,0); 1 } or setpgrp(0,0) or exit 255; exec @ARGV; exit 127' -- "$DUO_LAUNCH_RELAUNCH_CMD" >/dev/null 2>&1 &
+    launch_cmd "$DUO_LAUNCH_RELAUNCH_CMD" >/dev/null 2>&1 &
     echo $! > "$work/relaunched_pid"
     cmd_pid=$(tr -dc '0-9' < "$work/relaunched_pid")
     unset cmd_ps_retry_at cmd_ps_retry_for cmd_ps_retry_clock
@@ -1411,7 +1480,7 @@ if [[ -n ${DUO_LAUNCH_FAKE_CLOCK:-} ]]; then
     if reap_should_leave; then
       break
     fi
-    read -r _ <&3 || true
+    read -r _ <&6 || true
   done
 else
   # Real clock. The 2s deadline runs only when the jobs table already

@@ -784,6 +784,10 @@ printf 'CASE ps-ack-wall done %ss exit %s\n' "$ackw_elapsed" "$ackw_code" >&2
 printf 'CASE ps-yield-wall\n' >&2
 echo 1 > "$tmp/state-yield"
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed"
+# The pid event fifo lives in this run's mktemp dir. Hold it open so the
+# writer's open does not block, then wait on the byte. No wall clock.
+mkfifo "$tmp/yield-sleep.event"
+exec 9<>"$tmp/yield-sleep.event"
 pyw_t0=$SECONDS
 set +e
 pyw=$(env PATH="$PATH" MODES=stuck \
@@ -801,11 +805,14 @@ pyw=$(env PATH="$PATH" MODES=stuck \
   DUO_LAUNCH_FAKE_CLOCK_ACK="$DUO_LAUNCH_FAKE_CLOCK_ACK" \
   DUO_LAUNCH_SIMCTL_SLEEP_PID="$tmp/yield-sleep.pid" \
   DUO_LAUNCH_SIMCTL_SLEEP_MARK="$tmp/yield-sleep.mark" \
+  DUO_LAUNCH_SIMCTL_SLEEP_EVENT="$tmp/yield-sleep.event" \
   FAKE_SIMCTL_SLEEP=120 \
   "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-yield" -- "$tmp/fake-xcodebuild" -scheme X 2>&1)
 pyw_code=$?
 set -e
 printf 'CASE ps-yield-wall done %ss exit %s\n' "$((SECONDS - pyw_t0))" "$pyw_code" >&2
+read -r _ <&9
+exec 9<&-
 [[ $pyw_code -eq 124 ]] || fail "yield loop exited $pyw_code, want 124"
 [[ $pyw == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "yield loop: no FAILFAST"
 [[ ! -e $tmp/yield-sleep.mark ]] || fail "yield sleep finished; bounded did not kill it"
