@@ -683,6 +683,7 @@ public final class DJBreakSession {
 
     /// The station intro took boundary `k`. The planned break is taken and not played.
     private func skipPlannedBreakForStationIntro(at k: Int, wasPlanned: Bool) async {
+        if let hook = testStationIntroSkipSuspended { await hook() }
         if let planned = breaks.removeValue(forKey: k) { writer.forgetPlannedBreaks([planned]) }
         breakDayParts[k] = nil
         preparedDayParts[k] = nil
@@ -806,15 +807,26 @@ public final class DJBreakSession {
         lastNoBreak = nil
         if airStationIntro, let staged = stationIntroToAir {
             stationIntroToAir = nil
-            if staged.talkOverCueID != nil || staged.talkOverStartSeconds != nil || nextMayChange {
+            // The intro was taken when the song started, so this boundary does not call
+            // `takeBreak` for it. Re-apply that refusal: a cloud-voice intro does not air
+            // unless the stored 18+ answer is yes (a nil age denies on a cloud-voice preparer).
+            if await preparer.revokeStagedCloudIntro(staged) {
+                reportBreakSkipped(afterTrack: StationIntro.afterTrack, .paidVoiceRevoked, planned: cadencePlanned)
+            } else if staged.talkOverCueID != nil || staged.talkOverStartSeconds != nil || nextMayChange {
                 reportBreakSkipped(afterTrack: StationIntro.afterTrack, .cancelled, planned: cadencePlanned)
             } else {
                 await skipPlannedBreakForStationIntro(at: k, wasPlanned: cadencePlanned)
-                var aired = PreparedDJBreak(afterTrack: k, cues: staged.cues, clips: staged.clips,
-                                            attributions: staged.attributions)
-                aired.talkOverCueID = nil
-                onAir = (k, [], false)
-                return aired
+                // The intro is already out of `stationIntroToAir`, so a reset during that
+                // await cannot drop it. Check again immediately before it would air.
+                if await preparer.revokeStagedCloudIntro(staged) {
+                    reportBreakSkipped(afterTrack: StationIntro.afterTrack, .paidVoiceRevoked, planned: cadencePlanned)
+                } else {
+                    var aired = PreparedDJBreak(afterTrack: k, cues: staged.cues, clips: staged.clips,
+                                                attributions: staged.attributions)
+                    aired.talkOverCueID = nil
+                    onAir = (k, [], false)
+                    return aired
+                }
             }
         }
         let taken = await preparer.takeBreak(afterTrack: k)
@@ -1116,11 +1128,17 @@ public final class DJBreakSession {
 
     /// Age, Pro, or paid-voice consent changed. Call it after `PaidVoiceAgeStore.record(isAdult:)`
     /// or `clear()`, and after a consent change. If access is now denied, prepared cloud breaks
-    /// are dropped as `.paidVoiceRevoked`. A grant: the playing song's break, if it was prepared
+    /// are dropped as `.paidVoiceRevoked`. A station intro already staged has left the preparer,
+    /// so it is dropped here with the same rule; the boundary checks again before it airs.
+    /// A grant: the playing song's break, if it was prepared
     /// on-device only because the gate denied, is prepared again when at least
     /// `paidVoiceUpgradeLead` remains, so the next boundary can use the cloud voice without a
     /// relaunch (#267). With less time left, the on-device break is kept.
     public func paidVoiceAccessChanged() async {
+        if let staged = stationIntroToAir, await preparer.revokeStagedCloudIntro(staged), stationIntroToAir == staged {
+            stationIntroToAir = nil
+            reportBreakSkipped(afterTrack: StationIntro.afterTrack, .paidVoiceRevoked, planned: true)
+        }
         let dropped = await preparer.dropCloudVoiceBreaks()
         guard dropped.isEmpty else {
             guard !queueSetupPending else { return }
@@ -1383,6 +1401,9 @@ public final class DJBreakSession {
     /// Test hook (-Atlas): runs where `songSeeked` resumes after its suspension on the station,
     /// so a test can end the song or drop the queue at exactly that point.
     var testSeekResumed: (@MainActor () async -> Void)?
+    /// Test hook: runs inside `skipPlannedBreakForStationIntro`, before the planned break is
+    /// taken, so a test can clear the 18+ answer while a staged intro is about to air.
+    var testStationIntroSkipSuspended: (@MainActor () async -> Void)?
     /// Test hook (#445, -Atlas): runs where `songSeeked` resumes from `rearm`, standing in for
     /// work (a duplicate song start, a re-plan) that runs on the main actor during that await.
     var testRearmReturned: (@MainActor () async -> Void)?

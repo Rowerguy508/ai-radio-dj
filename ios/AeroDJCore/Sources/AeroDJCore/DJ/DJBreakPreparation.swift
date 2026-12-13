@@ -652,10 +652,8 @@ public actor DJBreakPreparer {
             // removed above and its late-line task cancelled, as on every take path (Echo's N1
             // on #398). A clip that render cached after the decline's purge is purged again
             // (Sentinel's N2 on #398). -Nova
-            if case .ready(let prepared) = result, usesCloudVoice(prepared),
-               cloudVoiceWithdrawn || !ageAllowsCloudClip {
-                cloudVoiceDropped(k, prepared, timeCheckCueID: timeCheck?.cueID)
-                repurgeCloudClips()
+            if case .ready(let prepared) = result, cloudClipRevoked(prepared) {
+                revokeCloudClip(k, prepared, timeCheckCueID: timeCheck?.cueID)
                 emit(.skipped(afterTrack: k, .paidVoiceRevoked))
                 return .skipped(.paidVoiceRevoked)
             }
@@ -999,9 +997,30 @@ public actor DJBreakPreparer {
     /// A ready cloud break is `.skipped(.paidVoiceRevoked)` unless the age answer is yes right now.
     private func revokeCloudClipUnlessAgeAllows(_ outcome: DJBreakOutcome, afterTrack k: Int) -> DJBreakOutcome {
         guard case .ready(let prepared) = outcome, usesCloudVoice(prepared), !ageAllowsCloudClip else { return outcome }
-        cloudVoiceDropped(k, prepared, timeCheckCueID: prepared.timeCheck?.cueID)
-        repurgeCloudClips()
+        revokeCloudClip(k, prepared, timeCheckCueID: prepared.timeCheck?.cueID)
         return .skipped(.paidVoiceRevoked)
+    }
+
+    /// The `takeBreak` refusal: a cloud-voice render (a clip whose provider is a cloud route
+    /// of this preparer) must not air when consent is withdrawn or the stored 18+ answer is
+    /// not yes. A nil age denies on a cloud-voice preparer and is not a gate otherwise.
+    private func cloudClipRevoked(_ prepared: PreparedDJBreak) -> Bool {
+        usesCloudVoice(prepared) && (cloudVoiceWithdrawn || !ageAllowsCloudClip)
+    }
+
+    /// A staged station intro has already left `results`, so `takeBreak` will not see it again.
+    /// Same refusal as `takeBreak`: counts the drop and re-purges cached cloud clips. The
+    /// session reports `.paidVoiceRevoked`. Returns whether the intro must not air.
+    public func revokeStagedCloudIntro(_ prepared: PreparedDJBreak) -> Bool {
+        guard cloudClipRevoked(prepared) else { return false }
+        revokeCloudClip(StationIntro.afterTrack, prepared, timeCheckCueID: prepared.timeCheck?.cueID)
+        return true
+    }
+
+    /// Counts a revoked cloud clip and deletes cached cloud audio again. The take never waits.
+    private func revokeCloudClip(_ k: Int, _ prepared: PreparedDJBreak, timeCheckCueID: UUID?) {
+        cloudVoiceDropped(k, prepared, timeCheckCueID: timeCheckCueID)
+        repurgeCloudClips()
     }
 
     private func emit(_ event: DJBreakEvent) { for observer in observers { observer(event) } }

@@ -179,6 +179,81 @@ final class PersonalDataResetTests: XCTestCase {
         }
     }
 
+    /// A cloud intro staged while the answer was yes does not air after the answer is cleared,
+    /// even when nothing called the access hook. The boundary checks on its own.
+    @MainActor
+    func testStagedCloudIntroDoesNotAirAfterTheAgeIsCleared() async {
+        let age = PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage())
+        age.record(isAdult: true)
+        let session = await stagedIntroSession(age: age)
+        let intro = stagedIntro(providerID: "cloud")
+        XCTAssertEqual(intro.clips.map(\.audio.providerID), ["cloud"])
+        session.stageStationIntro(intro)
+        age.clear()
+        let aired = await session.naturalBoundary(afterTrack: 0, airStationIntro: true)
+        if let aired {
+            XCTAssertFalse(aired.clips.contains { $0.audio.providerID == "cloud" }, "a staged cloud intro aired after the age was cleared")
+        } else {
+            XCTAssertTrue(session.testReportedSkips.contains { $0 == (StationIntro.afterTrack, .paidVoiceRevoked) })
+        }
+    }
+
+    /// Delete clears the answer while the boundary is suspended inside the intro skip,
+    /// after the first check and before the intro would air. The post-await check refuses it.
+    @MainActor
+    func testStagedCloudIntroDoesNotAirWhenTheAgeIsClearedDuringTheSkip() async {
+        let age = PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage())
+        age.record(isAdult: true)
+        let session = await stagedIntroSession(age: age)
+        session.stageStationIntro(stagedIntro(providerID: "cloud"))
+        let pause = IntroSkipPause()
+        session.testStationIntroSkipSuspended = { await pause.suspend() }
+        let run = Task { @MainActor in
+            await session.naturalBoundary(afterTrack: 0, airStationIntro: true)
+        }
+        for _ in 0..<500 where !pause.hasEntered() { await Task.yield() }
+        XCTAssertTrue(pause.hasEntered(), "the boundary should suspend inside the intro skip")
+        age.clear()
+        pause.open()
+        let aired = await run.value
+        if let aired {
+            XCTAssertFalse(aired.clips.contains { $0.audio.providerID == "cloud" }, "a staged cloud intro aired after the age was cleared during the skip")
+        } else {
+            XCTAssertTrue(session.testReportedSkips.contains { $0 == (StationIntro.afterTrack, .paidVoiceRevoked) })
+        }
+    }
+
+    /// The same clear leaves an on-device staged intro on the air path.
+    @MainActor
+    func testStagedOnDeviceIntroStillAirsAfterTheAgeIsCleared() async {
+        let age = PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage())
+        age.record(isAdult: true)
+        let session = await stagedIntroSession(age: age)
+        let intro = stagedIntro(providerID: "device")
+        session.stageStationIntro(intro)
+        age.clear()
+        let aired = await session.naturalBoundary(afterTrack: 0, airStationIntro: true)
+        XCTAssertEqual(aired?.clips.map(\.audio.providerID), ["device"])
+        XCTAssertEqual(aired?.cues.map(\.text), intro.cues.map(\.text))
+        XCTAssertFalse(session.testReportedSkips.contains { $0.1 == .paidVoiceRevoked })
+    }
+
+    /// Delete's access hook drops a staged cloud intro before the boundary, the same way it
+    /// drops a prepared cloud break.
+    @MainActor
+    func testResetHookDropsAStagedCloudIntro() async {
+        let age = PaidVoiceAgeStore(storage: InMemoryPaidVoiceAgeStorage())
+        age.record(isAdult: true)
+        let session = await stagedIntroSession(age: age)
+        session.stageStationIntro(stagedIntro(providerID: "cloud"))
+        await PersonalDataReset.run(CountingReset(), age: age, onAgeCleared: {
+            await session.paidVoiceAccessChanged()
+        })
+        XCTAssertTrue(session.testReportedSkips.contains { $0 == (StationIntro.afterTrack, .paidVoiceRevoked) })
+        let aired = await session.naturalBoundary(afterTrack: 0, airStationIntro: true)
+        XCTAssertNil(aired?.clips.first { $0.audio.providerID == "cloud" })
+    }
+
     // App wiring (source checks).
 
     func testSettingsHasTheRowAndTheAppPassesTheProductionPurger() throws {
@@ -206,6 +281,38 @@ private func presenterAgeBreak(_ k: Int) -> DJBreak {
     let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Line of break \(k).",
                            estimatedSeconds: 3, maxSeconds: 20, sourceItemID: nil, source: nil, provenance: nil)
     return DJBreak(afterTrack: k, cues: [cue], attributions: [cue.id: .presenter])
+}
+
+/// Parks `skipPlannedBreakForStationIntro` until `open`, so a test can clear the age there.
+private final class IntroSkipPause: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    private var opened = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func hasEntered() -> Bool { lock.withLock { entered } }
+
+    func suspend() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let resumeNow = lock.withLock { () -> Bool in
+                entered = true
+                if opened { return true }
+                waiter = cont
+                return false
+            }
+            if resumeNow { cont.resume() }
+        }
+    }
+
+    func open() {
+        let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+            opened = true
+            let cont = waiter
+            waiter = nil
+            return cont
+        }
+        cont?.resume()
+    }
 }
 
 /// Cloud provider that blocks inside `synthesize` until `releaseHold`.
@@ -248,6 +355,34 @@ private final class AccessCalls: @unchecked Sendable {
     private var n = 0
     var calls: Int { lock.withLock { n } }
     func bump() { lock.withLock { n += 1 } }
+}
+
+@MainActor
+private func stagedIntroSession(age: PaidVoiceAgeStore) async -> DJBreakSession {
+    let renderer = VoiceRenderer(
+        routes: [VoiceRoute(providerID: "cloud", provider: DJFakeVoice(id: "cloud"), voice: djVoice, leavesDevice: true),
+                 VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
+        budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
+        cloudScope: { .transitionsOnly })
+    let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { false },
+                                   cloudVoiceConsent: { true }, age: age,
+                                   now: { Date(timeIntervalSince1970: 1_000_000) },
+                                   sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
+    let station = StationConfigurationModel(
+        store: InMemoryStationConfigurationStore(snapshot: .init(state: .init(active: StationConfiguration(commentary: .frequent)))),
+        consent: StaticIntegrationConsent([:]))
+    await station.load()
+    return DJBreakSession(preparer: preparer, station: station, dj: DJPresentationStore(), seed: 1, hour: { 14 })
+}
+
+private func stagedIntro(providerID: String) -> PreparedDJBreak {
+    let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Morning Calm",
+                           estimatedSeconds: 1, maxSeconds: 8, sourceItemID: nil, source: nil, provenance: nil)
+    let clip = RenderedClip(cueID: cue.id,
+                            audio: CachedAudio(data: Data([1]), seconds: 1, providerID: providerID, voiceID: "host"),
+                            cacheKey: "intro", attempts: [])
+    return PreparedDJBreak(afterTrack: StationIntro.afterTrack, cues: [cue], clips: [clip],
+                           attributions: [cue.id: .presenter])
 }
 
 private func readyBreak(_ preparer: DJBreakPreparer, _ k: Int) async -> DJBreakOutcome? {
