@@ -143,8 +143,8 @@ final class ShuffleTailTrimTests: XCTestCase {
             tail.noteQueued(afterIndex: 0, generation: 1, headEntryID: "e0", nextSongID: "t1")
             let queueIndex = index
             tail.clear()
-            var naturalEnds = 0
-            var remoteSkips = 0
+            let naturalEnds = 0
+            let remoteSkips = 0
             XCTAssertEqual(shuffled[queueIndex], "t1", "\(caller): the playing song is queue[queueIndex]")
             XCTAssertNil(tail.pending, "\(caller): pending is cleared")
             XCTAssertEqual(naturalEnds, 0, "\(caller): not a natural end")
@@ -237,6 +237,69 @@ final class ShuffleTailTrimTests: XCTestCase {
         XCTAssertFalse(recovery.contains("onSongSkipped"))
     }
 
+    /// A `queueReordered` that is already suspended must not write its order after
+    /// `recoverPlayedTail` bumps the generation.
+    @MainActor
+    func testASuspendedReorderDoesNotOverwriteTheRecoveredQueue() async throws {
+        let order = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]
+        let recovered = ["t0", "t4", "t5", "t1", "t6", "t2", "t3", "t7"]
+        let rig = await makeSession(order: order)
+        await rig.session.songStarted(index: 0, remaining: .seconds(180))
+        let armed = await untilReady(rig, afterTrack: 0)
+        XCTAssertTrue(armed)
+        var stale = order.map { DJTrack(id: $0, title: $0, artist: "A") }
+        stale.swapAt(1, 2)
+        rig.session.testReorderBoundaryWon = {
+            rig.session.testReorderBoundaryWon = nil
+            await rig.session.recoverPlayedTail(
+                finished: 0, playedIndex: 3,
+                tracks: recovered.map { DJTrack(id: $0, title: $0, artist: "A") },
+                remaining: .seconds(180))
+        }
+        await rig.session.queueReordered(stale)
+        XCTAssertEqual(rig.session.testQueueTrackIDs, recovered,
+                       "the recovered queue wins over the reorder that was already in flight")
+        let planned = try XCTUnwrap(rig.session.testPlannedBreaks[3], "the adopted song is planned")
+        XCTAssertTrue(namedTrackIDs(planned).contains("t6"),
+                      "that plan follows the recovered next song, not the stale reorder")
+        await rig.session.stop()
+    }
+
+    /// The break at `finished` is on air. It stays. Unheard breaks before the adopted song do not.
+    @MainActor
+    func testRecoverPlayedTailLeavesAnOnAirBreakAndForgetsTheUnheardOnes() async throws {
+        let order = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]
+        let recovered = ["t0", "t4", "t5", "t1", "t6", "t2", "t3", "t7"]
+        let rig = await makeSession(order: order, commentary: .chatty)
+        XCTAssertNotNil(rig.session.testPlannedBreaks[1], "chatty plans the break after the first song")
+        XCTAssertNotNil(rig.session.testPlannedBreaks[2], "chatty plans the break after the second song")
+        let kept = try XCTUnwrap(rig.session.testPlannedBreaks[0])
+        let keptIDs = namedTrackIDs(kept)
+        await rig.session.songStarted(index: 0, remaining: .seconds(180))
+        let armed = await untilReady(rig, afterTrack: 0)
+        XCTAssertTrue(armed)
+        let handed = await rig.session.naturalBoundary(afterTrack: 0)
+        XCTAssertNotNil(handed, "the break at 0 goes on air")
+        await rig.session.recoverPlayedTail(
+            finished: 0, playedIndex: 3,
+            tracks: recovered.map { DJTrack(id: $0, title: $0, artist: "A") },
+            remaining: .seconds(180))
+        let still = try XCTUnwrap(rig.session.testPlannedBreaks[0], "the on-air break is not forgotten")
+        XCTAssertEqual(namedTrackIDs(still), keptIDs)
+        XCTAssertNil(rig.session.testPlannedBreaks[1], "the unheard break at 1 is forgotten")
+        XCTAssertNil(rig.session.testPlannedBreaks[2], "the unheard break at 2 is forgotten")
+        XCTAssertEqual(rig.session.testQueueTrackIDs, recovered)
+        await rig.session.stop()
+    }
+
+    private func namedTrackIDs(_ planned: DJBreak) -> Set<String> {
+        var ids = Set<String>()
+        for attribution in planned.attributions.values {
+            if case .trackMetadata(let trackIDs, _) = attribution { ids.formUnion(trackIDs) }
+        }
+        return ids
+    }
+
     private func body(_ signature: String, in source: String) -> String? {
         guard let start = source.range(of: signature) else { return nil }
         let rest = source[start.lowerBound...]
@@ -251,8 +314,8 @@ final class ShuffleTailTrimTests: XCTestCase {
     }
 
     @MainActor
-    private func makeSession(order: [String]) async -> Rig {
-        let config = StationConfiguration(commentary: .frequent)
+    private func makeSession(order: [String], commentary: CommentaryFrequency = .frequent) async -> Rig {
+        let config = StationConfiguration(commentary: commentary)
         let station = StationConfigurationModel(
             store: InMemoryStationConfigurationStore(snapshot: .init(state: .init(active: config))),
             consent: StaticIntegrationConsent([:]))

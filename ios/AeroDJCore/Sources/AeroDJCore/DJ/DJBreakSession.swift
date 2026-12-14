@@ -1053,19 +1053,35 @@ public final class DJBreakSession {
     }
 
     /// The player already moved off song `finished` onto `playedIndex` (an inserted tail
-    /// Shuffle or a queue replace caught too late). Drop the unheard break at `finished`.
-    /// This is not a skip: nothing is cut, and `songCut` is not used. When `playedIndex`
-    /// is nil the song on the player is not in `tracks`; the plan restarts at the next entry.
+    /// Shuffle or a queue replace caught too late). Drop every unheard break from `finished`
+    /// up to, but not including, `playedIndex`. A break that is on air or in flight stays,
+    /// and the plan after it is rebuilt around that. This is not a skip: nothing is cut,
+    /// and `songCut` is not used.
+    ///
+    /// When `playedIndex` is nil the song on the player is not in `tracks`. `songStarted`
+    /// does not run, so `playing` stays on `finished` until the next poll reports the real
+    /// song. That is intended: there is no queue index to adopt.
     public func recoverPlayedTail(finished: Int, playedIndex: Int?, tracks newTracks: [DJTrack],
                                   remaining: Duration) async {
-        if playedIndex != finished {
-            if let stale = breaks.removeValue(forKey: finished) {
-                writer.forgetPlannedBreaks([stale])
+        // Same contract as `queueReordered`: a call already suspended in `cancelAndWait`
+        // still holds the old generation and must not write its order over this one.
+        reorderGeneration &+= 1
+        let generation = reorderGeneration
+        let end = playedIndex ?? (finished + 1)
+        if end > finished {
+            for k in finished..<end {
+                guard reorderGeneration == generation else { return }
+                // On air, or `naturalBoundary` has taken it and not yet marked it on air.
+                if reorderBlocked(at: k) { continue }
+                if let stale = breaks.removeValue(forKey: k) {
+                    writer.forgetPlannedBreaks([stale])
+                }
+                breakDayParts[k] = nil
+                preparedDayParts[k] = nil
+                await preparer.cancelAndWait(afterTrack: k)
             }
-            breakDayParts[finished] = nil
-            preparedDayParts[finished] = nil
-            await preparer.cancelAndWait(afterTrack: finished)
         }
+        guard reorderGeneration == generation else { return }
         guard !newTracks.isEmpty else { return }
         self.tracks = newTracks
         if let playedIndex, newTracks.indices.contains(playedIndex) {
