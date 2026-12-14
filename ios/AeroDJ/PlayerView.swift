@@ -228,6 +228,11 @@ enum PlaybackSessionBinder {
             talkover.songSkipped(index: index)
             Task { await djSession.songCut(afterTrack: index) }
         }
+        // Shuffle reordered the tail. Replan the prepared break for the new next song.
+        // This does not cut the song that is playing.
+        music.onQueueReordered = { [djSession] tracks in
+            await djSession.queueReordered(tracks)
+        }
         // #304 R1 (-Atlas): what is armed for song k's boundary. While nothing is, the player may also
         // hold the next station song in the background, so a suspended app still advances (Core
         // `BackgroundQueueTail`). Read-only checks: asked on background polls and while a song is queued.

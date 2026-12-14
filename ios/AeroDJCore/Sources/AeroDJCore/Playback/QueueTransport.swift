@@ -104,6 +104,14 @@ public struct QueueTransport: Equatable, Sendable {
 
         /// Previous never hands out a DJ break.
         public var admitsDJBreak: Bool { false }
+
+        /// False only when Previous would seek and the song cannot be seeked.
+        /// The first entry restarts in place. Being at the start of the queue
+        /// is not a reason to disable the button.
+        public var isEnabled: Bool {
+            if case .blocked = self { return false }
+            return true
+        }
     }
 
     /// What a natural end does on top of today's boundary.
@@ -302,5 +310,40 @@ public struct QueueTransport: Equatable, Sendable {
             copy.swapAt(i, j)
         }
         return copy
+    }
+}
+
+extension QueueTransport {
+    /// The J-rail column button and the queue action it performs.
+    public enum Button: String, Equatable, Sendable, CaseIterable {
+        case shuffle
+        case repeatMode
+        case previous
+
+        public enum Action: String, Equatable, Sendable {
+            case toggleShuffle
+            case cycleRepeat
+            case previous
+        }
+
+        public var action: Action {
+            switch self {
+            case .shuffle: .toggleShuffle
+            case .repeatMode: .cycleRepeat
+            case .previous: .previous
+            }
+        }
+    }
+
+    /// Shuffle's On and Off. The column glyph stays the one already drawn.
+    public var shuffleButtonValue: String { shuffleEnabled ? "On" : "Off" }
+
+    /// Repeat's Off, All, and One. The column glyph stays the one already drawn.
+    public var repeatButtonValue: String {
+        switch repeatMode {
+        case .off: "Off"
+        case .all: "All"
+        case .one: "One"
+        }
     }
 }

@@ -16,6 +16,12 @@ struct JRailChrome: View {
     let cancelStart: () -> Void
     let resume: () async -> Void
     let skip: () async -> Void
+    /// Queue actions. On and Off keep the glyph already drawn for this control.
+    let toggleShuffle: () async -> Void
+    let cycleRepeat: () -> Void
+    let previous: () async -> Void
+    /// False only when Previous would seek and the song cannot be seeked.
+    let previousEnabled: Bool
     var scrubber: RailScrubberInput?
 
     @ScaledMetric(relativeTo: .body) private var glyph = 17.0
@@ -36,9 +42,11 @@ struct JRailChrome: View {
                      identifier: "jrail.station", priority: 7)
             if showsTransport {
                 unavailableButton(placement.column.shuffle, priority: 6, systemImage: "shuffle",
-                                  label: "Shuffle", identifier: "transport.shuffle")
+                                  label: "Shuffle", identifier: "transport.shuffle",
+                                  action: { Task { await toggleShuffle() } })
                 unavailableButton(placement.column.repeatMode, priority: 5, systemImage: "repeat",
-                                  label: "Repeat", identifier: "transport.repeat")
+                                  label: "Repeat", identifier: "transport.repeat",
+                                  action: { cycleRepeat() })
                 columnButton(placement.column.next, priority: 4) {
                     Button {
                         Task { await skip() }
@@ -56,8 +64,19 @@ struct JRailChrome: View {
                                    side: placement.play.width, glyph: cappedGlyph(play: true),
                                    pause: pause, cancelStart: cancelStart, resume: resume)
                 }
-                unavailableButton(placement.column.previous, priority: 2, systemImage: "backward.fill",
-                                  label: "Previous track", identifier: "transport.previous")
+                columnButton(placement.column.previous, priority: 2) {
+                    Button {
+                        Task { await previous() }
+                    } label: {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: cappedGlyph(play: false)))
+                            .foregroundStyle(AeroDJPalette.onMediaLight)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .disabled(!previousEnabled)
+                    .accessibilityLabel("Previous track")
+                    .accessibilityIdentifier("transport.previous")
+                }
             }
         }
         .frame(width: CGFloat(placement.frame.width), height: CGFloat(placement.frame.height),
@@ -83,9 +102,10 @@ struct JRailChrome: View {
     /// Shown in the column, 44 pt, and not tappable. SwiftUI's disabled style dims
     /// the glyph. VoiceOver keeps the label and reads the control as unavailable.
     private func unavailableButton(_ box: JRailLayout.Rect, priority: Double, systemImage: String,
-                                   label: String, identifier: String) -> some View {
+                                   label: String, identifier: String,
+                                   action: @escaping () -> Void) -> some View {
         columnButton(box, priority: priority) {
-            Button(action: {}) {
+            Button(action: action) {
                 Image(systemName: systemImage)
                     .font(.system(size: cappedGlyph(play: false)))
                     .foregroundStyle(AeroDJPalette.onMediaLight)
