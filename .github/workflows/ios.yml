@@ -1394,7 +1394,7 @@ jobs:
         # so the watchdog suite (about 9.5 minutes on a slow hosted runner) no longer shares one
         # cap with the retry suite. Fails the job before the simulator is used if the watchdog
         # regresses. -Fry
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: ios/scripts/ui-launch-watchdog-test.sh
       - name: Launch retry script tests (no simulator)
         # The retry classifier the watchdog relies on, with its own 10-minute timeout. -Fry
