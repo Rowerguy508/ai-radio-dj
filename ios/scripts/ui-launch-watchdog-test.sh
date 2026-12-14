@@ -63,6 +63,9 @@ export DUO_LAUNCH_FAKE_CLOCK_ACK="$tmp/clock.ack"
 export DUO_LAUNCH_DIAG_SECONDS=20
 export DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60
 export DUO_LAUNCH_KILL_WAIT_SECONDS=0
+# Test-only. Production and ios.yml leave this unset, so bounded() does
+# not wait on a fifo real simctl never writes.
+export DUO_LAUNCH_SIMCTL_READY_HOOK=1
 # Default: the override points at the same fake the PATH wrappers exec.
 # DUO_LAUNCH_TEST_PATH_FAKE_ONLY=1 leaves the override unset so the watchdog
 # uses its default "xcrun simctl" and only the PATH wrappers apply.
@@ -1231,6 +1234,34 @@ grep -q '^shutdown FAKE-UDID' "$tmp/sim" || fail "simulator was not shut down"
 ! kill -0 "$(cat "$tmp/pid")" 2>/dev/null || fail "fake xcodebuild is still running"
 printf '%s\n' "$out" > "$tmp/stuck.log"
 if "$RETRY" --decide "$tmp/stuck.log" >/dev/null; then fail "fail-fast log was retryable"; fi
+
+# Production does not set the ready hook. A simctl that never writes the
+# fifo must still return (spawn finishes, hang recovers). Sentinel on 800ca448.
+DUO_LAUNCH_SIMCTL_READY_HOOK=
+case_label=simctl-no-hook
+run_wd hang --state-file "$tmp/state-nohook"
+DUO_LAUNCH_SIMCTL_READY_HOOK=1
+unset case_label
+[[ $code -eq 65 ]] || fail "simctl without the ready hook exited $code, want 65"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG diag launchctl:'* ]] || fail "simctl without the ready hook did not finish spawn"
+[[ $out != *FAILFAST* ]] || fail "simctl without the ready hook fail-fasted"
+
+# Hook on, but the child exits before it signals. The inherited write end
+# closes with the process, so the read gets EOF instead of blocking.
+cat > "$tmp/fake-simctl-exit" << 'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$SIM_CALLS"
+exit 1
+EOF
+chmod +x "$tmp/fake-simctl-exit"
+DUO_LAUNCH_SIMCTL=$tmp/fake-simctl-exit
+case_label=simctl-exit-before-ready
+run_wd hang --state-file "$tmp/state-early"
+DUO_LAUNCH_SIMCTL=$tmp/fake-simctl
+unset case_label
+[[ $code -eq 124 ]] || fail "simctl that exits before ready exited $code, want 124"
+[[ $out == *'AERODJ-LAUNCH-WATCHDOG-FAILFAST'* ]] || fail "simctl that exits before ready printed no FAILFAST"
+grep -q '^spawn FAKE-UDID' "$tmp/sim" || fail "simctl that exits before ready never started spawn"
 
 # 4b. Fail-fast TERM that the command traps, then exits 0, must still be 124.
 # KILL_WAIT is 1 here, not 0, so the trap's exit 0 is the waited status

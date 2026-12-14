@@ -115,6 +115,10 @@
 #   DUO_LAUNCH_ACK_REFUSE           test-only. pace() counts the tick and reports the ack
 #                                   missed immediately. It does not wait on the wall clock.
 #                                   Unset in production; not in ios.yml.
+#   DUO_LAUNCH_SIMCTL_READY_HOOK    test-only. When set, bounded() waits until the simctl
+#                                   child writes its ready fifo or exits (EOF). Real simctl
+#                                   never writes that fifo. Unset in production, and bounded()
+#                                   does not create or read it. Not in ios.yml.
 # The fake-clock fifos (decide, tick, cmdwait) are created in the
 # per-run work directory from mktemp and removed by the EXIT trap.
 #   DUO_LAUNCH_FORCE_SIGNAL_PID     test-only, and only when DUO_LAUNCH_FAKE_CLOCK is set.
@@ -942,26 +946,37 @@ bounded() {
     esac
     # The subshell closes the event-pipe write ends, then execs. $! stays
     # the sleeper's pid. The write below does not use those fds.
-    # Fresh fifo in this run's work dir. The child signals after it has
-    # recorded the simctl call. Fail-fast kills on the first loop check,
-    # which used to be before that write (iOS 49171603902, CASE stuck,
-    # exit 124, "simulator was not shut down").
+    # Test hook only. A per-call fifo in this work dir. The child signals
+    # after it records the simctl line; fail-fast used to kill before that
+    # write (iOS 49171603902, CASE stuck). The child inherits the write end
+    # and holds it until exit, so a child that never writes still delivers
+    # EOF. Production leaves the hook unset and does not read.
     local ready=
-    simctl_ready_n=$(( ${simctl_ready_n:-0} + 1 ))
-    ready=$work/simctl.ready.$simctl_ready_n
-    rm -f "$ready"
-    mkfifo "$ready"
-    # RDWR holder so the child's open-for-write does not block. Read on a
-    # separate open: reading the RDWR fd itself fails with EBADF and leaves
-    # stdin closed, which drops every later line (no FAILFAST text).
-    exec 14<>"$ready"
-    export DUO_LAUNCH_SIMCTL_READY=$ready
+    if [[ -n ${DUO_LAUNCH_SIMCTL_READY_HOOK:-} ]]; then
+      simctl_ready_n=$(( ${simctl_ready_n:-0} + 1 ))
+      ready=$work/simctl.ready.$simctl_ready_n
+      rm -f "$ready"
+      mkfifo "$ready"
+      # 14 is RDWR so the later read-only open does not block. Do not read
+      # 14: bash reports EBADF and leaves stdin closed.
+      exec 14<>"$ready"
+      exec 15<"$ready"
+      export DUO_LAUNCH_SIMCTL_READY=$ready
+    fi
     (
-      close_fds 7 8 10 14
+      close_fds 7 8 10
+      if [[ -n ${ready:-} ]]; then
+        exec 15<&-
+      fi
       exec "$@"
     ) &
     pid=$!
-    unset DUO_LAUNCH_SIMCTL_READY
+    if [[ -n $ready ]]; then
+      unset DUO_LAUNCH_SIMCTL_READY
+      # Parent drops its write end. The child still holds the one it
+      # inherited, until it exits.
+      exec 14<&-
+    fi
     # Record the child before any kill. The script body may not run if
     # fail-fast is already set (Duo job 149924963419: pid file never
     # appeared). This write does not use the event-pipe fds.
@@ -971,10 +986,14 @@ bounded() {
     if [[ -n ${DUO_LAUNCH_SIMCTL_SLEEP_EVENT:-} ]]; then
       printf 'x\n' > "$DUO_LAUNCH_SIMCTL_SLEEP_EVENT"
     fi
-    # Block until the child has recorded the call. No wall clock.
-    read -r _ < "$ready" || true
-    exec 14<&-
-    rm -f "$ready"
+    if [[ -n $ready ]]; then
+      # Byte, or EOF if the child exited without writing. No wall clock.
+      # A preset variable: set -u must not abort the shell on EOF.
+      ready_byte=
+      read -r ready_byte <&15 || true
+      exec 15<&-
+      rm -f "$ready"
+    fi
     while kill -0 "$pid" 2>/dev/null; do
       # macOS kill -0 stays true for a zombie. The jobs table already says
       # Done. Reap that immediately. Waiting out 200 sleep 0.01 yields made
@@ -1068,7 +1087,7 @@ skip_failfast() {
 monitor() {
   # Close the event-pipe write ends on every exit, including a trap, so a
   # reader blocked on cmdwait or tick gets EOF instead of hanging.
-  trap 'close_fds 7 8 10' EXIT
+  trap 'close_fds 7 8 10 14 15' EXIT
   local key='' since test used elapsed line killed_at=''
   local last_tick tick gap slide
   # This subshell does not see the parent's jobs table.
