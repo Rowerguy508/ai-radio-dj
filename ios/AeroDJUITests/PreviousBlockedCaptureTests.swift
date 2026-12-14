@@ -13,7 +13,8 @@ final class PreviousBlockedCaptureTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        XCUIDevice.shared.orientation = .portrait
+        await MainActor.run { XCUIDevice.shared.orientation = .portrait }
+        try await super.tearDown()
     }
 
     @MainActor
