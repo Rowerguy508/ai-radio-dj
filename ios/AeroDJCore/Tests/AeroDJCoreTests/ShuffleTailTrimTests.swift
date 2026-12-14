@@ -175,6 +175,16 @@ final class ShuffleTailTrimTests: XCTestCase {
                        .trim, "still on the head entry, so the tail is trimmed instead of adopted")
     }
 
+    /// A nil current entry is unknown. It is not a move onto the tail, and it is not a trim.
+    func testAMissingPlayerEntryLeavesTheTailAlone() {
+        let decision = BackgroundQueueTail.recover(
+            playerEntryID: nil, headEntryID: "e0",
+            queueSongIDs: ["t0", "t1", "t1"], playedSongID: "t1", finishedIndex: 0)
+        XCTAssertEqual(decision, .unknown)
+        XCTAssertNotEqual(decision, .trim)
+        if case .adopt = decision { XCTFail("a missing entry is not an adopt") }
+    }
+
     func testAnOffQueueTailIsNotCutAndTheRealNextEntryIsKept() {
         let queue = ["t0", "t2", "t3", "t4"]
         let decision = BackgroundQueueTail.recover(
@@ -212,8 +222,17 @@ final class ShuffleTailTrimTests: XCTestCase {
                           "the tail is judged before a reorder that would re-prepare the old index")
         let replaced = try XCTUnwrap(body("func noteTransportQueueReplaced(", in: source))
         XCTAssertTrue(replaced.contains("trimInsertedTailIfNextSongChanged(adoptMovedPlayer:"))
+        XCTAssertTrue(source.contains("noteTransportQueueReplaced(startIndex: 0, adoptMovedPlayer: false)"),
+                      "a fresh play does not adopt a moved tail")
+        XCTAssertTrue(source.contains("adoptMovedPlayer: Bool = false"),
+                      "replacing a queue does not adopt a moved tail unless a caller asks")
+        XCTAssertTrue(source.contains("noteTransportQueueReplaced(startIndex: next)"),
+                      "the station-fallback restore uses that default")
         let trim = try XCTUnwrap(body("func trimInsertedTailIfNextSongChanged(", in: source))
+        let unknown = try XCTUnwrap(trim.range(of: "guard player.queue.currentEntry != nil else { return false }"))
         let head = try XCTUnwrap(trim.range(of: "playerEntryID == pending.headEntryID"))
+        XCTAssertLessThan(unknown.lowerBound, head.lowerBound,
+                          "an unknown current entry returns before trim or adopt")
         let trimCallInHelper = try XCTUnwrap(trim.range(of: "trimQueueTail(reason)"))
         let adoptCall = try XCTUnwrap(trim.range(of: "applyTailRecovery("))
         XCTAssertLessThan(head.lowerBound, trimCallInHelper.lowerBound,
@@ -235,6 +254,59 @@ final class ShuffleTailTrimTests: XCTestCase {
         XCTAssertFalse(recovery.contains("player.pause()"))
         XCTAssertFalse(recovery.contains("onBoundary?("))
         XCTAssertFalse(recovery.contains("onSongSkipped"))
+    }
+
+    /// The played song also sits at or before `finished`. Adopt the later copy, and forget
+    /// the stale break at `finished`.
+    @MainActor
+    func testARepeatedSongIsAdoptedAfterFinished() async throws {
+        let queue = ["t9", "t0", "t2", "t9", "t4"]
+        let decision = BackgroundQueueTail.recover(
+            playerStillOnHead: false, queueSongIDs: queue, playedSongID: "t9", finishedIndex: 0)
+        guard case let .adopt(index) = decision else {
+            return XCTFail("the later copy of t9 is in the queue")
+        }
+        XCTAssertGreaterThan(index, 0)
+        XCTAssertEqual(index, 3)
+        XCTAssertEqual(queue[index + 1], "t4")
+        let rig = await makeSession(order: queue)
+        await rig.session.songStarted(index: 0, remaining: .seconds(180))
+        let armed = await untilReady(rig, afterTrack: 0)
+        XCTAssertTrue(armed)
+        await rig.session.recoverPlayedTail(
+            finished: 0, playedIndex: index,
+            tracks: queue.map { DJTrack(id: $0, title: $0, artist: "A") },
+            remaining: .seconds(180))
+        let staleReady = await rig.preparer.isReady(afterTrack: 0)
+        XCTAssertFalse(staleReady, "the break at finished is forgotten")
+        XCTAssertNil(rig.session.testPlannedBreaks[0])
+        let ready = await untilReady(rig, afterTrack: index)
+        XCTAssertTrue(ready)
+        let handed = await rig.session.naturalBoundary(afterTrack: index)
+        let names = closingIDs(try XCTUnwrap(handed))
+        XCTAssertTrue(names.contains("t4"), "the next break names the song after the later copy, got \(names)")
+        await rig.session.stop()
+    }
+
+    /// The only copy of the playing song is at or before `finished`. That is not an adopt.
+    @MainActor
+    func testARepeatedSongAtOrBeforeFinishedIsNotAdopted() async throws {
+        let queue = ["t9", "t0", "t2", "t4"]
+        let decision = BackgroundQueueTail.recover(
+            playerStillOnHead: false, queueSongIDs: queue, playedSongID: "t9", finishedIndex: 0)
+        XCTAssertEqual(decision, .offQueue(realNextIndex: 1))
+        let rig = await makeSession(order: queue)
+        await rig.session.songStarted(index: 0, remaining: .seconds(180))
+        let armed = await untilReady(rig, afterTrack: 0)
+        XCTAssertTrue(armed)
+        await rig.session.recoverPlayedTail(
+            finished: 0, playedIndex: 0,
+            tracks: queue.map { DJTrack(id: $0, title: $0, artist: "A") },
+            remaining: .seconds(180))
+        XCTAssertNil(rig.session.testPlannedBreaks[0], "the stale break is forgotten, as on the nil path")
+        let adoptedEarly = await untilReady(rig, afterTrack: 0)
+        XCTAssertFalse(adoptedEarly, "songStarted does not run on the earlier index")
+        await rig.session.stop()
     }
 
     /// A `queueReordered` that is already suspended must not write its order after

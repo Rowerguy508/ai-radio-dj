@@ -231,12 +231,26 @@ public struct BackgroundQueueTail: Equatable, Sendable {
         /// The player has moved onto a song that is not in the app queue. Leave it playing.
         /// `realNextIndex` is the next queue entry.
         case offQueue(realNextIndex: Int)
+        /// `currentEntry` is nil. The player position is unknown, so the tail is left as it was.
+        case unknown
+    }
+
+    /// `playerEntryID` nil means the current entry is unknown: neither trim nor adopt.
+    public static func recover(playerEntryID: String?, headEntryID: String, queueSongIDs: [String?],
+                               playedSongID: String?, finishedIndex: Int) -> TailRecovery {
+        guard let playerEntryID else { return .unknown }
+        return recover(playerStillOnHead: playerEntryID == headEntryID, queueSongIDs: queueSongIDs,
+                       playedSongID: playedSongID, finishedIndex: finishedIndex)
     }
 
     public static func recover(playerStillOnHead: Bool, queueSongIDs: [String?], playedSongID: String?,
                                finishedIndex: Int) -> TailRecovery {
         if playerStillOnHead { return .trim }
-        if let playedSongID, let index = queueSongIDs.firstIndex(where: { $0 == playedSongID }) {
+        // A playlist can repeat a song. The copy at or before `finished` already played.
+        // Only a later copy is the song the player just moved onto.
+        let start = finishedIndex + 1
+        if let playedSongID, start < queueSongIDs.count,
+           let index = queueSongIDs[start...].firstIndex(where: { $0 == playedSongID }) {
             return .adopt(index: index)
         }
         return .offQueue(realNextIndex: finishedIndex + 1)

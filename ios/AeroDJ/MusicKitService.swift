@@ -564,7 +564,7 @@ final class MusicKitService: ObservableObject {
     /// A replaced queue drops the old restore order. Shuffle, when on, reshuffles the new tail.
     /// `adoptMovedPlayer` is false only for a fresh `play()`, which replaces the player next.
     @discardableResult
-    private func noteTransportQueueReplaced(startIndex: Int, adoptMovedPlayer: Bool = true) -> Bool {
+    private func noteTransportQueueReplaced(startIndex: Int, adoptMovedPlayer: Bool = false) -> Bool {
         let head = queue.isEmpty ? 0 : min((queue.indices.contains(startIndex) ? startIndex : 0) + 1, queue.count)
         let upcoming = Array(queue.dropFirst(head))
         let ordered = queueTransport.noteQueueReplaced(upcoming: queueTransportEntries(upcoming),
@@ -603,6 +603,8 @@ final class MusicKitService: ObservableObject {
     @discardableResult
     private func trimInsertedTailIfNextSongChanged(adoptMovedPlayer: Bool) -> Bool {
         guard let pending = queueTail.pending else { return false }
+        // A nil current entry is unknown, not "moved on". Leave the tail for the next poll.
+        guard player.queue.currentEntry != nil else { return false }
         let playerEntryID = player.queue.currentEntry?.id
         let stillOnHead = playerEntryID == pending.headEntryID
         if stillOnHead || !adoptMovedPlayer {
@@ -1053,6 +1055,8 @@ final class MusicKitService: ObservableObject {
             // watch in the usual case; cancel anyway so a stale watch cannot poll this restore).
             cancelGapEndWatch()
             queue = oldQueue
+            // The old queue is coming back and its next song loads below. The default
+            // leaves adoptMovedPlayer false, so a tail the player has already left is not adopted.
             let adoptedMovedTail = noteTransportQueueReplaced(startIndex: next)
             send(.queueStarted(tracks: queue.map(\.info), startIndex: next, station: snapshot.station))
             if !adoptedMovedTail {

@@ -1058,16 +1058,20 @@ public final class DJBreakSession {
     /// and the plan after it is rebuilt around that. This is not a skip: nothing is cut,
     /// and `songCut` is not used.
     ///
-    /// When `playedIndex` is nil the song on the player is not in `tracks`. `songStarted`
-    /// does not run, so `playing` stays on `finished` until the next poll reports the real
-    /// song. That is intended: there is no queue index to adopt.
+    /// When `playedIndex` is nil, or at or before `finished`, the song on the player is not
+    /// a later queue entry. `songStarted` does not run, so `playing` stays on `finished`
+    /// until the next poll reports the real song. That is intended: there is no queue index
+    /// to adopt.
     public func recoverPlayedTail(finished: Int, playedIndex: Int?, tracks newTracks: [DJTrack],
                                   remaining: Duration) async {
         // Same contract as `queueReordered`: a call already suspended in `cancelAndWait`
         // still holds the old generation and must not write its order over this one.
         reorderGeneration &+= 1
         let generation = reorderGeneration
-        let end = playedIndex ?? (finished + 1)
+        // An index at or before `finished` is a song the listener already heard
+        // (a repeated id matched the earlier copy). Treat it as no adopt.
+        let forward = playedIndex.flatMap { $0 > finished ? $0 : nil }
+        let end = forward ?? (finished + 1)
         if end > finished {
             for k in finished..<end {
                 guard reorderGeneration == generation else { return }
@@ -1084,9 +1088,9 @@ public final class DJBreakSession {
         guard reorderGeneration == generation else { return }
         guard !newTracks.isEmpty else { return }
         self.tracks = newTracks
-        if let playedIndex, newTracks.indices.contains(playedIndex) {
-            replan(from: playedIndex, keepingThrough: playedIndex - 1)
-            await songStarted(index: playedIndex, remaining: remaining)
+        if let forward, newTracks.indices.contains(forward) {
+            replan(from: forward, keepingThrough: forward - 1)
+            await songStarted(index: forward, remaining: remaining)
         } else {
             let from = min(finished + 1, newTracks.count)
             guard from < newTracks.count else { return }
