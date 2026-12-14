@@ -538,7 +538,7 @@ public final class DJBreakSession {
         deliveredBriefing = []
         // Lane 2: the old queue's breaks after the song playing now never air; the DJ's
         // anti-repeat and shape memory forget them (the ones that aired stay remembered).
-        writer.forgetPlannedBreaks(breaks.filter { $0.key > (playing ?? -1) }.map(\.value))
+        forgetPlanned(breaks.filter { $0.key > (playing ?? -1) }.map(\.value))
         playing = nil
         breaks = [:]
         preparedDayParts = [:]
@@ -690,12 +690,23 @@ public final class DJBreakSession {
 
     /// The station intro took boundary `k`. The planned break is taken and not played.
     private func skipPlannedBreakForStationIntro(at k: Int, wasPlanned: Bool) async {
-        if let planned = breaks.removeValue(forKey: k) { writer.forgetPlannedBreaks([planned]) }
+        if let planned = breaks.removeValue(forKey: k) { forgetPlanned([planned]) }
         breakDayParts[k] = nil
         preparedDayParts[k] = nil
+        // The test stands in for a reorder landing in this await, after the planned
+        // break is forgotten and before it is taken. Release does not await here.
+        #if DEBUG
+        await testBeforeStationIntroHandOut?()
+        #endif
         _ = await preparer.takeBreak(afterTrack: k)
         guard wasPlanned else { return }
         reportBreakSkipped(afterTrack: k, .stationIntro, planned: true)
+    }
+
+    /// Forgets planned breaks and records their boundaries for tests.
+    private func forgetPlanned(_ discarded: [DJBreak]) {
+        testForgottenPlannedBreaks.append(contentsOf: discarded.map(\.afterTrack))
+        writer.forgetPlannedBreaks(discarded)
     }
 
     private func reportBreakSkipped(afterTrack k: Int, _ reason: DJBreakSkipReason, planned: Bool) {
@@ -800,6 +811,12 @@ public final class DJBreakSession {
     /// `airStationIntro` is true only at that boundary, never from an early talk-over take:
     /// a staged intro then replaces this song's planned break (one break, no talk-over).
     public func naturalBoundary(afterTrack k: Int, airStationIntro: Bool = false) async -> PreparedDJBreak? {
+        // The test stands in for a reorder a station edit sends while this await
+        // is suspended. The boundary is not in flight yet, so that reorder applies.
+        // Release does not await here.
+        #if DEBUG
+        await testBeforeSongBoundary?()
+        #endif
         let stationBefore = StationQueueKey(station.active)
         await station.handle(.songBoundary(afterTrack: k))
         let stationAfter = StationQueueKey(station.active)
@@ -816,6 +833,11 @@ public final class DJBreakSession {
             if staged.talkOverCueID != nil || staged.talkOverStartSeconds != nil || nextMayChange {
                 reportBreakSkipped(afterTrack: StationIntro.afterTrack, .cancelled, planned: cadencePlanned)
             } else {
+                // Taken before the hand-out await. A reorder in that gap must not
+                // cancel this boundary and prepare a second break for it. Cleared
+                // on every exit of this branch; the later take path sets its own.
+                boundaryInFlight = k
+                defer { boundaryInFlight = nil }
                 await skipPlannedBreakForStationIntro(at: k, wasPlanned: cadencePlanned)
                 var aired = PreparedDJBreak(afterTrack: k, cues: staged.cues, clips: staged.clips,
                                             attributions: staged.attributions)
@@ -838,7 +860,7 @@ public final class DJBreakSession {
         // so an unaired opener greets again) and the rest of the queue is re-planned for now.
         // Ready audio with no tag is of unknown day part: dropped too (fails closed).
         if preparedDayParts.removeValue(forKey: k) != currentDayPart() {
-            if let stale = breaks.removeValue(forKey: k) { writer.forgetPlannedBreaks([stale]) }
+            if let stale = breaks.removeValue(forKey: k) { forgetPlanned([stale]) }
             breakDayParts[k] = nil
             replanForNewDayPart(keepingThrough: k)
             dj.send(.breakSkipped(afterTrack: k, .cancelled))
@@ -1379,7 +1401,7 @@ public final class DJBreakSession {
         plannedPersonality = station.active.personality
         writer.setTone(stationTone())
         // Lane 2: breaks past `kept` are planned away before airing; forget them first.
-        writer.forgetPlannedBreaks(breaks.filter { $0.key > kept }.map(\.value))
+        forgetPlanned(breaks.filter { $0.key > kept }.map(\.value))
         breaks = breaks.filter { $0.key <= kept }
         breakDayParts = breakDayParts.filter { $0.key <= kept }
         // Omissions and cap reports belong to the plan just written. Breaks we are about to replace drop theirs.
@@ -1408,7 +1430,7 @@ public final class DJBreakSession {
         plannedDayPart = dayPart
         let plan = writer.plan(tracks: Array(tracks[offset...]), briefing: remainingBriefing, hour: hourNow, clock: clock)
         var tooClose: [DJBreak] = []
-        defer { writer.forgetPlannedBreaks(tooClose) }   // planned, never kept: never airs
+        defer { forgetPlanned(tooClose) }   // planned, never kept: never airs
         for b in plan.breaks {
             let k = b.afterTrack + offset
             if let lastBreak, k - lastBreak <= cadence.minSongsBetweenBreaks { tooClose.append(b); continue }
@@ -1490,6 +1512,15 @@ public final class DJBreakSession {
     }
     /// Test hook: runs at the start of `queueStarted` so cancel races can be asserted.
     var testBeforeQueueStarted: (@MainActor () async -> Void)?
+    /// Test hook: boundaries passed to `forgetPlannedBreaks`, in order.
+    var testForgottenPlannedBreaks: [Int] = []
+    /// Test hook: runs where `naturalBoundary` is about to apply the station edit.
+    /// Nil unless a test is holding that await. The call is debug-only.
+    var testBeforeSongBoundary: (@MainActor () async -> Void)?
+    /// Test hook: runs where the station intro is about to take the planned break,
+    /// after `boundaryInFlight` is set. Nil unless a test is holding that await.
+    /// The call is debug-only.
+    var testBeforeStationIntroHandOut: (@MainActor () async -> Void)?
     /// Test hook: a natural boundary that takes the prepared break while
     /// `queueReordered` is about to suspend on `cancelAndWait`. The method
     /// re-reads on-air state after that await and does not replace the queue
