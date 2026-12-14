@@ -310,9 +310,10 @@ public enum JRailLayout {
 
     public static let columnOrder: [ColumnSlot] = [.shuffle, .repeatMode, .next, .play, .previous]
 
-    /// What the column and the row under the title can do. Shuffle, Repeat and
-    /// Previous are drawn but unavailable until a later change owns their behavior.
-    /// Next, Play/Pause, heart, More and the scrubber stay active.
+    /// What the column and the row under the title can do. Shuffle and Repeat
+    /// stay unavailable. Previous follows the queue decision: it is off only when
+    /// that decision is a seek the song cannot take. Next, Play/Pause, heart,
+    /// More and the scrubber stay active.
     public enum Control: String, Equatable, Sendable, CaseIterable {
         case shuffle
         case repeatMode
@@ -323,11 +324,13 @@ public enum JRailLayout {
         case more
         case scrubber
 
+        /// Shuffle and Repeat are gated. Previous is not: pass the decision to
+        /// `isEnabled(_:previous:)`.
         public var isEnabled: Bool {
             switch self {
-            case .shuffle, .repeatMode, .previous:
+            case .shuffle, .repeatMode:
                 return false
-            case .next, .play, .heart, .more, .scrubber:
+            case .next, .play, .previous, .heart, .more, .scrubber:
                 return true
             }
         }
@@ -338,6 +341,17 @@ public enum JRailLayout {
 
     public static func isEnabled(_ control: Control) -> Bool {
         control.isEnabled
+    }
+
+    /// Previous reads `decision`. Every other control ignores it. Shuffle and
+    /// Repeat stay gated.
+    public static func isEnabled(_ control: Control, previous decision: QueueTransport.PreviousDecision) -> Bool {
+        switch control {
+        case .previous:
+            return decision.isEnabled
+        case .shuffle, .repeatMode, .next, .play, .heart, .more, .scrubber:
+            return control.isEnabled
+        }
     }
 
     public static func isEnabled(_ slot: ColumnSlot) -> Bool {

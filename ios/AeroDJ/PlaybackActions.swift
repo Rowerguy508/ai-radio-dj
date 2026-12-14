@@ -29,8 +29,8 @@ struct PlaybackActions {
     var cycleRepeat: () -> Void = {}
     /// J-rail Previous (-Atlas). Restart or an earlier entry. Lock screen Previous stays off.
     var previous: () async -> Void = {}
-    /// False only when Previous would seek and the song cannot be seeked.
-    var previousEnabled: () -> Bool = { true }
+    /// The queue decision the J-rail layout uses for Previous. `.unavailable` until wired.
+    var previousDecision: () -> QueueTransport.PreviousDecision = { .unavailable }
 
     /// Song scrubbing (-Atlas; API agreed with Nova): call once when the scrubber is released,
     /// never while dragging (the drag position is view state). Returns false and changes
@@ -56,7 +56,7 @@ struct PlaybackActions {
             toggleShuffle: { await music.toggleShuffle() },
             cycleRepeat: { music.cycleRepeat() },
             previous: { await music.previous() },
-            previousEnabled: { music.isPreviousEnabled() }
+            previousDecision: { music.previousDecision() }
         )
     }
 
@@ -154,7 +154,6 @@ struct MusicSearch {
                 let tracks = try music.searchResults.resolve(results: results, startIndex: startIndex)
                 // Consent / approved-handoff check runs here, before personal cues reach the session.
                 let handoff = briefing()
-                let djTracks = tracks.map { DJTrack(id: $0.id, title: $0.title, artist: $0.artistName, origin: $0.origin) }
                 let briefingForQueue = handoff.forQueue()
                 let sources = handoff.connectionItems
                 // Play first (P0 build 8). TapPlaySequence is the live order: play, then
@@ -166,6 +165,8 @@ struct MusicSearch {
                     reserve: { djSession.reserveQueueSetup() },
                     play: { try await music.play(tracks, station: station) },
                     scheduleBreakPrep: { reservation in
+                        // After play(), `music.queue` is the shuffled order when shuffle is on.
+                        let djTracks = music.djTracksInPlayOrder()
                         djSession.beginQueueInBackground(
                             reservation, djTracks, briefing: briefingForQueue, sources: sources,
                             stationName: station.name, stationID: station.id)

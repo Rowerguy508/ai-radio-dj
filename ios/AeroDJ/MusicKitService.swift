@@ -550,8 +550,9 @@ final class MusicKitService: ObservableObject {
         return generator.next()
     }
 
-    private func djTracks(for tracks: [Track]) -> [DJTrack] {
-        tracks.map { DJTrack(id: $0.id, title: $0.title, artist: $0.artistName, origin: $0.origin) }
+    /// The queue in the order it will play, after a shuffle-on start or a restore.
+    func djTracksInPlayOrder() -> [DJTrack] {
+        queue.map { DJTrack(id: $0.id, title: $0.title, artist: $0.artistName, origin: $0.origin) }
     }
 
     /// A replaced queue drops the old restore order. Shuffle, when on, reshuffles the new tail.
@@ -574,7 +575,7 @@ final class MusicKitService: ObservableObject {
         queue = Array(queue.prefix(head)) + tail
         send(.shuffleSet(queueTransport.shuffleEnabled))
         send(.upcomingReordered(tail.map(\.info)))
-        await onQueueReordered?(djTracks(for: queue))
+        await onQueueReordered?(djTracksInPlayOrder())
     }
 
     /// Repeat. Off, then all, then one, then off.
@@ -585,11 +586,10 @@ final class MusicKitService: ObservableObject {
 
     /// Previous. Past 3 seconds, seek to the start when the song can be seeked.
     /// Otherwise load the nearest earlier playable entry. No wrap, and no new break.
-    /// Previous is off only when the decision is a seek the song cannot take.
-    /// At the first entry that seek is a restart, so the button stays on while `canSeek` is true.
-    func isPreviousEnabled() -> Bool {
+    /// The queue's Previous decision. The J-rail layout is what turns it into enabled or not.
+    func previousDecision() -> QueueTransport.PreviousDecision {
         queueTransport.previous(queue: queueTransportEntries(queue), index: queueIndex,
-                                position: playbackTime, canSeek: snapshot.canSeek).isEnabled
+                                position: playbackTime, canSeek: snapshot.canSeek)
     }
 
     func previous() async {
@@ -1011,6 +1011,7 @@ final class MusicKitService: ObservableObject {
             queue = oldQueue
             noteTransportQueueReplaced(startIndex: next)
             send(.queueStarted(tracks: queue.map(\.info), startIndex: next, station: snapshot.station))
+            await onQueueReordered?(djTracksInPlayOrder())
             fellBackToOldQueue = true
         }
         #if AERODJ_P0_DIAG

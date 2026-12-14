@@ -20,8 +20,8 @@ struct JRailChrome: View {
     let toggleShuffle: () async -> Void
     let cycleRepeat: () -> Void
     let previous: () async -> Void
-    /// False only when Previous would seek and the song cannot be seeked.
-    let previousEnabled: Bool
+    /// The queue's Previous decision. The button reads `JRailLayout.isEnabled`.
+    let previousDecision: QueueTransport.PreviousDecision
     var scrubber: RailScrubberInput?
 
     @ScaledMetric(relativeTo: .body) private var glyph = 17.0
@@ -73,7 +73,7 @@ struct JRailChrome: View {
                             .foregroundStyle(AeroDJPalette.onMediaLight)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .disabled(!previousEnabled)
+                    .disabled(!JRailLayout.isEnabled(.previous, previous: previousDecision))
                     .accessibilityLabel("Previous track")
                     .accessibilityIdentifier("transport.previous")
                 }

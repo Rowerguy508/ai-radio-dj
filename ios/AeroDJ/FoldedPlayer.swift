@@ -607,7 +607,7 @@ struct FoldedPlayer: View {
                         toggleShuffle: { await actions.toggleShuffle() },
                         cycleRepeat: { actions.cycleRepeat() },
                         previous: { await actions.previous() },
-                        previousEnabled: actions.previousEnabled(),
+                        previousDecision: actions.previousDecision(),
                         scrubber: railScrubber)
             HStack(alignment: .top, spacing: 0) {
                 Group {
@@ -1554,7 +1554,7 @@ extension FoldedPlayer {
                         toggleShuffle: { await actions.toggleShuffle() },
                         cycleRepeat: { actions.cycleRepeat() },
                         previous: { await actions.previous() },
-                        previousEnabled: actions.previousEnabled(),
+                        previousDecision: actions.previousDecision(),
                         scrubber: railScrubber)
             FoldedOuterHeader(heading: heading, dismiss: { dismiss() })
                 .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))

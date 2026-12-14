@@ -321,10 +321,14 @@ final class JRailLayoutTests: XCTestCase {
     func testShuffleRepeatAndPreviousAreUnavailable() throws {
         XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.shuffle))
         XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.repeatMode))
-        XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.previous))
+        // Previous is not gated. It is off only when the queue decision is a blocked seek.
+        XCTAssertTrue(JRailLayout.isEnabled(JRailLayout.Control.previous))
+        XCTAssertTrue(JRailLayout.isEnabled(.previous, previous: .restartCurrent))
+        XCTAssertTrue(JRailLayout.isEnabled(.previous, previous: .play(index: 0)))
+        XCTAssertFalse(JRailLayout.isEnabled(.previous, previous: .blocked))
         XCTAssertFalse(JRailLayout.ColumnSlot.shuffle.control.isEnabled)
         XCTAssertFalse(JRailLayout.ColumnSlot.repeatMode.control.isEnabled)
-        XCTAssertFalse(JRailLayout.ColumnSlot.previous.control.isEnabled)
+        XCTAssertTrue(JRailLayout.ColumnSlot.previous.control.isEnabled)
         for control in [JRailLayout.Control.next, .play, .heart, .more, .scrubber] {
             XCTAssertTrue(control.isEnabled, "\(control) stays enabled")
         }

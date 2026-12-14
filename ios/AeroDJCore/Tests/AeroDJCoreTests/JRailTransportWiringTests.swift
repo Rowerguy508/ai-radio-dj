@@ -105,7 +105,8 @@ final class JRailTransportWiringTests: XCTestCase {
     func testShuffleRepeatAndPreviousStayGatedOff() {
         XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.shuffle))
         XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.repeatMode))
-        XCTAssertFalse(JRailLayout.isEnabled(JRailLayout.Control.previous))
+        XCTAssertTrue(JRailLayout.isEnabled(.previous, previous: .restartCurrent))
+        XCTAssertFalse(JRailLayout.isEnabled(.previous, previous: .blocked))
         XCTAssertEqual(JRailLayout.Control.unavailableValue, "Unavailable")
         XCTAssertTrue(JRailLayout.isEnabled(JRailLayout.Control.next))
         XCTAssertTrue(JRailLayout.isEnabled(JRailLayout.Control.play))
@@ -116,8 +117,8 @@ final class JRailTransportWiringTests: XCTestCase {
         XCTAssertTrue(view.contains("await toggleShuffle()"))
         XCTAssertTrue(view.contains("cycleRepeat()"))
         XCTAssertTrue(view.contains("await previous()"))
-        XCTAssertTrue(view.contains(".disabled(!previousEnabled)"),
-                      "Previous is disabled only when the song cannot seek")
+        XCTAssertTrue(view.contains("JRailLayout.isEnabled(.previous, previous: previousDecision)"),
+                      "the view reads Previous from the layout")
         XCTAssertTrue(view.contains(".disabled(true)"), "Shuffle and Repeat keep the #784 gate")
         XCTAssertTrue(view.contains("unavailableValue"))
         XCTAssertTrue(view.contains("systemImage: \"shuffle\""))
@@ -130,24 +131,25 @@ final class JRailTransportWiringTests: XCTestCase {
         XCTAssertEqual(folded.components(separatedBy: "await actions.toggleShuffle()").count - 1, 2)
         XCTAssertEqual(folded.components(separatedBy: "actions.cycleRepeat()").count - 1, 2)
         XCTAssertEqual(folded.components(separatedBy: "await actions.previous()").count - 1, 2)
-        XCTAssertEqual(folded.components(separatedBy: "previousEnabled: actions.previousEnabled()").count - 1, 2)
+        XCTAssertEqual(folded.components(separatedBy: "previousDecision: actions.previousDecision()").count - 1, 2)
 
         let actions = try source("AeroDJ/PlaybackActions.swift")
         XCTAssertTrue(actions.contains("toggleShuffle: { await music.toggleShuffle() }"))
         XCTAssertTrue(actions.contains("cycleRepeat: { music.cycleRepeat() }"))
         XCTAssertTrue(actions.contains("previous: { await music.previous() }"))
-        XCTAssertTrue(actions.contains("previousEnabled: { music.isPreviousEnabled() }"))
+        XCTAssertTrue(actions.contains("previousDecision: { music.previousDecision() }"))
+        XCTAssertTrue(actions.contains("let djTracks = music.djTracksInPlayOrder()"))
 
         let service = try source("AeroDJ/MusicKitService.swift")
         XCTAssertTrue(service.contains("queueTransport.toggleShuffle("))
         XCTAssertTrue(service.contains("send(.shuffleSet(queueTransport.shuffleEnabled))"))
         XCTAssertTrue(service.contains("send(.upcomingReordered("))
-        XCTAssertTrue(service.contains("await onQueueReordered?(djTracks(for: queue))"))
         XCTAssertTrue(service.contains("queueTransport.cycleRepeat()"))
         XCTAssertTrue(service.contains("send(.repeatModeSet(mode))"))
         XCTAssertTrue(service.contains("queueTransport.previous("))
-        XCTAssertTrue(service.contains("func isPreviousEnabled()"))
-        XCTAssertTrue(service.contains(".isEnabled"))
+        XCTAssertTrue(service.contains("func previousDecision()"))
+        XCTAssertTrue(service.contains("func djTracksInPlayOrder()"))
+        XCTAssertTrue(service.contains("await onQueueReordered?(djTracksInPlayOrder())"))
         XCTAssertTrue(service.contains("seek(to: 0, trackID: currentTrack?.id)"))
         XCTAssertTrue(service.contains("queueTransport.userNext("))
         XCTAssertTrue(service.contains("queueTransport.naturalEnd("))
@@ -157,6 +159,9 @@ final class JRailTransportWiringTests: XCTestCase {
 
         let player = try source("AeroDJ/PlayerView.swift")
         XCTAssertTrue(player.contains("await djSession.queueReordered(tracks)"))
+        let station = try source("AeroDJ/StationQueuePlayer.swift")
+        XCTAssertTrue(station.contains("let djTracks = self.music.djTracksInPlayOrder()"))
+        XCTAssertTrue(service.contains("noteTransportQueueReplaced(startIndex: next)"))
     }
 
     private func source(_ path: String) throws -> String {
