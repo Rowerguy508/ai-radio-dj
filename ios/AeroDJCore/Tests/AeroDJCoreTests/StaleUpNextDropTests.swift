@@ -579,6 +579,26 @@ final class StaleUpNextDropTests: XCTestCase {
         XCTAssertEqual(held.stopCount(), 0)
     }
 
+    /// The held feed lists the playing song later than index k. It is lined up at k
+    /// and the songs after it in that feed follow. Boundary k stays empty.
+    @MainActor
+    func testHeldReorderAlignsWhenThePlayingSongIsNotAtTheSameIndex() async throws {
+        var feed = djTracks(8)
+        let playing = feed.remove(at: 0)
+        feed.insert(playing, at: 3)
+        XCTAssertNotEqual(feed[0].id, "t0")
+        XCTAssertEqual(feed[3].id, "t0")
+        let held = try await introHandOutDuringReorder(feed)
+        // Played prefix is empty at k = 0, then t0, then the feed after t0: t4 t5 t6 t7.
+        XCTAssertEqual(held.session.testQueueTrackIDs, ["t0", "t4", "t5", "t6", "t7"])
+        XCTAssertEqual(held.session.testQueueTrackIDs.dropFirst().first, "t4",
+                       "the new order applies from k + 1")
+        assertIntroWasTheOnlySkip(held)
+        await assertBoundaryKStaysTaken(held)
+        try await assertPreparedBreakNames("t5", on: held)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
     /// No reorder while the intro is handed out. The queue and the skipped plan stay as they were.
     @MainActor
     func testStationIntroHandOutWithNoReorderLeavesTheQueue() async throws {

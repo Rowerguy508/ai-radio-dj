@@ -1042,14 +1042,15 @@ public final class DJBreakSession {
     }
 
     /// Applies a reorder that waited out the intro. Boundary `keepingThrough` already
-    /// aired, so it stays taken: tracks change, and only the breaks after it are
-    /// replanned. This does not call `queueReordered`, which would prepare `k` again.
+    /// aired, so it stays taken: the playing song is kept at `k` and the feed's
+    /// songs after it follow, even when that song sat at another index in the feed.
+    /// Only the breaks after `k` are replanned. This does not call `queueReordered`,
+    /// which would prepare `k` again.
     private func applyHeldIntroReorder(_ tracks: [DJTrack], keepingThrough k: Int) {
         guard let playing = self.playing, playing == k,
               self.tracks.indices.contains(playing),
-              tracks.indices.contains(playing),
-              tracks[playing].id == self.tracks[playing].id else { return }
-        self.tracks = tracks
+              let aligned = aligned(tracks, playingID: self.tracks[playing].id, playedCount: k) else { return }
+        self.tracks = aligned
         replan(from: k + 1, keepingThrough: k)
     }
 
@@ -1063,11 +1064,13 @@ public final class DJBreakSession {
 
     private func runReorder(_ tracks: [DJTrack], generation: Int, suspend: Bool) async {
         guard reorderGeneration == generation else { return }
+        // Hold the feed as given, including one whose playing song is not at `playing`.
+        // `applyHeldIntroReorder` lines that song up, the same way `aligned` does here.
+        if let playing = self.playing, holdIntroReorder(tracks, playing: playing) { return }
         guard let playing = self.playing,
               self.tracks.indices.contains(playing),
               tracks.indices.contains(playing),
               tracks[playing].id == self.tracks[playing].id else { return }
-        if holdIntroReorder(tracks, playing: playing) { return }
         if reorderBlocked(at: playing) { return }
         let oldNext = self.tracks.indices.contains(playing + 1) ? self.tracks[playing + 1].id : nil
         let newNext = tracks.indices.contains(playing + 1) ? tracks[playing + 1].id : nil
