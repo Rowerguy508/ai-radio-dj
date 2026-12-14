@@ -233,6 +233,13 @@ enum PlaybackSessionBinder {
         music.onQueueReordered = { [djSession] tracks in
             await djSession.queueReordered(tracks)
         }
+        // The tail was already playing when Shuffle or a replace ran. Drop the unheard
+        // break and replan from the song that is actually on. Not a skip (`songCut`).
+        music.onTailRecovered = { [djSession] finished, playedIndex, tracks, duration in
+            let remaining: Duration = duration.map { .seconds($0) } ?? .seconds(180)
+            await djSession.recoverPlayedTail(finished: finished, playedIndex: playedIndex,
+                                              tracks: tracks, remaining: remaining)
+        }
         // #304 R1 (-Atlas): what is armed for song k's boundary. While nothing is, the player may also
         // hold the next station song in the background, so a suspended app still advances (Core
         // `BackgroundQueueTail`). Read-only checks: asked on background polls and while a song is queued.

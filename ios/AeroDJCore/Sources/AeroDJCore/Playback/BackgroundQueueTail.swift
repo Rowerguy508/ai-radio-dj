@@ -220,6 +220,27 @@ public struct BackgroundQueueTail: Equatable, Sendable {
         guard let nextSongID, let playedSongID else { return false }
         return nextSongID == playedSongID
     }
+
+    /// Shared by the adopt backstop and by Shuffle / queue replace. The listener is already
+    /// hearing the song the player is on, so none of these ask for that audio to be cut.
+    public enum TailRecovery: Equatable, Sendable {
+        /// The player is still on the song the tail was queued behind. Trim if the next song changed.
+        case trim
+        /// The player has moved onto a song that is still in the app queue. Adopt that index.
+        case adopt(index: Int)
+        /// The player has moved onto a song that is not in the app queue. Leave it playing.
+        /// `realNextIndex` is the next queue entry.
+        case offQueue(realNextIndex: Int)
+    }
+
+    public static func recover(playerStillOnHead: Bool, queueSongIDs: [String?], playedSongID: String?,
+                               finishedIndex: Int) -> TailRecovery {
+        if playerStillOnHead { return .trim }
+        if let playedSongID, let index = queueSongIDs.firstIndex(where: { $0 == playedSongID }) {
+            return .adopt(index: index)
+        }
+        return .offQueue(realNextIndex: finishedIndex + 1)
+    }
 }
 
 extension BackgroundQueueTail.KeepReason {
@@ -263,6 +284,16 @@ extension PlaybackLog {
 
     public static func queueTailAdopted(finished: Int, next: Int, woke: Bool) -> String {
         "queueTail adopted finished=\(finished) next=\(next) woke=\(woke)"
+    }
+
+    /// The player was already on the old tail. The index is the queue entry that song occupies.
+    public static func queueTailAdoptedPlayed(index: Int) -> String {
+        "queueTail adoptedPlayed index=\(index)"
+    }
+
+    /// The old tail song is no longer in the app queue. Indices only.
+    public static func queueTailOffQueue(finished: Int, realNext: Int) -> String {
+        "queueTail offQueue finished=\(finished) realNext=\(realNext)"
     }
 
     public static func queueTailHandedBack(finished: Int) -> String {

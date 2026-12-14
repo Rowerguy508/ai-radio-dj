@@ -1052,6 +1052,32 @@ public final class DJBreakSession {
         }
     }
 
+    /// The player already moved off song `finished` onto `playedIndex` (an inserted tail
+    /// Shuffle or a queue replace caught too late). Drop the unheard break at `finished`.
+    /// This is not a skip: nothing is cut, and `songCut` is not used. When `playedIndex`
+    /// is nil the song on the player is not in `tracks`; the plan restarts at the next entry.
+    public func recoverPlayedTail(finished: Int, playedIndex: Int?, tracks newTracks: [DJTrack],
+                                  remaining: Duration) async {
+        if playedIndex != finished {
+            if let stale = breaks.removeValue(forKey: finished) {
+                writer.forgetPlannedBreaks([stale])
+            }
+            breakDayParts[finished] = nil
+            preparedDayParts[finished] = nil
+            await preparer.cancelAndWait(afterTrack: finished)
+        }
+        guard !newTracks.isEmpty else { return }
+        self.tracks = newTracks
+        if let playedIndex, newTracks.indices.contains(playedIndex) {
+            replan(from: playedIndex, keepingThrough: playedIndex - 1)
+            await songStarted(index: playedIndex, remaining: remaining)
+        } else {
+            let from = min(finished + 1, newTracks.count)
+            guard from < newTracks.count else { return }
+            replan(from: from, keepingThrough: from - 1)
+        }
+    }
+
     /// Song `k` was cut (skip, queue change): its break is dropped, never played after a cut song.
     public func songCut(afterTrack k: Int) async {
         if stationIntroToAir != nil { stationIntroWasNotAired() }

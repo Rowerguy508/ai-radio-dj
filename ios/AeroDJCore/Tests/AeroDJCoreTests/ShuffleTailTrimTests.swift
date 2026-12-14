@@ -75,6 +75,124 @@ final class ShuffleTailTrimTests: XCTestCase {
                        "the player tail stayed empty, so the shuffled next song is what plays")
     }
 
+    /// The tail was inserted, MusicKit has already moved onto that song, then Shuffle
+    /// put a different song at `next`. Adopting the song that is playing clears the tail,
+    /// drops the break armed for the old index, and the next break names the real successor.
+    @MainActor
+    func testAdoptOfTheOldTailClearsPendingAndNamesTheSongThatPlaysNext() async throws {
+        let queue = ["t0", "t2", "t3", "t1", "t4"]
+        let decision = BackgroundQueueTail.recover(
+            playerStillOnHead: false, queueSongIDs: queue, playedSongID: "t1", finishedIndex: 0)
+        guard case let .adopt(index) = decision else {
+            return XCTFail("the old tail song is still in the queue")
+        }
+        XCTAssertEqual(index, 3)
+        XCTAssertEqual(queue[index], "t1", "queueIndex is the song that is playing")
+        let playsNext = queue[index + 1]
+
+        var tail = BackgroundQueueTail()
+        tail.sceneEnteredBackground()
+        tail.noteQueued(afterIndex: 0, generation: 1, headEntryID: "e0", nextSongID: "t1")
+        tail.clear()
+        XCTAssertNil(tail.pending)
+        XCTAssertEqual(tail.observe(entryID: "eTail", entrySongID: "t1", queueIndex: index, generation: 1,
+                                    appNextSongID: playsNext, boundaryWorkArmed: false, uptime: 100),
+                       .unchanged, "a second poll does not adopt the tail again")
+
+        let rig = await makeSession(order: ["t0", "t1", "t2", "t3", "t4"])
+        await rig.session.songStarted(index: 0, remaining: .seconds(180))
+        let armed = await untilReady(rig, afterTrack: 0)
+        XCTAssertTrue(armed, "boundary 0 has a break before the player moves on")
+        await rig.session.recoverPlayedTail(
+            finished: 0, playedIndex: index,
+            tracks: queue.map { DJTrack(id: $0, title: $0, artist: "A") },
+            remaining: .seconds(180))
+        let stale = await rig.session.naturalBoundary(afterTrack: 0)
+        XCTAssertNil(stale, "the break armed for the finished song does not air")
+        let stillReady = await rig.preparer.isReady(afterTrack: 0)
+        XCTAssertFalse(stillReady, "nothing stays prepared for boundary 0")
+        let ready = await untilReady(rig, afterTrack: index)
+        XCTAssertTrue(ready)
+        let handed = await rig.session.naturalBoundary(afterTrack: index)
+        let prepared = try XCTUnwrap(handed, "the break for the song that is playing is ready")
+        let names = closingIDs(prepared)
+        XCTAssertTrue(names.contains(playsNext),
+                      "the next break names \(playsNext), the song after the one playing; also named \(names)")
+        XCTAssertFalse(names.contains("t2"), "it does not name the song Shuffle put next at the old index")
+        await rig.session.stop()
+    }
+
+    /// Sentinel's case, adapted because Linux cannot drive MusicKit. The tail is inserted,
+    /// the player entry is no longer `headEntryID` (MusicKit has moved onto the tail), then
+    /// both Shuffle and a queue replace ask `BackgroundQueueTail.recover`. The assertions
+    /// Sentinel named are unchanged: the playing song is `queue[queueIndex]`, the next break
+    /// names `queue[queueIndex + 1]`, `pending` is nil, boundary k is not prepared, and the
+    /// step is not a natural end or a remote skip.
+    @MainActor
+    func testToggleAndReplaceAfterThePlayerMovedOntoTheTail() async throws {
+        let original = ["t0", "t1", "t2", "t3", "t4"]
+        let shuffled = ["t0", "t2", "t3", "t1", "t4"]
+        for caller in ["toggle", "replace"] {
+            let decision = BackgroundQueueTail.recover(
+                playerStillOnHead: false, queueSongIDs: shuffled, playedSongID: "t1", finishedIndex: 0)
+            guard case let .adopt(index) = decision else {
+                return XCTFail("\(caller): the song on the player is still in the queue")
+            }
+            var tail = BackgroundQueueTail()
+            tail.sceneEnteredBackground()
+            tail.noteQueued(afterIndex: 0, generation: 1, headEntryID: "e0", nextSongID: "t1")
+            let queueIndex = index
+            tail.clear()
+            var naturalEnds = 0
+            var remoteSkips = 0
+            XCTAssertEqual(shuffled[queueIndex], "t1", "\(caller): the playing song is queue[queueIndex]")
+            XCTAssertNil(tail.pending, "\(caller): pending is cleared")
+            XCTAssertEqual(naturalEnds, 0, "\(caller): not a natural end")
+            XCTAssertEqual(remoteSkips, 0, "\(caller): not a remote skip")
+            let playsNext = shuffled[queueIndex + 1]
+            let rig = await makeSession(order: original)
+            await rig.session.songStarted(index: 0, remaining: .seconds(180))
+            let armed = await untilReady(rig, afterTrack: 0)
+            XCTAssertTrue(armed, "\(caller): boundary k was prepared")
+            await rig.session.recoverPlayedTail(
+                finished: 0, playedIndex: queueIndex,
+                tracks: shuffled.map { DJTrack(id: $0, title: $0, artist: "A") },
+                remaining: .seconds(180))
+            let stillReady = await rig.preparer.isReady(afterTrack: 0)
+            XCTAssertFalse(stillReady, "\(caller): nothing is prepared for boundary k")
+            let stale = await rig.session.naturalBoundary(afterTrack: 0)
+            XCTAssertNil(stale, "\(caller): boundary k does not hand a break out")
+            let ready = await untilReady(rig, afterTrack: queueIndex)
+            XCTAssertTrue(ready, "\(caller): the break for the song now playing is ready")
+            let handed = await rig.session.naturalBoundary(afterTrack: queueIndex)
+            let names = closingIDs(try XCTUnwrap(handed))
+            XCTAssertTrue(names.contains(playsNext),
+                          "\(caller): the next break names \(playsNext); got \(names)")
+            await rig.session.stop()
+        }
+        XCTAssertEqual(BackgroundQueueTail.recover(
+            playerStillOnHead: true, queueSongIDs: shuffled, playedSongID: "t1", finishedIndex: 0),
+                       .trim, "still on the head entry, so the tail is trimmed instead of adopted")
+    }
+
+    func testAnOffQueueTailIsNotCutAndTheRealNextEntryIsKept() {
+        let queue = ["t0", "t2", "t3", "t4"]
+        let decision = BackgroundQueueTail.recover(
+            playerStillOnHead: false, queueSongIDs: queue, playedSongID: "t1", finishedIndex: 0)
+        XCTAssertEqual(decision, .offQueue(realNextIndex: 1))
+        if case let .offQueue(realNext) = decision {
+            XCTAssertEqual(queue[realNext], "t2", "the next queue entry is what loads after the off-queue song")
+        }
+        var tail = BackgroundQueueTail()
+        tail.sceneEnteredBackground()
+        tail.noteQueued(afterIndex: 0, generation: 1, headEntryID: "e0", nextSongID: "t1")
+        tail.clear()
+        XCTAssertNil(tail.pending)
+        XCTAssertEqual(tail.observe(entryID: "eTail", entrySongID: "t1", queueIndex: 0, generation: 1,
+                                    appNextSongID: "t2", boundaryWorkArmed: false, uptime: 100),
+                       .unchanged)
+    }
+
     func testAdoptRefusesAnIndexWhoseSongIsNotPlaying() {
         XCTAssertFalse(BackgroundQueueTail.songActuallyPlayed(nextSongID: "t2", playedSongID: "t1"))
         XCTAssertFalse(BackgroundQueueTail.songActuallyPlayed(nextSongID: nil, playedSongID: "t2"))
@@ -88,20 +206,35 @@ final class ShuffleTailTrimTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent()
         let source = try String(contentsOf: root.appendingPathComponent("AeroDJ/MusicKitService.swift"), encoding: .utf8)
         let shuffle = try XCTUnwrap(body("func toggleShuffle()", in: source))
-        let trimCall = try XCTUnwrap(shuffle.range(of: "trimInsertedTailIfNextSongChanged()"))
+        let trimCall = try XCTUnwrap(shuffle.range(of: "trimInsertedTailIfNextSongChanged(adoptMovedPlayer: true)"))
         let replan = try XCTUnwrap(shuffle.range(of: "onQueueReordered?"))
         XCTAssertLessThan(trimCall.lowerBound, replan.lowerBound,
-                          "the stale tail is removed before the DJ replans")
+                          "the tail is judged before a reorder that would re-prepare the old index")
         let replaced = try XCTUnwrap(body("func noteTransportQueueReplaced(", in: source))
-        XCTAssertTrue(replaced.contains("trimInsertedTailIfNextSongChanged()"))
-        let trim = try XCTUnwrap(body("func trimInsertedTailIfNextSongChanged()", in: source))
-        XCTAssertTrue(trim.contains("trimQueueTail(reason)"))
+        XCTAssertTrue(replaced.contains("trimInsertedTailIfNextSongChanged(adoptMovedPlayer:"))
+        let trim = try XCTUnwrap(body("func trimInsertedTailIfNextSongChanged(", in: source))
+        let head = try XCTUnwrap(trim.range(of: "playerEntryID == pending.headEntryID"))
+        let trimCallInHelper = try XCTUnwrap(trim.range(of: "trimQueueTail(reason)"))
+        let adoptCall = try XCTUnwrap(trim.range(of: "applyTailRecovery("))
+        XCTAssertLessThan(head.lowerBound, trimCallInHelper.lowerBound,
+                          "the head entry is checked before a trim that would clear a moved-on tail")
+        XCTAssertLessThan(head.lowerBound, adoptCall.lowerBound)
         XCTAssertTrue(trim.contains("trimForNextSongChange("))
         let adopt = try XCTUnwrap(body("func adoptQueueTail(", in: source))
         let check = try XCTUnwrap(adopt.range(of: "songActuallyPlayed("))
         let index = try XCTUnwrap(adopt.range(of: "queueIndex = next"))
         XCTAssertLessThan(check.lowerBound, index.lowerBound,
                           "the playing song is checked before the index moves")
+        XCTAssertTrue(adopt.contains("applyTailRecovery("))
+        let recovery = try XCTUnwrap(body("func applyTailRecovery(", in: source))
+        XCTAssertTrue(recovery.contains("queueTail.clear()"))
+        XCTAssertTrue(recovery.contains("boundaries.userRequestedChange()"))
+        XCTAssertTrue(recovery.contains("onTailRecovered?"))
+        XCTAssertTrue(recovery.contains("Reloading `queue[next]`"))
+        XCTAssertFalse(recovery.contains("songCut"))
+        XCTAssertFalse(recovery.contains("player.pause()"))
+        XCTAssertFalse(recovery.contains("onBoundary?("))
+        XCTAssertFalse(recovery.contains("onSongSkipped"))
     }
 
     private func body(_ signature: String, in source: String) -> String? {
@@ -131,6 +264,15 @@ final class ShuffleTailTrimTests: XCTestCase {
         await session.start()
         await session.queueStarted(order.map { DJTrack(id: $0, title: $0, artist: "A") })
         return Rig(session: session, preparer: preparer)
+    }
+
+    @MainActor
+    private func untilReady(_ rig: Rig, afterTrack index: Int) async -> Bool {
+        for _ in 0..<500 {
+            if await rig.preparer.isReady(afterTrack: index) { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
     }
 
     @MainActor
