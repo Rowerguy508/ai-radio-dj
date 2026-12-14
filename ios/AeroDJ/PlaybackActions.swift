@@ -71,6 +71,14 @@ struct PlaybackActions {
     )
 
     #if DEBUG
+    /// S07. Previous is a seek the song cannot take, the same decision a DJ break
+    /// produces when `canSeek` is false. Capture only; nothing plays.
+    static var previousBlocked: PlaybackActions {
+        var actions = preview
+        actions.previousDecision = { .blocked }
+        return actions
+    }
+
     /// Capture harness only. Resume and a search play are counted and do not touch MusicKit.
     static let counting = PlaybackActions(
         pause: {},
@@ -167,7 +175,7 @@ struct MusicSearch {
                     scheduleBreakPrep: { reservation in
                         // After play(), `music.queue` is the shuffled order when shuffle is on.
                         let djTracks = music.djTracksInPlayOrder()
-                        djSession.beginQueueInBackground(
+                        return djSession.beginQueueInBackground(
                             reservation, djTracks, briefing: briefingForQueue, sources: sources,
                             stationName: station.name, stationID: station.id)
                     },

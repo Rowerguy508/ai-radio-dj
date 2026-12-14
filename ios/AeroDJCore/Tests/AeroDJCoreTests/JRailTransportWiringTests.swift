@@ -139,6 +139,8 @@ final class JRailTransportWiringTests: XCTestCase {
         XCTAssertTrue(actions.contains("previous: { await music.previous() }"))
         XCTAssertTrue(actions.contains("previousDecision: { music.previousDecision() }"))
         XCTAssertTrue(actions.contains("let djTracks = music.djTracksInPlayOrder()"))
+        XCTAssertTrue(actions.contains("return djSession.beginQueueInBackground("),
+                      "scheduleBreakPrep must return the break-prep task")
 
         let service = try source("AeroDJ/MusicKitService.swift")
         XCTAssertTrue(service.contains("queueTransport.toggleShuffle("))
