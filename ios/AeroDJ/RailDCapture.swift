@@ -202,7 +202,8 @@ struct RailDCaptureContainer: View {
 
     private var player: some View {
         PlayingScreen(station: PlaybackFixtures.station, access: scenario.access,
-                      snapshot: scenario.snapshot, actions: .preview,
+                      snapshot: scenario.snapshot,
+                      actions: scenario == .previousBlocked ? .previousBlocked : .preview,
                       search: .captureOffline,
                       studio: studio, isTestStation: true,
                       timeSource: .fixture,
