@@ -312,6 +312,9 @@ echo "$*" >> "$SIM_CALLS"
 simctl_ready() {
   if [[ -n ${DUO_LAUNCH_SIMCTL_READY:-} ]]; then
     printf 'x\n' > "$DUO_LAUNCH_SIMCTL_READY"
+    # The inherited ready-fifo write end. Close it once the byte is queued
+    # so this simctl run does not keep a writer open (Fry 600f30b8).
+    exec 14>&-
   fi
 }
 if [[ -n ${FAKE_SIMCTL_SLEEP:-} && ${FAKE_SIMCTL_SLEEP} != 0 ]]; then
@@ -1087,6 +1090,8 @@ cat > "$tmp/fake-simctl-block" << 'EOF'
 echo "$*" >> "$SIM_CALLS"
 if [[ -n ${DUO_LAUNCH_SIMCTL_READY:-} ]]; then
   printf 'x\n' > "$DUO_LAUNCH_SIMCTL_READY"
+  # Same inherited write end as simctl_ready (Fry 600f30b8).
+  exec 14>&-
 fi
 case $1 in
   terminate) : > "$KILLED" ;;

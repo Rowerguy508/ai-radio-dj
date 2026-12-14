@@ -36,6 +36,14 @@ public enum PlaybackEvent: Equatable, Sendable {
     /// #454 (-Atlas): songs appended behind the queue (a station that started on one song fills in
     /// the background). The playing song, its position and the transport are never affected.
     case queueExtended(tracks: [TrackInfo])
+    /// J-rail shuffle (-Atlas). The mode only. The caller reorders the tail with
+    /// `QueueTransport` and publishes that order as `.upcomingReordered`.
+    case shuffleSet(Bool)
+    /// J-rail repeat (-Atlas). Off, then all, then one.
+    case repeatModeSet(QueueTransport.RepeatMode)
+    /// The entries after the current one, in playback order. The current entry stays.
+    /// Ignored when nothing is queued. Does not cut a DJ line.
+    case upcomingReordered([TrackInfo])
     case errorRaised(PlaybackError)
     case errorCleared
     /// Song scrubbing (-Atlas): the loaded song really started (`noteSongStarted`), with its
@@ -69,7 +77,11 @@ public struct PlaybackEngine: Sendable {
                 startedSong = nil
                 self.tracks = []
                 index = 0
-                snapshot = PlaybackSnapshot(station: station, error: snapshot.error)
+                // Shuffle and repeat are listener preferences. An empty start clears
+                // the queue and keeps the mode, the same way a new station queue does.
+                snapshot = PlaybackSnapshot(station: station, error: snapshot.error,
+                                            shuffleEnabled: snapshot.shuffleEnabled,
+                                            repeatMode: snapshot.repeatMode)
                 return snapshot
             }
             self.tracks = tracks
@@ -166,6 +178,17 @@ public struct PlaybackEngine: Sendable {
             // Nothing queued (the queue finished or was replaced by an empty one): nothing to extend.
             guard tracks.indices.contains(index), !added.isEmpty else { break }
             tracks += added
+            snapshot.upNext = Array(tracks[(index + 1)...])
+
+        case let .shuffleSet(enabled):
+            snapshot.shuffleEnabled = enabled
+
+        case let .repeatModeSet(mode):
+            snapshot.repeatMode = mode
+
+        case let .upcomingReordered(tail):
+            guard tracks.indices.contains(index) else { break }
+            tracks = Array(tracks[...index]) + tail
             snapshot.upNext = Array(tracks[(index + 1)...])
 
         case let .errorRaised(error):
