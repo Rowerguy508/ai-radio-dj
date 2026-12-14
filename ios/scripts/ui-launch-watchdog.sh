@@ -942,11 +942,26 @@ bounded() {
     esac
     # The subshell closes the event-pipe write ends, then execs. $! stays
     # the sleeper's pid. The write below does not use those fds.
+    # Fresh fifo in this run's work dir. The child signals after it has
+    # recorded the simctl call. Fail-fast kills on the first loop check,
+    # which used to be before that write (iOS 49171603902, CASE stuck,
+    # exit 124, "simulator was not shut down").
+    local ready=
+    simctl_ready_n=$(( ${simctl_ready_n:-0} + 1 ))
+    ready=$work/simctl.ready.$simctl_ready_n
+    rm -f "$ready"
+    mkfifo "$ready"
+    # RDWR holder so the child's open-for-write does not block. Read on a
+    # separate open: reading the RDWR fd itself fails with EBADF and leaves
+    # stdin closed, which drops every later line (no FAILFAST text).
+    exec 14<>"$ready"
+    export DUO_LAUNCH_SIMCTL_READY=$ready
     (
-      close_fds 7 8 10
+      close_fds 7 8 10 14
       exec "$@"
     ) &
     pid=$!
+    unset DUO_LAUNCH_SIMCTL_READY
     # Record the child before any kill. The script body may not run if
     # fail-fast is already set (Duo job 149924963419: pid file never
     # appeared). This write does not use the event-pipe fds.
@@ -956,6 +971,10 @@ bounded() {
     if [[ -n ${DUO_LAUNCH_SIMCTL_SLEEP_EVENT:-} ]]; then
       printf 'x\n' > "$DUO_LAUNCH_SIMCTL_SLEEP_EVENT"
     fi
+    # Block until the child has recorded the call. No wall clock.
+    read -r _ < "$ready" || true
+    exec 14<&-
+    rm -f "$ready"
     while kill -0 "$pid" 2>/dev/null; do
       # macOS kill -0 stays true for a zombie. The jobs table already says
       # Done. Reap that immediately. Waiting out 200 sleep 0.01 yields made
@@ -1003,10 +1022,18 @@ current_test() {
 }
 
 # Last recorded step line, e.g. "    t =     0.19s     Launch com.aerodj.app".
-# perl, not GNU grep -b (byte offsets): the line text is enough to see whether
-# the launch has moved on, and perl is already required for bounded().
+# Bash, not a perl process per poll. The first perl on a Duo runner is
+# tens of seconds (iOS 49171603902, first CASE 78s; integration healthy
+# 55s). A poll that forks perl pays that cost on every tick.
 last_step() {
-  perl -ne 'if (/(?:^|\s)t = +\d+\.\d+s /) { $l = $_; $l =~ s/\r//g; } END { print $l if defined $l }' "$wlog" 2>/dev/null
+  local line last=
+  while IFS= read -r line || [[ -n ${line:-} ]]; do
+    line=${line%$'\r'}
+    if [[ $line =~ (^|[[:space:]])t[[:space:]]=[[:space:]]+[0-9]+\.[0-9]+s[[:space:]] ]]; then
+      last=$line
+    fi
+  done < "$wlog"
+  printf '%s' "$last"
 }
 
 fail_fast() {
@@ -1163,7 +1190,7 @@ monitor() {
     # command exits 65 first, dropping the diag line (hosted job 145898104199).
     bounded "$DIAG" "${SIMCTL[@]}" spawn "$udid" launchctl list >"$work/launchctl.raw" 2>&1 || true
     grep -i "${BUNDLE_ID##*.}" "$work/launchctl.raw" >"$work/launchctl.hit" 2>/dev/null || true
-    while IFS= read -r line || [[ -n $line ]]; do
+    while IFS= read -r line || [[ -n ${line:-} ]]; do
       echo "AERODJ-LAUNCH-WATCHDOG diag launchctl: $line"
     done < "$work/launchctl.hit"
     bounded "$SIMCTL_BOUND" "${SIMCTL[@]}" terminate "$udid" "$BUNDLE_ID" >/dev/null 2>&1 || true
@@ -1224,19 +1251,27 @@ launch_cmd() {
 # alive when a 15s alarm killed it.
 (
   # This subshell must not keep the event-pipe write ends.
+  # Open the log fifo here, before any perl. The command's open-for-write
+  # blocks until this read end exists. A cold perl in between made the
+  # first CASE wait out that startup (iOS 49171603902, stuck-reap-hold
+  # 78s; integration healthy 55s and ps-ack-late 53s).
   close_fds 7 8 10
-  perl -e '
-    my $log = $ARGV[0];
-    open(my $f, ">", $log) or exit 1;
-    select $f; $| = 1;
-    select STDOUT; $| = 1;
-    while (<STDIN>) { print $f $_; print STDOUT $_; }
-    my $e = $ENV{DUO_LAUNCH_COPIER_EXIT};
-    if (defined $e && $e =~ /^[0-9]+$/ && $e <= 255) {
-      exit int($e);
-    }
-    exit 0;
-  ' "$wlog" < "$work/out"
+  exec 21<"$work/out"
+  exec 22>>"$wlog"
+  while IFS= read -r line || [[ -n ${line:-} ]]; do
+    printf '%s\n' "$line" >&22
+    printf '%s\n' "$line"
+  done <&21
+  exec 21<&-
+  exec 22>&-
+  e=${DUO_LAUNCH_COPIER_EXIT:-}
+  case $e in
+    ''|*[!0-9]*) exit 0 ;;
+  esac
+  if (( e > 255 )); then
+    exit 0
+  fi
+  exit "$e"
 ) &
 log_pid=$!
 # cmd_pid is the command itself: perl setpgid/setpgrp then exec, so the

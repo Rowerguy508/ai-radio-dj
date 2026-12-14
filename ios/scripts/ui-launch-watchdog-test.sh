@@ -303,14 +303,25 @@ fi
 echo "$*" >> "$SIM_CALLS"
 # A real sleep, not a clock tick. bounded()'s fake-clock loop counts
 # yields; this holds the child in Running so those yields actually run.
+# Signal after the simctl line is on disk and before the long sleep.
+# bounded() blocks on that fifo and only then may kill (CASE stuck,
+# iOS 49171603902: shutdown was SIGKILLed before this echo).
+simctl_ready() {
+  if [[ -n ${DUO_LAUNCH_SIMCTL_READY:-} ]]; then
+    printf 'x\n' > "$DUO_LAUNCH_SIMCTL_READY"
+  fi
+}
 if [[ -n ${FAKE_SIMCTL_SLEEP:-} && ${FAKE_SIMCTL_SLEEP} != 0 ]]; then
   if [[ -n ${DUO_LAUNCH_SIMCTL_SLEEP_PID:-} ]]; then
     echo $$ > "$DUO_LAUNCH_SIMCTL_SLEEP_PID"
   fi
+  simctl_ready
   sleep "$FAKE_SIMCTL_SLEEP"
   if [[ -n ${DUO_LAUNCH_SIMCTL_SLEEP_MARK:-} ]]; then
     echo slept > "$DUO_LAUNCH_SIMCTL_SLEEP_MARK"
   fi
+else
+  simctl_ready
 fi
 case $1 in
   terminate)
@@ -557,6 +568,14 @@ run_wd() { # run_wd MODES [watchdog args...]; sets out, code; leaves sim calls i
 # and macOS kill -0 stays true. The loop used to run until its hang
 # guard and exit 2 (iOS run 48743483872, job 149842882726, CASE
 # e2e-repeat, 112s, want 124). Fail-fast has to end the loop itself.
+# One perl, before any case. The Duo's first perl is the slow part of the
+# first watchdog run (iOS 49171603902: stuck-reap-hold 78s, then healthy
+# 9s). Later cases fork a warm perl. The copier no longer needs perl to
+# open the log fifo; this only warms setpgid and ps_bounded.
+perl_t0=$SECONDS
+perl -e 'require POSIX; require Time::HiRes; 1' >/dev/null
+printf 'setup perl warm %ss\n' "$((SECONDS - perl_t0))" >&2
+
 echo 1 > "$tmp/state-reaphold"
 DUO_LAUNCH_REAP_HOLD=1
 case_label=stuck-reap-hold
@@ -1063,6 +1082,9 @@ unset case_label FAKE_SIMCTL_SLEEP
 cat > "$tmp/fake-simctl-block" << 'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$SIM_CALLS"
+if [[ -n ${DUO_LAUNCH_SIMCTL_READY:-} ]]; then
+  printf 'x\n' > "$DUO_LAUNCH_SIMCTL_READY"
+fi
 case $1 in
   terminate) : > "$KILLED" ;;
   spawn)
@@ -1307,6 +1329,7 @@ set -e
 #    once (-only-testing), and the job ends green. State file shared by both runs.
 require_fake_clock
 printf 'CASE e2e\n' >&2
+e2e_t0=$SECONDS
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state"
 set +e
 e2e=$(env MODES="hang,healthy" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -1323,6 +1346,7 @@ e2e=$(env MODES="hang,healthy" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e_code=$?
 set -e
+printf 'CASE e2e done %ss exit %s\n' "$((SECONDS - e2e_t0))" "$e2e_code" >&2
 [[ $e2e_code -eq 0 ]] || fail "end to end exited $e2e_code: $e2e"
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "end to end ran xcodebuild $(wc -l < "$tmp/count") times, want 2"
 grep -qx -- "-only-testing:$TEST_ID" "$tmp/calls" || fail "rerun was not narrowed to the killed test"
@@ -1332,6 +1356,7 @@ grep -qx -- "-only-testing:$TEST_ID" "$tmp/calls" || fail "rerun was not narrowe
 # 7b. End to end, the hang repeats in the rerun: second hang fails fast, exit 124, not retried again.
 require_fake_clock
 printf 'CASE e2e-repeat\n' >&2
+e2e2_t0=$SECONDS
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/e2e-state2"
 set +e
 e2e2=$(env MODES="hang,stuck" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -1348,6 +1373,7 @@ e2e2=$(env MODES="hang,stuck" PATH="$PATH" COUNT="$tmp/count" CALLS="$tmp/calls"
   "$RETRY" -- "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/e2e-state2" -- "$tmp/fake-xcodebuild" -scheme X)
 e2e2_code=$?
 set -e
+printf 'CASE e2e-repeat done %ss exit %s\n' "$((SECONDS - e2e2_t0))" "$e2e2_code" >&2
 [[ $e2e2_code -eq 124 ]] || fail "repeated hang exited $e2e2_code, want 124"
 [[ $(wc -l < "$tmp/count") -eq 2 ]] || fail "repeated hang ran xcodebuild $(wc -l < "$tmp/count") times, want 2"
 [[ $e2e2 == *'::error::Duo UI launch watchdog'* ]] || fail "repeated hang printed no ::error::"
@@ -1361,6 +1387,7 @@ set -e
 # Production DUO_LAUNCH_GRACE_SKIP_FILE is unset (no wait).
 require_fake_clock
 printf 'CASE grace-skip\n' >&2
+k0_t0=$SECONDS
 : > "$tmp/count"; : > "$tmp/calls"; : > "$tmp/sim"; rm -f "$tmp/killed" "$tmp/grace_skip"
 set +e
 k0=$(env DUO_LAUNCH_GRACE_SKIP_FILE="$tmp/grace_skip" PATH="$PATH" MODES=hangz COUNT="$tmp/count" CALLS="$tmp/calls" PIDFILE="$tmp/pid" SIM_CALLS="$tmp/sim" KILLED="$tmp/killed" FAKE_WAIT="$FAKE_WAIT" \
@@ -1377,6 +1404,7 @@ k0=$(env DUO_LAUNCH_GRACE_SKIP_FILE="$tmp/grace_skip" PATH="$PATH" MODES=hangz C
   "$WATCHDOG" --udid FAKE-UDID --state-file "$tmp/state-k0" -- "$tmp/fake-xcodebuild" -scheme X)
 k0_code=$?
 set -e
+printf 'CASE grace-skip done %ss exit %s\n' "$((SECONDS - k0_t0))" "$k0_code" >&2
 [[ $k0_code -eq 65 ]] || fail "kill -0 path (command already exited) exited $k0_code, want 65"
 [[ $k0 != *'::error::'* ]] || fail "kill -0 path printed ::error:: after a natural 65"
 [[ $k0 == *'AERODJ-LAUNCH-WATCHDOG: killed the app after'* ]] || fail "kill -0 path did not recover"
