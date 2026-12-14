@@ -561,11 +561,14 @@ final class MusicKitService: ObservableObject {
         let upcoming = Array(queue.dropFirst(head))
         let ordered = queueTransport.noteQueueReplaced(upcoming: queueTransportEntries(upcoming),
                                                        seed: freshTransportSeed())
-        guard queueTransport.shuffleEnabled else { return }
-        queue = Array(queue.prefix(head)) + tracks(matching: ordered, in: upcoming)
+        if queueTransport.shuffleEnabled {
+            queue = Array(queue.prefix(head)) + tracks(matching: ordered, in: upcoming)
+        }
+        trimInsertedTailIfNextSongChanged()
     }
 
-    /// Shuffle. The current entry stays. The tail is rewritten, then the DJ replans.
+    /// Shuffle. The current entry stays. The tail is rewritten, a stale inserted
+    /// song is removed, then the DJ replans from the order that will play.
     func toggleShuffle() async {
         let head = min(queueIndex + 1, queue.count)
         let upcoming = Array(queue.dropFirst(head))
@@ -573,9 +576,20 @@ final class MusicKitService: ObservableObject {
                                                    seed: freshTransportSeed())
         let tail = tracks(matching: ordered, in: upcoming)
         queue = Array(queue.prefix(head)) + tail
+        trimInsertedTailIfNextSongChanged()
         send(.shuffleSet(queueTransport.shuffleEnabled))
         send(.upcomingReordered(tail.map(\.info)))
         await onQueueReordered?(djTracksInPlayOrder())
+    }
+
+    /// The MusicKit tail, when there is one, is the next song from before this reorder.
+    /// If that song is no longer next, remove it. With no tail, the player is unchanged.
+    private func trimInsertedTailIfNextSongChanged() {
+        let nextIndex = queueIndex + 1
+        let nextID = queue.indices.contains(nextIndex) ? queue[nextIndex].song?.id.rawValue : nil
+        guard let reason = BackgroundQueueTail.trimForNextSongChange(
+            insertedSongID: queueTail.pending?.nextSongID, nextSongID: nextID) else { return }
+        trimQueueTail(reason)
     }
 
     /// Repeat. Off, then all, then one, then off.
@@ -1341,6 +1355,11 @@ final class MusicKitService: ObservableObject {
     /// MusicKit moved to the queued song on its own: song `next` is playing. The app's own
     /// change (the detector is told first), with no break, no skip and no natural-end boundary.
     private func adoptQueueTail(finished: Int, next: Int, woke: Bool) {
+        let nextSongID = queue.indices.contains(next) ? queue[next].song?.id.rawValue : nil
+        let playedSongID = player.queue.currentEntry.flatMap(Self.songID(of:))
+        guard BackgroundQueueTail.songActuallyPlayed(nextSongID: nextSongID, playedSongID: playedSongID) else {
+            return
+        }
         let armed = boundaryIsArmed(finished)
         boundaries.userRequestedChange()
         // #444 (-Fry): a second lock-screen Next that cuts this song in its first 2 s is a Next.

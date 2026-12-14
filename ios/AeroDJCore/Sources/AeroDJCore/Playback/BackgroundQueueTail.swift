@@ -206,6 +206,20 @@ public struct BackgroundQueueTail: Equatable, Sendable {
 
     /// A trim of the player queue finished (or found nothing to trim).
     public mutating func trimmed() { pending = nil }
+
+    /// An inserted tail is the old next song. It comes out only when the app's next
+    /// song is no longer that song. No inserted tail: nil, so the player is left alone.
+    public static func trimForNextSongChange(insertedSongID: String?, nextSongID: String?) -> TrimReason? {
+        guard let insertedSongID, insertedSongID != nextSongID else { return nil }
+        return .queueChanged
+    }
+
+    /// True only when `next`'s song is the one the player is actually on.
+    /// A shuffle that moved a different song into that index must not be adopted as if it were.
+    public static func songActuallyPlayed(nextSongID: String?, playedSongID: String?) -> Bool {
+        guard let nextSongID, let playedSongID else { return false }
+        return nextSongID == playedSongID
+    }
 }
 
 extension BackgroundQueueTail.KeepReason {
