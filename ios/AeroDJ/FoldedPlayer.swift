@@ -1741,7 +1741,7 @@ extension FoldedPlayer {
             .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
     }
 
-    /// The heart itself: `jrail.heart`, "Favourite, current: …", or the dimmed placeholder. Sized and
+    /// The heart itself: `jrail.heart`, "Favorite, current: …", or the dimmed placeholder. Sized and
     /// placed by the caller (the closed J's lane, the open book's page).
     @ViewBuilder
     private func jRailHeartControl() -> some View {
@@ -1760,7 +1760,7 @@ extension FoldedPlayer {
                 }
                 .buttonStyle(.plain)
                 .disabled(true)
-                .accessibilityLabel("Favourite")
+                .accessibilityLabel("Favorite")
                 .accessibilityValue(JRailLayout.Control.unavailableValue)
                 .accessibilityIdentifier("jrail.heart")
             }

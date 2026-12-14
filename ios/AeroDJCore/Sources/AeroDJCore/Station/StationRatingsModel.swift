@@ -455,7 +455,7 @@ public enum SongRatingPresentation {
     /// The J's heart (-Nova). It must not start with "Rate song": the closed ⋯ menu's rating row
     /// owns that label (#537), and a test or a rotor that looks for it must find only the row.
     public static func favouriteAccessibilityLabel(_ rating: SongRating?) -> String {
-        "Favourite, current: " + (rating.map(title) ?? "not rated")
+        "Favorite, current: " + (rating.map(title) ?? "not rated")
     }
 
     /// The Undo toast (scope §3): only a never shows one; the other levels change the button only.

@@ -161,7 +161,7 @@ final class JRailQAFixesTests: XCTestCase {
                       "bottom-aligned with the art, in a lane beside it")
         let heart = try XCTUnwrap(Self.body(of: "private func jRailHeartControl", in: source))
         XCTAssertTrue(heart.contains("jrail.heart") && heart.contains("readsAsFavourite: true"),
-                      "the id and the \"Favourite, current: …\" label are kept")
+                      "the id and the \"Favorite, current: …\" label are kept")
         XCTAssertEqual(source.components(separatedBy: "\"jrail.heart\"").count - 1, 2,
                        "one id for the rated heart, one for the placeholder; no third copy")
     }

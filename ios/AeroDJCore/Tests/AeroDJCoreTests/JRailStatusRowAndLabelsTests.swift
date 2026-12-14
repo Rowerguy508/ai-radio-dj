@@ -2,7 +2,7 @@ import XCTest
 @testable import AeroDJCore
 
 /// #784 follow-up 3 (-Nova): the DJ capsule's wrapped height at AX sizes, the heart's
-/// "Favourite" label (#537 leaves "Rate song" to the ⋯ row), and the combined
+/// "Favorite" label (#537 leaves "Rate song" to the ⋯ row), and the combined
 /// "title, artist" element on the art. UI-free.
 final class JRailStatusRowAndLabelsTests: XCTestCase {
     private let corner = JRailLayout.displayCornerRadius
@@ -90,12 +90,12 @@ final class JRailStatusRowAndLabelsTests: XCTestCase {
     func testTheHeartReadsAsFavouriteAndTheMoreRowKeepsRateSong() {
         for rating in [nil, SongRating.like, .never] as [SongRating?] {
             let heart = SongRatingPresentation.favouriteAccessibilityLabel(rating)
-            XCTAssertTrue(heart.hasPrefix("Favourite"), heart)
+            XCTAssertTrue(heart.hasPrefix("Favorite"), heart)
             XCTAssertFalse(heart.hasPrefix("Rate song"), "the ⋯ row owns \"Rate song\": \(heart)")
             XCTAssertTrue(SongRatingPresentation.accessibilityLabel(rating).hasPrefix("Rate song"))
         }
-        XCTAssertEqual(SongRatingPresentation.favouriteAccessibilityLabel(nil), "Favourite, current: not rated")
-        XCTAssertEqual(SongRatingPresentation.favouriteAccessibilityLabel(.like), "Favourite, current: Like it")
+        XCTAssertEqual(SongRatingPresentation.favouriteAccessibilityLabel(nil), "Favorite, current: not rated")
+        XCTAssertEqual(SongRatingPresentation.favouriteAccessibilityLabel(.like), "Favorite, current: Like it")
     }
 
     func testTheJBodySourceWiresTheLabelsTheArtElementAndTheMeasuredRow() throws {
@@ -103,8 +103,8 @@ final class JRailStatusRowAndLabelsTests: XCTestCase {
         let heartStart = try XCTUnwrap(source.range(of: "private func jRailHeart"))
         let moreStart = try XCTUnwrap(source.range(of: "private func jRailMore"))
         let heart = String(source[heartStart.lowerBound..<moreStart.lowerBound])
-        XCTAssertTrue(heart.contains("readsAsFavourite: true"), "the live heart reads Favourite")
-        XCTAssertTrue(heart.contains(".accessibilityLabel(\"Favourite\")"), "the fallback heart reads Favourite")
+        XCTAssertTrue(heart.contains("readsAsFavourite: true"), "the live heart reads Favorite")
+        XCTAssertTrue(heart.contains(".accessibilityLabel(\"Favorite\")"), "the fallback heart reads Favorite")
         XCTAssertFalse(heart.contains("Rate song"))
 
         let bodyStart = try XCTUnwrap(source.range(of: "private func jRailBody"))

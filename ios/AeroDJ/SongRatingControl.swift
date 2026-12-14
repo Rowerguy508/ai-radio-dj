@@ -81,7 +81,7 @@ struct SongRatingButton: View {
     var identifier = "nowPlaying.rating"
     /// The first-time "Rate" text. The J's 44 pt heart lane has no room for it.
     var showsFirstTimeLabel = true
-    /// The J's heart reads "Favourite, current: …", so "Rate song" finds only the ⋯ row (#537).
+    /// The J's heart reads "Favorite, current: …", so "Rate song" finds only the ⋯ row (#537).
     var readsAsFavourite = false
     @State private var confirmingClearStation = false
 
