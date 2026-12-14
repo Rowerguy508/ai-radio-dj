@@ -501,25 +501,23 @@ final class StaleUpNextDropTests: XCTestCase {
         XCTAssertEqual(stopCount(), 0)
     }
 
-    /// A reorder during the station-intro hand-out await must not swap the queue
-    /// or prepare a second break. The intro airs once.
+    /// A reorder during the intro hand-out is held and applied once the flag clears.
+    /// The old expectation was the original track list: that was the dropped reorder.
     @MainActor
-    func testReorderDuringStationIntroHandOutDoesNotPrepareASecondBreak() async throws {
-        let held = try await introHandOutDuringReorder()
+    func testReorderDuringStationIntroHandOutAppliesAfterTheFlagClears() async throws {
+        let held = try await introHandOutDuringReorder(self.nextIsT2(djTracks(8)))
+        let order = self.nextIsT2(djTracks(8)).map(\.id)
         XCTAssertEqual(held.handed.cues.map(\.id), [held.cue.id], "the intro airs once")
-        XCTAssertEqual(held.session.testQueueTrackIDs, held.original, "a blocked reorder does not swap tracks")
-        let preparedAgain = await held.preparer.isReady(afterTrack: 0)
-        XCTAssertFalse(preparedAgain, "no second break is prepared for this boundary")
+        XCTAssertEqual(held.session.testQueueTrackIDs, order, "the held reorder is applied after the flag clears")
         assertIntroWasTheOnlySkip(held)
-        let again = await held.session.naturalBoundary(afterTrack: 0)
-        XCTAssertNil(again, "the boundary does not hand the break out again")
+        try await assertPreparedBreakNames("t2", on: held)
         XCTAssertEqual(held.stopCount(), 0)
     }
 
     /// The break handed out is the intro. A reorder in that await does not cancel it.
     @MainActor
     func testStationIntroIsNotSkippedWhenReorderLandsDuringHandOut() async throws {
-        let held = try await introHandOutDuringReorder()
+        let held = try await introHandOutDuringReorder(self.nextIsT2(djTracks(8)))
         XCTAssertEqual(held.handed.cues.map(\.id), [held.cue.id], "the returned break is the intro")
         XCTAssertFalse(held.session.testReportedSkips.contains { $0.1 == .cancelled },
                        "the intro is not reported cancelled")
@@ -550,6 +548,43 @@ final class StaleUpNextDropTests: XCTestCase {
         XCTAssertEqual(r.session.testQueueTrackIDs, feed.map(\.id))
     }
 
+    /// Two reorders during the hand-out. Only the later queue is applied.
+    @MainActor
+    func testTwoReordersDuringStationIntroHandOutApplyOnlyTheLast() async throws {
+        let first = nextIsT2(djTracks(8))
+        let last = nextIsT3(djTracks(8))
+        let held = try await introHandOutDuringReorder(first, last)
+        XCTAssertEqual(held.session.testQueueTrackIDs, last.map(\.id))
+        XCTAssertNotEqual(held.session.testQueueTrackIDs, first.map(\.id))
+        try await assertPreparedBreakNames("t3", on: held)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
+    /// Shuffle during the hand-out. The queue and the prepared break follow the shuffled next song.
+    @MainActor
+    func testShuffleDuringStationIntroHandOutAppliesTheShuffledNextSong() async throws {
+        let shuffled = shuffledFromThePlayingSong(seed: 1)
+        XCTAssertNotEqual(shuffled[1].id, "t1", "this seed changes the song that plays next")
+        let held = try await introHandOutDuringReorder(shuffled)
+        XCTAssertEqual(held.session.testQueueTrackIDs, shuffled.map(\.id))
+        XCTAssertEqual(held.session.testQueueTrackIDs[1], shuffled[1].id)
+        try await assertPreparedBreakNames(shuffled[1].id, on: held)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
+    /// No reorder while the intro is handed out. The queue and the skipped plan stay as they were.
+    @MainActor
+    func testStationIntroHandOutWithNoReorderLeavesTheQueue() async throws {
+        let held = try await introHandOutDuringReorder()
+        XCTAssertEqual(held.session.testQueueTrackIDs, held.original)
+        XCTAssertNil(held.session.testPlannedBreaks[0], "nothing is planned again when no reorder was held")
+        let preparedAgain = await held.preparer.isReady(afterTrack: 0)
+        XCTAssertFalse(preparedAgain)
+        let again = await held.session.naturalBoundary(afterTrack: 0)
+        XCTAssertNil(again)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
     private struct IntroHold {
         let session: DJBreakSession
         let preparer: DJBreakPreparer
@@ -560,9 +595,36 @@ final class StaleUpNextDropTests: XCTestCase {
         let stopCount: @MainActor () -> Int
     }
 
-    /// Song 0 is ready, its intro is staged, and a reorder runs inside the hand-out await.
+    /// Upcoming order after turning shuffle on, with song 0 kept in place.
+    private func shuffledFromThePlayingSong(seed: UInt64) -> [DJTrack] {
+        let tracks = djTracks(8)
+        var transport = QueueTransport()
+        let tail = transport.toggleShuffle(
+            upcoming: tracks.dropFirst().map { QueueTransport.Entry(trackID: $0.id, hasSong: true) },
+            seed: seed)
+        let byID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+        return [tracks[0]] + tail.map { byID[$0.trackID]! }
+    }
+
+    /// The break prepared for this boundary names `nextID` as the song that plays next.
     @MainActor
-    private func introHandOutDuringReorder() async throws -> IntroHold {
+    private func assertPreparedBreakNames(_ nextID: String, on held: IntroHold) async throws {
+        let planned = try XCTUnwrap(held.session.testPlannedBreaks[0], "the applied reorder plans a break")
+        XCTAssertTrue(solely(nextID, on: planned), "the planned break names the song that plays next")
+        var ready = false
+        for _ in 0..<500 {
+            if await held.preparer.isReady(afterTrack: 0) { ready = true; break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(ready, "the prepared break is ready")
+        let again = await held.session.naturalBoundary(afterTrack: 0)
+        let prepared = try XCTUnwrap(again, "the prepared break can be handed out")
+        XCTAssertEqual(closingTrackIDs(prepared), [nextID])
+    }
+
+    /// Song 0 is ready, its intro is staged, and each `orders` entry is reordered inside the hand-out await.
+    @MainActor
+    private func introHandOutDuringReorder(_ orders: [DJTrack]...) async throws -> IntroHold {
         let r = await rig()
         let stopCount = stops(on: r)
         await r.session.songStarted(index: 0, remaining: .seconds(180))
@@ -581,7 +643,9 @@ final class StaleUpNextDropTests: XCTestCase {
         r.session.testBeforeStationIntroHandOut = {
             entered = true
             r.session.testBeforeStationIntroHandOut = nil
-            await r.session.queueReordered(self.nextIsT2(djTracks(8)))
+            for order in orders {
+                await r.session.queueReordered(order)
+            }
         }
 
         let handedBreak = await r.session.naturalBoundary(afterTrack: 0, airStationIntro: true)
@@ -598,9 +662,8 @@ final class StaleUpNextDropTests: XCTestCase {
         XCTAssertEqual(held.session.testReportedSkips.count, 1, "that is the only skip reported")
         #if DEBUG
         let forgotten = held.session.testForgottenPlannedBreaks.filter { $0 == 0 }.count - held.forgottenBefore
-        XCTAssertEqual(forgotten, 1, "that planned break is forgotten once")
+        XCTAssertEqual(forgotten, 1, "the break the intro replaced is forgotten once")
         #endif
-        XCTAssertNil(held.session.testPlannedBreaks[0], "it is not planned again")
     }
 }
 
