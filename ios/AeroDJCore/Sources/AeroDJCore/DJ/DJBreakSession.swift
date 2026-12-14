@@ -841,9 +841,9 @@ public final class DJBreakSession {
                 reportBreakSkipped(afterTrack: StationIntro.afterTrack, .cancelled, planned: cadencePlanned)
             } else {
                 // The hand-out await sits before on-air. A reorder in that gap is
-                // held and applied once the flag clears, before the intro is marked
-                // on air, so the prepared break names the queue that will play.
-                // The station-edit await above stays outside this flag.
+                // held, then applied with k kept taken: the queue from k + 1 follows
+                // the new order, and k is not planned or prepared again. The
+                // station-edit await above stays outside this flag.
                 boundaryInFlight = k
                 introHandOut = true
                 await skipPlannedBreakForStationIntro(at: k, wasPlanned: cadencePlanned)
@@ -852,7 +852,7 @@ public final class DJBreakSession {
                 aired.talkOverCueID = nil
                 let pending = endIntroHandOut()
                 if let pending {
-                    await queueReordered(pending)
+                    applyHeldIntroReorder(pending, keepingThrough: k)
                 }
                 onAir = (k, [], false)
                 return aired
@@ -1039,6 +1039,18 @@ public final class DJBreakSession {
         let pending = pendingIntroReorder
         pendingIntroReorder = nil
         return pending
+    }
+
+    /// Applies a reorder that waited out the intro. Boundary `keepingThrough` already
+    /// aired, so it stays taken: tracks change, and only the breaks after it are
+    /// replanned. This does not call `queueReordered`, which would prepare `k` again.
+    private func applyHeldIntroReorder(_ tracks: [DJTrack], keepingThrough k: Int) {
+        guard let playing = self.playing, playing == k,
+              self.tracks.indices.contains(playing),
+              tracks.indices.contains(playing),
+              tracks[playing].id == self.tracks[playing].id else { return }
+        self.tracks = tracks
+        replan(from: k + 1, keepingThrough: k)
     }
 
     /// `proposed` with the song now playing kept at `playedCount`, and the
