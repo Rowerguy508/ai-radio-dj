@@ -1388,15 +1388,18 @@ jobs:
           xcrun simctl erase "$DUO_UDID"
           xcrun simctl boot "$DUO_UDID"
           xcrun simctl bootstatus "$DUO_UDID" -b
-      - name: Launch watchdog and retry script tests (no simulator)
-        # Fake xcodebuild and simctl. The script tests take a few minutes; most cases run on the
-        # fake clock, and the slowest is `healthy`, which waits on real ps calls. The 10-minute
-        # timeout gives headroom. Fails the job before the simulator is used if the watchdog or
-        # the retry classifier it relies on regress.
+      - name: Launch watchdog script tests (no simulator)
+        # Fake xcodebuild and simctl. Most cases run on the fake clock; the slowest is `healthy`,
+        # which waits on real ps calls. One step per script, each with its own 10-minute timeout,
+        # so the watchdog suite (about 9.5 minutes on a slow hosted runner) no longer shares one
+        # cap with the retry suite. Fails the job before the simulator is used if the watchdog
+        # regresses. -Fry
         timeout-minutes: 10
-        run: |
-          ios/scripts/ui-launch-watchdog-test.sh
-          ios/scripts/ui-launch-timeout-retry-test.sh
+        run: ios/scripts/ui-launch-watchdog-test.sh
+      - name: Launch retry script tests (no simulator)
+        # The retry classifier the watchdog relies on, with its own 10-minute timeout. -Fry
+        timeout-minutes: 10
+        run: ios/scripts/ui-launch-timeout-retry-test.sh
       - name: Warm up the Duo's UI automation (result not counted)
         # One passing UI test on the freshly booted Duo, so XCTest's automation session and the
         # accessibility server are up before the counted run. Its result bundle is discarded and
