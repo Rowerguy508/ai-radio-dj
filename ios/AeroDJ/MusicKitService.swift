@@ -1415,19 +1415,24 @@ final class MusicKitService: ObservableObject {
     }
 
     /// One path for "the player has already left the song the tail was queued behind",
-    /// used by `adoptQueueTail` and by Shuffle / queue replace. Clears `pending` on
-    /// every branch. Does not call `songCut` or pause: the listener is already hearing
-    /// this audio. Reloading `queue[next]` is not used for the same reason.
+    /// used by `adoptQueueTail` and by Shuffle / queue replace. `.unknown` returns
+    /// first and leaves the tail alone. Every other branch clears `pending`. Does not
+    /// call `songCut` or pause: the listener is already hearing this audio. Reloading
+    /// `queue[next]` is not used for the same reason.
     private func applyTailRecovery(finished: Int, playedSongID: String?) {
         // Reloading `queue[next]` is not used: that is a skip, and it would cut audio already playing.
-        queueTail.clear()
-        boundaries.userRequestedChange()
         let ids = queue.map { $0.song?.id.rawValue }
         switch BackgroundQueueTail.recover(playerStillOnHead: false, queueSongIDs: ids,
                                            playedSongID: playedSongID, finishedIndex: finished) {
+        case .unknown:
+            return
         case .trim:
+            queueTail.clear()
+            boundaries.userRequestedChange()
             return
         case let .adopt(index):
+            queueTail.clear()
+            boundaries.userRequestedChange()
             guard queue.indices.contains(index) else { return }
             queueIndex = index
             currentTrack = queue[index]
@@ -1443,6 +1448,8 @@ final class MusicKitService: ObservableObject {
                 await self?.onTailRecovered?(finished, index, tracks, duration)
             }
         case let .offQueue(realNext):
+            queueTail.clear()
+            boundaries.userRequestedChange()
             finishedEntryID = nil
             logPlayback(PlaybackLog.queueTailOffQueue(finished: finished, realNext: realNext))
             let tracks = djTracksInPlayOrder()

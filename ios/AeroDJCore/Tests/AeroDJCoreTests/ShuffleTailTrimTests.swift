@@ -246,6 +246,8 @@ final class ShuffleTailTrimTests: XCTestCase {
                           "the playing song is checked before the index moves")
         XCTAssertTrue(adopt.contains("applyTailRecovery("))
         let recovery = try XCTUnwrap(body("func applyTailRecovery(", in: source))
+        XCTAssertTrue(recovery.contains("case .unknown:"))
+        XCTAssertFalse(recovery.contains("default:"), "a future TailRecovery case must be handled by name")
         XCTAssertTrue(recovery.contains("queueTail.clear()"))
         XCTAssertTrue(recovery.contains("boundaries.userRequestedChange()"))
         XCTAssertTrue(recovery.contains("onTailRecovered?"))
