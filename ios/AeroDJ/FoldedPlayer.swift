@@ -604,6 +604,10 @@ struct FoldedPlayer: View {
                         transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
                         pause: { actions.pause() }, cancelStart: { actions.cancelStart() },
                         resume: { await actions.resume() }, skip: { await actions.skip() },
+                        toggleShuffle: { await actions.toggleShuffle() },
+                        cycleRepeat: { actions.cycleRepeat() },
+                        previous: { await actions.previous() },
+                        previousEnabled: actions.previousEnabled(),
                         scrubber: railScrubber)
             HStack(alignment: .top, spacing: 0) {
                 Group {
@@ -1547,6 +1551,10 @@ extension FoldedPlayer {
                         transport: snapshot.transport, startTimedOut: snapshot.startTimedOut,
                         pause: { actions.pause() }, cancelStart: { actions.cancelStart() },
                         resume: { await actions.resume() }, skip: { await actions.skip() },
+                        toggleShuffle: { await actions.toggleShuffle() },
+                        cycleRepeat: { actions.cycleRepeat() },
+                        previous: { await actions.previous() },
+                        previousEnabled: actions.previousEnabled(),
                         scrubber: railScrubber)
             FoldedOuterHeader(heading: heading, dismiss: { dismiss() })
                 .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))

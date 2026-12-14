@@ -23,6 +23,14 @@ struct PlaybackActions {
     var cancelStart: () -> Void = {}
     /// Song scrubbing (-Atlas): the committed seek. Nil-safe default: previews never seek.
     var seekAction: (TimeInterval, String?) async -> Bool = { _, _ in false }
+    /// J-rail Shuffle (-Atlas). Toggles `QueueTransport` and publishes the mode and tail.
+    var toggleShuffle: () async -> Void = {}
+    /// J-rail Repeat (-Atlas). Off, then all, then one.
+    var cycleRepeat: () -> Void = {}
+    /// J-rail Previous (-Atlas). Restart or an earlier entry. Lock screen Previous stays off.
+    var previous: () async -> Void = {}
+    /// False only when Previous would seek and the song cannot be seeked.
+    var previousEnabled: () -> Bool = { true }
 
     /// Song scrubbing (-Atlas; API agreed with Nova): call once when the scrubber is released,
     /// never while dragging (the drag position is view state). Returns false and changes
@@ -44,7 +52,11 @@ struct PlaybackActions {
             dismissError: { music.dismissError() },
             authorize: { await music.authorize() },
             cancelStart: { music.cancelTimedOutStart() },
-            seekAction: { music.seek(to: $0, trackID: $1) }
+            seekAction: { music.seek(to: $0, trackID: $1) },
+            toggleShuffle: { await music.toggleShuffle() },
+            cycleRepeat: { music.cycleRepeat() },
+            previous: { await music.previous() },
+            previousEnabled: { music.isPreviousEnabled() }
         )
     }
 
