@@ -703,9 +703,11 @@ public final class DJBreakSession {
         reportBreakSkipped(afterTrack: k, .stationIntro, planned: true)
     }
 
-    /// Forgets planned breaks and records their boundaries for tests.
+    /// Forgets planned breaks. Debug builds record the boundaries for tests.
     private func forgetPlanned(_ discarded: [DJBreak]) {
+        #if DEBUG
         testForgottenPlannedBreaks.append(contentsOf: discarded.map(\.afterTrack))
+        #endif
         writer.forgetPlannedBreaks(discarded)
     }
 
@@ -1512,8 +1514,11 @@ public final class DJBreakSession {
     }
     /// Test hook: runs at the start of `queueStarted` so cancel races can be asserted.
     var testBeforeQueueStarted: (@MainActor () async -> Void)?
+    #if DEBUG
     /// Test hook: boundaries passed to `forgetPlannedBreaks`, in order.
+    /// Absent from Release, so a long session does not keep this list.
     var testForgottenPlannedBreaks: [Int] = []
+    #endif
     /// Test hook: runs where `naturalBoundary` is about to apply the station edit.
     /// Nil unless a test is holding that await. The call is debug-only.
     var testBeforeSongBoundary: (@MainActor () async -> Void)?

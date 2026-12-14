@@ -568,7 +568,11 @@ final class StaleUpNextDropTests: XCTestCase {
         await r.session.songStarted(index: 0, remaining: .seconds(180))
         await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
         let original = r.session.testQueueTrackIDs
+        #if DEBUG
         let forgottenBefore = r.session.testForgottenPlannedBreaks.filter { $0 == 0 }.count
+        #else
+        let forgottenBefore = 0
+        #endif
         let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Morning Calm",
                                estimatedSeconds: 1, maxSeconds: 8, sourceItemID: nil, source: nil, provenance: nil)
         r.session.stageStationIntro(PreparedDJBreak(afterTrack: StationIntro.afterTrack, cues: [cue], clips: [],
@@ -592,8 +596,10 @@ final class StaleUpNextDropTests: XCTestCase {
         let introSkips = held.session.testReportedSkips.filter { $0 == (0, .stationIntro) }
         XCTAssertEqual(introSkips.count, 1, "the planned break is skipped once, as the station intro")
         XCTAssertEqual(held.session.testReportedSkips.count, 1, "that is the only skip reported")
+        #if DEBUG
         let forgotten = held.session.testForgottenPlannedBreaks.filter { $0 == 0 }.count - held.forgottenBefore
         XCTAssertEqual(forgotten, 1, "that planned break is forgotten once")
+        #endif
         XCTAssertNil(held.session.testPlannedBreaks[0], "it is not planned again")
     }
 }
