@@ -196,7 +196,9 @@ private struct JRailPlayPauseFaceAccessibility: ViewModifier {
     func body(content: Content) -> some View {
         content
             .accessibilityShowsLargeContentViewer {
-                Label(face.accessibilityLabel, systemImage: face.systemImage ?? "play.fill")
+                // Neutral glyph for "Starting playback" so the viewer doesn't suggest a tap.
+                Label(face.accessibilityLabel,
+                      systemImage: face.isActionable ? (face.systemImage ?? "play.fill") : "hourglass")
             }
             .accessibilityRemoveTraits(face.isActionable ? [] : .isButton)
             .accessibilityAddTraits(face.isActionable ? [] : .isStaticText)
