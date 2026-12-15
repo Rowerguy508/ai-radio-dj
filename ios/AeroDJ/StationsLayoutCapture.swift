@@ -28,6 +28,11 @@ enum StationsLayoutCaptureScenario: String, CaseIterable {
     /// #507 rest (-Nova): A in the book pose with the fold the system reports, its margins
     /// included: wider than the centred band and off the centre (352…416 at 820 × 640).
     case stationsLayoutABookReportedFold
+    /// Continuity v2 (-Nova, owner b61 shot 5): Stations on the closed Duo turned sideways
+    /// (678 × 466 pt, compact) with the trailing status column the device reserves (84 pt, as
+    /// `RailDCaptureContainer.closedLandscapeStatusColumnWidth`): the phone carousel, its cards
+    /// capped to the height under the title.
+    case stationsLayoutClosedLandscape
 
     static func requested(defaults: UserDefaults = .standard) -> StationsLayoutCaptureScenario? {
         defaults.string(forKey: StudioCapture.scenarioKey).flatMap(Self.init(rawValue:))
@@ -36,6 +41,7 @@ enum StationsLayoutCaptureScenario: String, CaseIterable {
     var style: StationsLayoutStyle? {
         switch self {
         case .stationsLayoutABook, .stationsLayoutAPortrait, .stationsLayoutABookReportedFold: .tiles
+        case .stationsLayoutClosedLandscape: .tiles
         case .stationsLayoutARegularDevice, .stationsLayoutARegularDeviceFold,
              .stationsLayoutABookRegular, .stationsLayoutAPortraitRegular: .tiles
         case .stationsLayoutBBook, .stationsLayoutBPortrait: .editorial
@@ -79,6 +85,7 @@ enum StationsLayoutCaptureScenario: String, CaseIterable {
     var size: CGSize {
         switch self {
         case .stationsLayoutSettingsPhone: CGSize(width: 390, height: 844)
+        case .stationsLayoutClosedLandscape: RailDCaptureContainer.closedLandscapeSize
         case .stationsLayoutSettingsDuo: StudioCapture.duoWideContainerSize
         case .stationsLayoutARegularDevice, .stationsLayoutARegularDeviceFold: Self.deviceWindowSize
         case .stationsLayoutABookRegular: StudioCapture.duoTentContainerSize
@@ -184,8 +191,23 @@ struct StationsLayoutCaptureView: View {
         }
     }
 
+    /// The closed Duo's trailing status column, as a safe-area band on the screen the way the
+    /// device reports it (`StationSplitRoot` measures it into `trailingSystemInset`). 0 elsewhere.
+    private var statusColumn: CGFloat {
+        scenario == .stationsLayoutClosedLandscape ? CGFloat(RailDCaptureContainer.closedLandscapeStatusColumnWidth) : 0
+    }
+
     @ViewBuilder
     private var screen: some View {
+        if statusColumn > 0.5 {
+            splitOrSettings.safeAreaPadding(.trailing, statusColumn)
+        } else {
+            splitOrSettings
+        }
+    }
+
+    @ViewBuilder
+    private var splitOrSettings: some View {
         if let style = scenario.style {
             StationSplitRoot(stations: StationsLayoutFixtures.stations,
                              onAddStation: {}, onOpenSettings: {},

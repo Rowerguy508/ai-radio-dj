@@ -125,10 +125,22 @@ struct ClosedVerticalRail<More: View>: View {
     let skip: () async -> Void
     let onQueue: () -> Void
     var scrubber: RailScrubberInput? = nil
+    /// Continuity v2 a11y (#718, -Nova): false when the Up next card is on screen, so VoiceOver
+    /// reads "Queue" and does not announce the next song twice. True (the default) keeps
+    /// "Queue. Up next: …" on the iPhone and the closed portrait.
+    var announcesQueuedSong = true
+    /// When set (the closed reskin and the open-Duo closed rail), the glass is this tall and
+    /// spacing tightens if the default stack would overflow. Nil keeps the previous
+    /// `maxHeight: .infinity` layout (the book-pose rail column).
+    var railHeight: CGFloat? = nil
     @ViewBuilder let more: () -> More
 
     var body: some View {
-        VStack(spacing: CGFloat(DuoRailLayout.spacing)) {
+        let slots = RailDLayout.slots(hasCollapse: false, showsTransport: showsTransport,
+                                      showsScrubber: scrubber != nil)
+        let metrics = railHeight.map { RailDLayout.stackMetrics(railHeight: Double($0), slots: slots) }
+            ?? RailDLayout.StackMetrics.standard
+        let stack = VStack(spacing: CGFloat(metrics.spacing)) {
             more()
             if showsTransport {
                 DuoRailPlayPauseButton(transport: transport, startTimedOut: startTimedOut,
@@ -138,7 +150,7 @@ struct ClosedVerticalRail<More: View>: View {
                                   identifier: "transport.skip",
                                   action: { Task { await skip() } })
             }
-            DuoRailIconButton(systemImage: "list.bullet", label: Self.queueLabel(upNext),
+            DuoRailIconButton(systemImage: "list.bullet", label: Self.queueLabel(upNext, announcesQueuedSong: announcesQueuedSong),
                               hint: "Opens the queue",
                               identifier: "queue.affordance", action: onQueue)
             DuoSleepTimerButton(pause: pause)
@@ -149,17 +161,25 @@ struct ClosedVerticalRail<More: View>: View {
             }
             DuoLiveDot(state: dj.state)
         }
-        .padding(.vertical, CGFloat(DuoRailLayout.verticalPadding))
+        .padding(.vertical, CGFloat(metrics.capPadding))
         .frame(width: CGFloat(FoldedOuterLayout.closedRailWidth))
-        .frame(maxHeight: .infinity)
+        Group {
+            if let railHeight {
+                stack.frame(height: railHeight, alignment: .top)
+            } else {
+                stack.frame(maxHeight: .infinity)
+            }
+        }
         .modifier(DuoRailGlass())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("folded.closedRail")
     }
 
     /// The label the closed ⋯ row used ("Queue. Up next: …"), so VoiceOver reads the same.
-    static func queueLabel(_ upNext: [TrackInfo]) -> String {
-        upNext.first.map { "Queue. Up next: \($0.title) by \($0.artistName)" } ?? "Queue. Up next: nothing queued"
+    /// `announcesQueuedSong` false: just "Queue", when the Up next card already names the song.
+    static func queueLabel(_ upNext: [TrackInfo], announcesQueuedSong: Bool = true) -> String {
+        guard announcesQueuedSong else { return "Queue" }
+        return upNext.first.map { "Queue. Up next: \($0.title) by \($0.artistName)" } ?? "Queue. Up next: nothing queued"
     }
 }
 

@@ -240,3 +240,54 @@ public enum FoldedOuterLayout {
         status(onAirLabel: state.onAirLabel)
     }
 }
+
+// MARK: - Continuity v2: one look (owner build 61, shot 1) on every Duo posture
+
+extension FoldedOuterLayout {
+    /// Continuity v2 (-Nova, owner b61 shot 2): the closed Duo turned sideways (≈ 678 × 466 pt) is
+    /// wide and short, so `FoldedColumnLayout.controlPlacement` picks `.centredColumn`, the iPhone
+    /// landscape body. It gets the closed reskin instead (header with Back, the 40 pt title row,
+    /// the closed rail in the status column) when, and only when, the window has a trailing-only
+    /// system inset (`DuoStationsLayout.trailingSystemInset`). Size class and safe area only, no
+    /// device check: iPhone landscape has insets on both sides (0 here) and iPhone portrait is
+    /// `.phoneBottom`, so neither can reach it; every simulator window reads 0 too.
+    public static func usesOuterLandscape(placement: FoldedColumnLayout.ControlPlacement,
+                                          trailingSystemInset: Double, showsTrack: Bool) -> Bool {
+        guard showsTrack, placement == .centredColumn else { return false }
+        return trailingSystemInset.isFinite && trailingSystemInset > 0.5
+    }
+
+    /// Gap between the shot-1 column and the page beside it (Up next and the station chips).
+    public static let landscapePageGutter: Double = 24
+    /// Gap between the page and the rail glass (the open Duo's `bookRailGutter`).
+    public static var landscapeRailGutter: Double { DuoStationsLayout.bookRailGutter }
+    /// Up next card to the station chips, on every Duo page.
+    public static let upNextToChips: Double = 16
+    /// The page's top, level with the art's top: the header's 8 pt top inset, its 44 pt row and
+    /// the art's 12 pt top padding (`foldedOuterBody`).
+    public static let pageTopToArt: Double = 8 + 44 + 12
+    /// The page never gets less than this share of the width beside the column.
+    public static let landscapeMinPageShare: Double = 0.42
+
+    /// Art in a shot-1 column `columnWidth` wide in a container `containerHeight` tall: the
+    /// column less the art insets, capped by the height less the closed reserve (header, title
+    /// row and DJ line), clamped to `minSide...maxSide` (min wins).
+    public static func columnArtSide(columnWidth: Double, containerHeight: Double,
+                                     minSide: Double, maxSide: Double) -> Double {
+        let byWidth = columnWidth - artInsetBesideRail * 2
+        let byHeight = containerHeight - RailDLayout.closedArtReserveBelow
+        return max(minSide, min(byWidth, byHeight, maxSide))
+    }
+
+    /// Width of the shot-1 column on the closed Duo sideways: as wide as the height-bound art
+    /// plus its insets, but never so wide that the page beside it gets less than
+    /// `landscapeMinPageShare` of what the rail leaves (`railBlock`: rail, its edge inset and
+    /// gutter).
+    public static func landscapeColumnWidth(containerWidth: Double, containerHeight: Double,
+                                            railBlock: Double, minSide: Double, maxSide: Double) -> Double {
+        let available = max(0, containerWidth - railBlock)
+        let byArt = max(minSide, min(containerHeight - RailDLayout.closedArtReserveBelow, maxSide))
+            + artInsetBesideRail * 2
+        return max(0, min(byArt, available * (1 - landscapeMinPageShare)))
+    }
+}

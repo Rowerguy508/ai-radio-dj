@@ -151,6 +151,19 @@ final class OpenDuoRegularWidthTests: XCTestCase {
         XCTAssertEqual(DuoStationsLayout.railTopInset(trailingUnsafeWidth: 0), DuoStationsLayout.railVerticalInset)
         XCTAssertEqual(DuoStationsLayout.railTopInset(trailingUnsafeWidth: .nan), DuoStationsLayout.railVerticalInset)
         XCTAssertEqual(DuoStationsLayout.railTopInset(trailingUnsafeWidth: 73), 124)
+        // Height omitted, or a tall window: still 124.
+        let closed = RailDLayout.slots(hasCollapse: false, showsTransport: true, showsScrubber: true)
+        let minClosed = RailDLayout.minimumHeight(closed)
+        XCTAssertEqual(DuoStationsLayout.railTopInset(trailingUnsafeWidth: 84, containerHeight: 844,
+                                                      railMinHeight: minClosed), 124)
+        // 466 pt closed landscape: 124 would overflow, so the top drops to the cluster stand-in.
+        XCTAssertEqual(DuoStationsLayout.railTopInset(trailingUnsafeWidth: 84, containerHeight: 466,
+                                                      railMinHeight: minClosed),
+                       DuoStationsLayout.minStatusClusterClearance)
+        // No trailing column: still 8, even on a short window.
+        XCTAssertEqual(DuoStationsLayout.railTopInset(trailingUnsafeWidth: 0, containerHeight: 466,
+                                                      railMinHeight: minClosed),
+                       DuoStationsLayout.railVerticalInset)
         XCTAssertEqual(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: 0), RailDLayout.trailingInset)
         XCTAssertEqual(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: .nan), RailDLayout.trailingInset)
         XCTAssertEqual(DuoStationsLayout.closedRailTrailingInset(trailingUnsafeWidth: 84), 20)

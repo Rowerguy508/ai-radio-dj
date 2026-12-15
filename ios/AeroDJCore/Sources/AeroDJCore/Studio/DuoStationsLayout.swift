@@ -140,11 +140,32 @@ public enum DuoStationsLayout {
     /// with ≈ 14 pt breathing room in both orientations (-Nova).
     public static let statusColumnClearance: Double = 124
 
+    /// The shortest top that still clears the closed-Duo status-cluster stand-in
+    /// (`ClosedStatusColumnCapture`: 12 pt pad, 15 pt clock, 6 pt gap, 17 pt battery,
+    /// plus a small gap before the rail). About 58 pt of drawn cluster, 70 pt with the gap.
+    /// Used only when `statusColumnClearance` (124) would leave too little height for the rail
+    /// (the closed Duo turned sideways, 466 pt; iOS run 47051051027).
+    public static let minStatusClusterClearance: Double = 70
+
     /// Gap from the top of the safe area to the rail glass. `railVerticalInset` (8) with no
     /// trailing unsafe column: every simulator capture and every window today, unchanged.
-    public static func railTopInset(trailingUnsafeWidth: Double) -> Double {
+    ///
+    /// With a trailing column, prefer `statusColumnClearance` (124) so the rail sits under the
+    /// status cluster as on the open Duo (#626). On a short window (466 pt closed landscape)
+    /// that 124 pt top leaves less than `railMinHeight` for the rail and the glass overflows
+    /// the container. Then the top drops to `minStatusClusterClearance` (70), just under the
+    /// clock and battery. Tall windows (closed portrait, the open Duo) keep 124. Omitting
+    /// `containerHeight` or `railMinHeight`, or passing a non-finite value, keeps 124.
+    public static func railTopInset(trailingUnsafeWidth: Double,
+                                    containerHeight: Double = .infinity,
+                                    railMinHeight: Double = 0) -> Double {
         guard trailingUnsafeWidth.isFinite, trailingUnsafeWidth > 0.5 else { return railVerticalInset }
-        return max(railVerticalInset, statusColumnClearance)
+        let preferred = max(railVerticalInset, statusColumnClearance)
+        guard containerHeight.isFinite, containerHeight > 0,
+              railMinHeight.isFinite, railMinHeight > 0 else { return preferred }
+        let maxTop = containerHeight - railMinHeight - RailDLayout.closedVerticalInset
+        if preferred <= maxTop { return preferred }
+        return max(railVerticalInset, min(preferred, minStatusClusterClearance))
     }
 
     /// Trailing inset for the closed-Duo Now Playing rail (`ClosedVerticalRail`).
