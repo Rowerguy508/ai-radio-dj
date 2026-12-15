@@ -949,8 +949,11 @@ bounded() {
     # Test hook only. A per-call fifo in this work dir. The child signals
     # after it records the simctl line; fail-fast used to kill before that
     # write (iOS 49171603902, CASE stuck). The child inherits the write end
-    # and holds it until exit, so a child that never writes still delivers
-    # EOF. Production leaves the hook unset and does not read.
+    # (fd 14). The fake simctl closes that fd (`exec 14>&-`) after the ready
+    # byte, so the writer does not stay open for the rest of the simctl run
+    # (Fry 600f30b8). A child that never writes still holds 14 until it
+    # exits, and the read gets EOF. Production leaves the hook unset and
+    # does not read.
     local ready=
     if [[ -n ${DUO_LAUNCH_SIMCTL_READY_HOOK:-} ]]; then
       simctl_ready_n=$(( ${simctl_ready_n:-0} + 1 ))
@@ -973,8 +976,8 @@ bounded() {
     pid=$!
     if [[ -n $ready ]]; then
       unset DUO_LAUNCH_SIMCTL_READY
-      # Parent drops its write end. The child still holds the one it
-      # inherited, until it exits.
+      # Parent drops its write end. The child still holds the inherited
+      # one until it closes fd 14 after the ready byte, or until it exits.
       exec 14<&-
     fi
     # Record the child before any kill. The script body may not run if
