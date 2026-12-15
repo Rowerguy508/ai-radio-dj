@@ -239,9 +239,10 @@ final class RailDLayoutTests: XCTestCase {
                                  file: file, line: line)
         }
         // Accessibility pass on the J-rail (stacked on #784). New assertions only; nothing
-        // above changes. Shuffle, Repeat and Previous are gated here: VoiceOver reads the
-        // value "Unavailable" and the control is not enabled. -Nova
-        for (name, element) in [("shuffle", shuffle), ("repeat", repeating), ("previous", previous)] {
+        // above changes. Shuffle and Repeat are gated here: VoiceOver reads the value
+        // "Unavailable" and the control is not enabled. Previous is left out on purpose:
+        // #796 makes it live, so its enabled state belongs to #796's tests. -Nova
+        for (name, element) in [("shuffle", shuffle), ("repeat", repeating)] {
             XCTAssertEqual(element.value as? String, "Unavailable",
                            "\(name) value \(String(describing: element.value)) is not Unavailable",
                            file: file, line: line)
