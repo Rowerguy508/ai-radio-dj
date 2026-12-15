@@ -862,7 +862,9 @@ final class MusicKitService: ObservableObject {
     }
 
     /// #302 (-Atlas) / #727 (-Fry): starts `nextStartRun.target`, and on a thrown start advances
-    /// once to `k + 2` without a new intro (at most one retry, shared with a watchdog timeout).
+    /// once to the next song without a new intro (at most one retry, shared with a watchdog
+    /// timeout). Entries with no song or no track id are skipped before that retry is spent.
+    /// When every remaining entry is empty, the run ends the queue and does not retry.
     /// `resumingAfter`: the timed-out attempt when the next-start watchdog retries; the retry only
     /// runs if nothing newer started and no tap or skip replaced the queue since.
     private func runNextStart(fellBackToOldQueue: Bool, resumingAfter: PlaybackAttemptID?) async {
@@ -870,7 +872,26 @@ final class MusicKitService: ObservableObject {
            !attempts.ownsLoad(attempt: resumingAfter, generation: run.generation) {
             return
         }
-        while var run = nextStartRun, !run.isFinished, queue.indices.contains(run.target) {
+        while var run = nextStartRun, !run.isFinished {
+            // A cancelled boundary task must not start a later song or spend the retry.
+            if Task.isCancelled { return }
+            let slots = queue.map { NextPlayableTarget.Slot(trackID: $0.id, hasSong: $0.song != nil) }
+            let before = run.target
+            switch run.skipUnresolvableEntries(in: slots) {
+            case .endOfQueue:
+                nextStartRun = run
+                currentTrack = nil
+                isPlaying = false
+                stateMachine.apply(.stop)
+                send(.queueFinished)
+                return
+            case let .start(playable):
+                if playable != before {
+                    send(.naturalBoundary(nextIndex: playable))
+                }
+                nextStartRun = run
+            }
+            if Task.isCancelled { return }
             let target = run.target
             let attempt = beginAttempt(userChangedQueue: false)
             run.began(attempt)
@@ -895,12 +916,15 @@ final class MusicKitService: ObservableObject {
                     armNextStartConfirm(for: attempt, fellBack: fellBackToOldQueue)
                 }
                 return
+            } catch is CancellationError {
+                return
             } catch MusicKitError.superseded {
                 #if AERODJ_P0_DIAG
                 P0EventTraceHost.shared.startTrack(.superseded, index: target, queueCount: queue.count, userInitiated: false, gates: p0Gates)
                 #endif
                 return
             } catch {
+                if Task.isCancelled { return }
                 let code = PlaybackErrorCode(error)
                 #if AERODJ_P0_DIAG
                 P0EventTraceHost.shared.startTrack(.error(code), index: target, queueCount: queue.count, userInitiated: false, gates: p0Gates)

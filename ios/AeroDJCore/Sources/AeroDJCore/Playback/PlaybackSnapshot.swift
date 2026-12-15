@@ -103,6 +103,12 @@ public struct PlaybackSnapshot: Equatable, Sendable {
     /// duration is unknown or not above 0, and when the item cannot be seeked.
     /// Set only by `PlaybackEngine` (`.songStarted`); see `SongSeekPolicy`.
     public var canSeek: Bool
+    /// J-rail shuffle (-Atlas). The listener's mode. The tail order is `upNext`.
+    /// Set by `PlaybackEngine` (`.shuffleSet`). A new queue does not clear it.
+    public var shuffleEnabled: Bool
+    /// J-rail repeat (-Atlas). Off, then all, then one. Set by `PlaybackEngine`
+    /// (`.repeatModeSet`). A new queue does not clear it.
+    public var repeatMode: QueueTransport.RepeatMode
 
     public init(
         station: StationRef? = nil,
@@ -113,7 +119,9 @@ public struct PlaybackSnapshot: Equatable, Sendable {
         error: PlaybackError? = nil,
         hold: PlaybackHold? = nil,
         startTimedOut: Bool = false,
-        canSeek: Bool = false
+        canSeek: Bool = false,
+        shuffleEnabled: Bool = false,
+        repeatMode: QueueTransport.RepeatMode = .off
     ) {
         self.station = station
         self.nowPlaying = nowPlaying
@@ -124,5 +132,7 @@ public struct PlaybackSnapshot: Equatable, Sendable {
         self.hold = hold
         self.startTimedOut = startTimedOut
         self.canSeek = canSeek
+        self.shuffleEnabled = shuffleEnabled
+        self.repeatMode = repeatMode
     }
 }
