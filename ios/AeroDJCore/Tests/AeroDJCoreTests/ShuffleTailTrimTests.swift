@@ -399,6 +399,67 @@ final class ShuffleTailTrimTests: XCTestCase {
         await rig.session.stop()
     }
 
+    /// Same hand-out, with `playedIndex` 0. The boundary is the first song, so that
+    /// index is not a later queue entry and `songStarted` does not run.
+    @MainActor
+    func testAHeldIntroReorderDoesNotOverwriteATailRecoveredAtPlayedIndexZero() async throws {
+        let held = ["t0", "t2", "t3", "t1", "t4", "t5", "t6", "t7"]
+        let recovered = ["t0", "t5", "t6", "t4", "t1", "t2", "t3", "t7"]
+        let rig = try await introHandOutRecovering(
+            held: held, recovered: recovered, playedIndex: 0, then: nil)
+        XCTAssertEqual(rig.session.testQueueTrackIDs, recovered,
+                       "playedIndex 0 is not a forward index, so the recovered queue stays")
+        await rig.session.stop()
+    }
+
+    /// After the recovery, a newer reorder still inside the intro hand-out is held
+    /// and applied when the flag clears. It wins over both the recovered tail and
+    /// the reorder that was held before the recovery.
+    @MainActor
+    func testANewerReorderDuringTheIntroHandOutWinsOverTheRecoveredTail() async throws {
+        let held = ["t0", "t2", "t3", "t1", "t4", "t5", "t6", "t7"]
+        let recovered = ["t0", "t5", "t6", "t4", "t1", "t2", "t3", "t7"]
+        let newer = ["t0", "t4", "t6", "t7", "t1", "t2", "t3", "t5"]
+        let rig = try await introHandOutRecovering(
+            held: held, recovered: recovered, playedIndex: nil, then: newer)
+        XCTAssertEqual(rig.session.testQueueTrackIDs, newer,
+                       "the reorder that arrived after the recovery is the queue that stays")
+        XCTAssertNotEqual(rig.session.testQueueTrackIDs, recovered)
+        XCTAssertNotEqual(rig.session.testQueueTrackIDs, held)
+        await rig.session.stop()
+    }
+
+    /// Song 0's intro is handed out. During that await the old reorder is held, then
+    /// the tail is recovered with no forward index. `then` is reordered after that,
+    /// still inside the same await.
+    @MainActor
+    private func introHandOutRecovering(held: [String], recovered: [String], playedIndex: Int?,
+                                        then newer: [String]?) async throws -> Rig {
+        let rig = await makeSession(order: ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"])
+        await rig.session.songStarted(index: 0, remaining: .seconds(180))
+        let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Morning Calm",
+                               estimatedSeconds: 1, maxSeconds: 8, sourceItemID: nil, source: nil, provenance: nil)
+        rig.session.stageStationIntro(PreparedDJBreak(afterTrack: StationIntro.afterTrack, cues: [cue], clips: [],
+                                                      attributions: [cue.id: .stationName]))
+        var entered = false
+        rig.session.testBeforeStationIntroHandOut = {
+            entered = true
+            rig.session.testBeforeStationIntroHandOut = nil
+            await rig.session.queueReordered(held.map { DJTrack(id: $0, title: $0, artist: "A") })
+            await rig.session.recoverPlayedTail(
+                finished: 0, playedIndex: playedIndex,
+                tracks: recovered.map { DJTrack(id: $0, title: $0, artist: "A") },
+                remaining: .seconds(180))
+            if let newer {
+                await rig.session.queueReordered(newer.map { DJTrack(id: $0, title: $0, artist: "A") })
+            }
+        }
+        let handed = await rig.session.naturalBoundary(afterTrack: 0, airStationIntro: true)
+        XCTAssertTrue(entered, "the intro hand-out await ran")
+        XCTAssertEqual(handed?.cues.map(\.id), [cue.id], "the intro is what the boundary hands out")
+        return rig
+    }
+
     private func namedTrackIDs(_ planned: DJBreak) -> Set<String> {
         var ids = Set<String>()
         for attribution in planned.attributions.values {
