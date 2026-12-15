@@ -638,16 +638,13 @@ struct FoldedPlayer: View {
                 .padding(.trailing, 8)
                 .frame(width: max(0, size.width - CGFloat(fold.maxX)), alignment: .topLeading)
             }
-            jRailStatus(at: placement.status)
-                .accessibilitySortPriority(JRailReadingOrder.bookStatus)
+            jRailStatus(at: placement.status, readingOrder: JRailReadingOrder.bookStatus)
             // With a song the heart sits beside the art on the leading page (`spreadArtColumn`), as on
             // the closed J. Without one there is no art, so the dimmed heart keeps its row (-Nova).
             if heroTrack == nil {
-                jRailHeart(at: placement.heart)
-                    .accessibilitySortPriority(JRailReadingOrder.bookHeart)
+                jRailHeart(at: placement.heart, readingOrder: JRailReadingOrder.bookHeart)
             }
-            jRailMore(at: placement.more)
-                .accessibilitySortPriority(JRailReadingOrder.bookMore)
+            jRailMore(at: placement.more, readingOrder: JRailReadingOrder.bookMore)
         }
         // The right page is not wrapped in a container: it holds the collapse control inside the
         // HStack beside the left page, and JRailChrome spans both pages. Instead the left page
@@ -1586,15 +1583,11 @@ extension FoldedPlayer {
                     .accessibilitySortPriority(JRailReadingOrder.art)
                     .position(x: CGFloat(artBox.midX), y: CGFloat(artBox.midY))
             } else if !hasTrack {
-                jRailPlaceholder(placement)
-                    .accessibilitySortPriority(JRailReadingOrder.art)
+                jRailPlaceholder(placement, readingOrder: JRailReadingOrder.art)
             }
-            jRailStatus(at: placement.status)
-                .accessibilitySortPriority(JRailReadingOrder.status)
-            jRailHeart(at: placement.heart)
-                .accessibilitySortPriority(JRailReadingOrder.heart)
-            jRailMore(at: placement.more)
-                .accessibilitySortPriority(JRailReadingOrder.more)
+            jRailStatus(at: placement.status, readingOrder: JRailReadingOrder.status)
+            jRailHeart(at: placement.heart, readingOrder: JRailReadingOrder.heart)
+            jRailMore(at: placement.more, readingOrder: JRailReadingOrder.more)
             if continuityProbe {
                 jRailContinuityScroller(over: artBox.width > 1 ? artBox : placement.title)
             }
@@ -1689,7 +1682,7 @@ extension FoldedPlayer {
 
     /// The DJ line, or ON AIR while the DJ speaks (`FoldedOuterDJLine` draws nothing then),
     /// and the playback caption or banner, in the status row: leading, clear of the column.
-    private func jRailStatus(at box: JRailLayout.Rect) -> some View {
+    private func jRailStatus(at box: JRailLayout.Rect, readingOrder: Double? = nil) -> some View {
         let pill = FoldedOuterLayout.pinnedPill(for: FoldedOuterLayout.status(of: dj.state))
         // At AX sizes the capsule grows to its text, within the row the layout reserved: the line
         // count comes from that row's measured height, so nothing is cut at the top or the bottom
@@ -1710,6 +1703,7 @@ extension FoldedPlayer {
             PlaybackErrorBanner(error: snapshot.error, actions: actions)
         }
         .frame(width: CGFloat(max(0, box.width)), height: CGFloat(max(0, box.height)), alignment: .topLeading)
+        .modifier(JRailReadingOrderModifier(priority: readingOrder))
         .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
     }
 
@@ -1717,7 +1711,7 @@ extension FoldedPlayer {
     /// playing", "Starting <name>…", `nowPlaying.stationStart`) and Search Apple Music
     /// behind its button (#454), from the art's top to the status row, leading of the column.
     @ViewBuilder
-    private func jRailPlaceholder(_ placement: JRailLayout.Placement) -> some View {
+    private func jRailPlaceholder(_ placement: JRailLayout.Placement, readingOrder: Double? = nil) -> some View {
         let top = placement.art.minY
         let bottom = max(top, placement.status.minY)
         let box = JRailLayout.Rect(x: placement.title.minX, y: top,
@@ -1729,6 +1723,7 @@ extension FoldedPlayer {
                 ScrollView(.vertical) { jRailPlaceholderStack(stage: stage, cardSide: 0) }
             }
             .frame(width: CGFloat(max(0, box.width)), height: CGFloat(max(0, box.height)), alignment: .topLeading)
+            .modifier(JRailReadingOrderModifier(priority: readingOrder))
             .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
         }
     }
@@ -1750,9 +1745,10 @@ extension FoldedPlayer {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func jRailHeart(at box: JRailLayout.Rect) -> some View {
+    private func jRailHeart(at box: JRailLayout.Rect, readingOrder: Double? = nil) -> some View {
         jRailHeartControl()
             .frame(width: CGFloat(box.width), height: CGFloat(box.height))
+            .modifier(JRailReadingOrderModifier(priority: readingOrder))
             .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
     }
 
@@ -1786,7 +1782,7 @@ extension FoldedPlayer {
         }
     }
 
-    private func jRailMore(at box: JRailLayout.Rect) -> some View {
+    private func jRailMore(at box: JRailLayout.Rect, readingOrder: Double? = nil) -> some View {
         Group {
             if let moreMenu {
                 FoldedMoreMenu(reviewCount: moreMenu.reviewCount, onConnections: moreMenu.onConnections,
@@ -1795,6 +1791,7 @@ extension FoldedPlayer {
             // No menu here (-Nova): the screen draws its own More, so the rail shows none.
         }
         .frame(width: CGFloat(box.width), height: CGFloat(box.height))
+        .modifier(JRailReadingOrderModifier(priority: readingOrder))
         .position(x: CGFloat(box.midX), y: CGFloat(box.midY))
     }
 
@@ -3791,4 +3788,21 @@ enum JRailReadingOrder {
     static let bookStatus: Double = 1
     static let bookHeart: Double = 1
     static let bookMore: Double = 1
+}
+
+/// Applies a reading-order priority to a J-rail piece at its own box, before `.position`.
+/// `.position` makes a view fill its whole container, so a sort priority applied after it
+/// wrapped a screen-sized accessibility container over the J and left `transport.playPause`
+/// not hittable (iOS 49429563953, 49449634593). No priority leaves the view untouched. -Nova
+private struct JRailReadingOrderModifier: ViewModifier {
+    let priority: Double?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let priority {
+            content.accessibilitySortPriority(priority)
+        } else {
+            content
+        }
+    }
 }
