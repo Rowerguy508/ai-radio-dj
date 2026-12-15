@@ -109,7 +109,7 @@ final class CloudVoiceConsentV3Tests: XCTestCase {
     }
 
     func testAVersionOneGrantUndecidedAndDeclinedSendNothing() async throws {
-        for record in ["1:accepted", nil, "\(Store.currentVersion):undecided", "\(Store.currentVersion):declined",
+        for record in ["1:accepted", "\(Store.currentVersion - 1):accepted", nil, "\(Store.currentVersion):undecided", "\(Store.currentVersion):declined",
                        "\(Store.currentVersion - 1):declined"] as [String?] {
             let r = try await rig(record: record); defer { r.defaults.removePersistentDomain(forName: r.suite) }
             XCTAssertEqual(r.store.scope, .noLines, "record \(record ?? "nil")")
@@ -124,7 +124,7 @@ final class CloudVoiceConsentV3Tests: XCTestCase {
     func testAVersionThreeGrantSendsEveryPersonalNewsLibraryAndStationLine() async throws {
         let r = try await rig(); defer { r.defaults.removePersistentDomain(forName: r.suite) }
         r.store.accept()
-        XCTAssertEqual(r.defaults.string(forKey: Store.recordKey), "3:accepted")
+        XCTAssertEqual(r.defaults.string(forKey: Store.recordKey), "4:accepted")
         XCTAssertEqual(r.store.scope, .allLines)
         guard case .ready(let ready) = await prepare(r, afterTrack: 0) else { return XCTFail("cloud break prepares") }
         XCTAssertTrue(ready.clips.allSatisfy { $0.audio.providerID == "cloud" })
@@ -175,15 +175,19 @@ final class CloudVoiceConsentV3Tests: XCTestCase {
     // MARK: - The rule and the copy
 
     func testOnlyTheAllLinesVersionGrantsAllLines() {
-        XCTAssertEqual(Store.allLinesVersion, 3)
+        XCTAssertEqual(Store.allLinesVersion, 4)
         XCTAssertEqual(Store.currentVersion, Store.allLinesVersion)
-        for version in [0, 1, 2, 4] {
+        for version in [0, 1, 2, 3, 5] {
             XCTAssertFalse(Store.grantsAllLines(state: .accepted, copyVersion: version), "v\(version)")
-            XCTAssertEqual(Store.decode("\(version):accepted"), version == Store.currentVersion ? .accepted : .undecided)
+            XCTAssertEqual(Store.decode("\(version):accepted"), .undecided, "v\(version) acceptance is asked again")
         }
-        XCTAssertTrue(Store.grantsAllLines(state: .accepted, copyVersion: 3))
-        XCTAssertFalse(Store.grantsAllLines(state: .declined, copyVersion: 3))
-        XCTAssertFalse(Store.grantsAllLines(state: .undecided, copyVersion: 3))
+        XCTAssertTrue(Store.grantsAllLines(state: .accepted, copyVersion: 4))
+        XCTAssertEqual(Store.decode("4:accepted"), .accepted)
+        XCTAssertFalse(Store.grantsAllLines(state: .declined, copyVersion: 4))
+        XCTAssertFalse(Store.grantsAllLines(state: .undecided, copyVersion: 4))
+        // A decline of the previous copy is kept: the sheet does not ask again on its own.
+        XCTAssertEqual(Store.decode("3:declined"), .declined)
+        XCTAssertFalse(CloudVoiceConsentPrompt.shouldPresent(cloudVoiceOffered: true, state: Store.decode("3:declined")))
     }
 
     func testTheVersionThreeCopySaysEveryLineGoesToElevenLabsAndNeverClaimsZeroRetention() {
@@ -202,5 +206,34 @@ final class CloudVoiceConsentV3Tests: XCTestCase {
         for word in ["calendar", "email digest", "notes", "library", "station names", "news", "weather"] {
             XCTAssertTrue(CloudVoiceConsentCopy.footer.contains(word), "footer must name \(word)")
         }
+    }
+
+    /// Copy v4. The exact location sentence, the live privacy URL, and the version that re-asks
+    /// anyone who already accepted v3.
+    func testCopyVersionFourPinsTheLocationSentencePrivacyURLAndReasksVersionThree() throws {
+        XCTAssertEqual(CloudVoiceConsentCopy.version, 4)
+        XCTAssertEqual(Store.currentVersion, 4)
+        XCTAssertEqual(Store.allLinesVersion, 4)
+        XCTAssertEqual(
+            CloudVoiceConsentCopy.neverSent,
+            "We don't send your Apple ID, contacts, or precise location, but lines can name your city or places from your events and notes.")
+        let privacy = try XCTUnwrap(CloudVoiceConsentCopy.privacyPolicyURL, "the OnAirly privacy link is shown only when this is set")
+        XCTAssertEqual(privacy.absoluteString, "https://onairly.app/privacy")
+        XCTAssertEqual(Store.decode("3:accepted"), .undecided, "a v3 acceptance is asked again")
+        XCTAssertTrue(CloudVoiceConsentPrompt.shouldPresent(cloudVoiceOffered: true, state: Store.decode("3:accepted")))
+        XCTAssertEqual(Store.decode("4:accepted"), .accepted)
+        let sheet = try String(contentsOf: repoFile("ios/AeroDJ/TesterVoiceConsent+App.swift"), encoding: .utf8)
+        let eleven = try XCTUnwrap(sheet.range(of: "Link(CloudVoiceConsentCopy.elevenLabsPolicyLabel, destination: CloudVoiceConsentCopy.elevenLabsPolicyURL)"))
+        let onAirly = try XCTUnwrap(sheet.range(of: "Link(CloudVoiceConsentCopy.privacyPolicyLabel, destination: privacyPolicyURL)"))
+        XCTAssertTrue(onAirly.lowerBound < eleven.lowerBound, "the OnAirly privacy link sits next to ElevenLabs's")
+        XCTAssertTrue(sheet.contains("if let privacyPolicyURL = CloudVoiceConsentCopy.privacyPolicyURL"))
+    }
+
+    private func repoFile(_ path: String) -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent(path)
     }
 }
