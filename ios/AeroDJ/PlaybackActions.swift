@@ -23,6 +23,14 @@ struct PlaybackActions {
     var cancelStart: () -> Void = {}
     /// Song scrubbing (-Atlas): the committed seek. Nil-safe default: previews never seek.
     var seekAction: (TimeInterval, String?) async -> Bool = { _, _ in false }
+    /// J-rail Shuffle (-Atlas). Toggles `QueueTransport` and publishes the mode and tail.
+    var toggleShuffle: () async -> Void = {}
+    /// J-rail Repeat (-Atlas). Off, then all, then one.
+    var cycleRepeat: () -> Void = {}
+    /// J-rail Previous (-Atlas). Restart or an earlier entry. Lock screen Previous stays off.
+    var previous: () async -> Void = {}
+    /// The queue decision the J-rail layout uses for Previous. `.unavailable` until wired.
+    var previousDecision: () -> QueueTransport.PreviousDecision = { .unavailable }
 
     /// Song scrubbing (-Atlas; API agreed with Nova): call once when the scrubber is released,
     /// never while dragging (the drag position is view state). Returns false and changes
@@ -44,7 +52,11 @@ struct PlaybackActions {
             dismissError: { music.dismissError() },
             authorize: { await music.authorize() },
             cancelStart: { music.cancelTimedOutStart() },
-            seekAction: { music.seek(to: $0, trackID: $1) }
+            seekAction: { music.seek(to: $0, trackID: $1) },
+            toggleShuffle: { await music.toggleShuffle() },
+            cycleRepeat: { music.cycleRepeat() },
+            previous: { await music.previous() },
+            previousDecision: { music.previousDecision() }
         )
     }
 
@@ -59,6 +71,14 @@ struct PlaybackActions {
     )
 
     #if DEBUG
+    /// S07. Previous is a seek the song cannot take, the same decision a DJ break
+    /// produces when `canSeek` is false. Capture only; nothing plays.
+    static var previousBlocked: PlaybackActions {
+        var actions = preview
+        actions.previousDecision = { .blocked }
+        return actions
+    }
+
     /// Capture harness only. Resume and a search play are counted and do not touch MusicKit.
     static let counting = PlaybackActions(
         pause: {},
@@ -142,7 +162,6 @@ struct MusicSearch {
                 let tracks = try music.searchResults.resolve(results: results, startIndex: startIndex)
                 // Consent / approved-handoff check runs here, before personal cues reach the session.
                 let handoff = briefing()
-                let djTracks = tracks.map { DJTrack(id: $0.id, title: $0.title, artist: $0.artistName, origin: $0.origin) }
                 let briefingForQueue = handoff.forQueue()
                 let sources = handoff.connectionItems
                 // Play first (P0 build 8). TapPlaySequence is the live order: play, then
@@ -154,7 +173,9 @@ struct MusicSearch {
                     reserve: { djSession.reserveQueueSetup() },
                     play: { try await music.play(tracks, station: station) },
                     scheduleBreakPrep: { reservation in
-                        djSession.beginQueueInBackground(
+                        // After play(), `music.queue` is the shuffled order when shuffle is on.
+                        let djTracks = music.djTracksInPlayOrder()
+                        return djSession.beginQueueInBackground(
                             reservation, djTracks, briefing: briefingForQueue, sources: sources,
                             stationName: station.name, stationID: station.id)
                     },

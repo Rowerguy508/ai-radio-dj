@@ -35,6 +35,8 @@ final class MusicKitService: ObservableObject {
     /// The UI's single source of truth, built by `PlaybackEngine` from the events below.
     @Published private(set) var snapshot = PlaybackSnapshot()
     private var engine = PlaybackEngine()
+    /// J-rail Shuffle, Repeat and Previous (-Atlas). The queue stays `queue`.
+    private var queueTransport = QueueTransport()
 
     private let player = ApplicationMusicPlayer.shared
     private var stateMachine = AudioStateMachine()
@@ -99,6 +101,10 @@ final class MusicKitService: ObservableObject {
     /// Station queue (-Atlas; flagged for Claude): a new queue replaced the old one (a tap or a station
     /// hand-off), so `StationQueuePlayer` knows which station the playing queue belongs to.
     var onQueueReplaced: (@MainActor () -> Void)?
+    /// J-rail shuffle (-Atlas). The full queue, playing song included, after the tail
+    /// was reordered. The DJ session replans the prepared break for the new next song
+    /// and does not cut the song that is playing.
+    var onQueueReordered: (@MainActor ([DJTrack]) async -> Void)?
     /// #445 (-Atlas): the listener's Play resumed the queue (in-app, lock screen or Control Center).
     /// `StationQueuePlayer` routes it to `DJBreakSession.timeOfDayMayHaveChanged`, so a pause in the
     /// morning and a Play in the afternoon re-plan the DJ's breaks for the afternoon.
@@ -288,11 +294,12 @@ final class MusicKitService: ObservableObject {
         cancelGapEndWatch()
         queue = tracks
         onQueueReplaced?()
-        currentTrack = tracks.first
         boundaries.userRequestedChange()
         queueIndex = 0
+        noteTransportQueueReplaced(startIndex: 0)
+        currentTrack = queue.first
         // Snapshot goes to `.preparing` here; `.playing` only after MusicKit confirms.
-        send(.queueStarted(tracks: tracks.map(\.info), startIndex: 0, station: station))
+        send(.queueStarted(tracks: queue.map(\.info), startIndex: 0, station: station))
         stateMachine.apply(.startMusic)
         armPlaybackConfirmTimeout(for: attempt)
         do {
@@ -515,6 +522,151 @@ final class MusicKitService: ObservableObject {
         }
     }
 
+    // MARK: - J-rail Shuffle, Repeat, Previous
+
+    /// Upcoming entries, in the order `entries` names. First match on track id and
+    /// whether a song is attached. Anything left over stays at the end.
+    private func tracks(matching entries: [QueueTransport.Entry], in tracks: [Track]) -> [Track] {
+        var remaining = tracks
+        var ordered: [Track] = []
+        ordered.reserveCapacity(tracks.count)
+        for entry in entries {
+            if let index = remaining.firstIndex(where: {
+                $0.id == entry.trackID && ($0.song != nil) == entry.hasSong
+            }) {
+                ordered.append(remaining.remove(at: index))
+            }
+        }
+        ordered.append(contentsOf: remaining)
+        return ordered
+    }
+
+    private func queueTransportEntries(_ tracks: [Track]) -> [QueueTransport.Entry] {
+        tracks.map { QueueTransport.Entry(trackID: $0.id, hasSong: $0.song != nil) }
+    }
+
+    private func freshTransportSeed() -> UInt64 {
+        var generator = SystemRandomNumberGenerator()
+        return generator.next()
+    }
+
+    /// The queue in the order it will play, after a shuffle-on start or a restore.
+    func djTracksInPlayOrder() -> [DJTrack] {
+        queue.map { DJTrack(id: $0.id, title: $0.title, artist: $0.artistName, origin: $0.origin) }
+    }
+
+    /// A replaced queue drops the old restore order. Shuffle, when on, reshuffles the new tail.
+    private func noteTransportQueueReplaced(startIndex: Int) {
+        let head = queue.isEmpty ? 0 : min((queue.indices.contains(startIndex) ? startIndex : 0) + 1, queue.count)
+        let upcoming = Array(queue.dropFirst(head))
+        let ordered = queueTransport.noteQueueReplaced(upcoming: queueTransportEntries(upcoming),
+                                                       seed: freshTransportSeed())
+        guard queueTransport.shuffleEnabled else { return }
+        queue = Array(queue.prefix(head)) + tracks(matching: ordered, in: upcoming)
+    }
+
+    /// Shuffle. The current entry stays. The tail is rewritten, then the DJ replans.
+    func toggleShuffle() async {
+        let head = min(queueIndex + 1, queue.count)
+        let upcoming = Array(queue.dropFirst(head))
+        let ordered = queueTransport.toggleShuffle(upcoming: queueTransportEntries(upcoming),
+                                                   seed: freshTransportSeed())
+        let tail = tracks(matching: ordered, in: upcoming)
+        queue = Array(queue.prefix(head)) + tail
+        send(.shuffleSet(queueTransport.shuffleEnabled))
+        send(.upcomingReordered(tail.map(\.info)))
+        await onQueueReordered?(djTracksInPlayOrder())
+    }
+
+    /// Repeat. Off, then all, then one, then off.
+    func cycleRepeat() {
+        let mode = queueTransport.cycleRepeat()
+        send(.repeatModeSet(mode))
+    }
+
+    /// Previous. Past 3 seconds, seek to the start when the song can be seeked.
+    /// Otherwise load the nearest earlier playable entry. No wrap, and no new break.
+    /// The queue's Previous decision. The J-rail layout is what turns it into enabled or not.
+    func previousDecision() -> QueueTransport.PreviousDecision {
+        queueTransport.previous(queue: queueTransportEntries(queue), index: queueIndex,
+                                position: playbackTime, canSeek: snapshot.canSeek)
+    }
+
+    func previous() async {
+        let decision = queueTransport.previous(queue: queueTransportEntries(queue), index: queueIndex,
+                                              position: playbackTime, canSeek: snapshot.canSeek)
+        switch decision {
+        case .restartCurrent:
+            _ = seek(to: 0, trackID: currentTrack?.id)
+        case let .play(index):
+            await loadTransportIndex(index, userInitiated: true, dropBreakForSongLeft: true)
+        case .blocked, .unavailable:
+            break
+        }
+    }
+
+    /// Repeat one reloads the entry that just ended. Repeat all at the end wraps.
+    /// Both skip the prepared break. Repeat off, and repeat all with a later index, do not.
+    private func transportOwnsNaturalEnd(finishedIndex: Int) -> Bool {
+        switch queueTransport.naturalEnd(queue: queueTransportEntries(queue), index: finishedIndex) {
+        case .existingBoundary:
+            return false
+        case .reloadCurrent:
+            Task { @MainActor in
+                await self.loadTransportIndex(finishedIndex, userInitiated: false, dropBreakForSongLeft: false)
+            }
+            return true
+        case let .wrap(index):
+            Task { @MainActor in
+                await self.loadTransportIndex(index, userInitiated: false, dropBreakForSongLeft: true)
+            }
+            return true
+        }
+    }
+
+    private static func finishedIndex(_ step: BoundaryStep) -> Int {
+        switch step {
+        case let .advancedEntry(finishedIndex, _),
+             let .plannedHandoff(finishedIndex, _, _),
+             let .stopped(finishedIndex, _):
+            return finishedIndex
+        }
+    }
+
+    /// Load `index` the way `skip()` loads the next index: no new DJ break.
+    private func loadTransportIndex(_ index: Int, userInitiated: Bool, dropBreakForSongLeft: Bool) async {
+        guard queue.indices.contains(index) else { return }
+        if userInitiated {
+            boundaries.userRequestedChange()
+            sessionPolicy.userPlay()
+        }
+        let attempt = beginAttempt(userChangedQueue: userInitiated)
+        let generation = attempts.queueGeneration
+        onBreakMustStop?(nil)
+        if dropBreakForSongLeft {
+            onSongSkipped?(queueIndex)
+        }
+        queueIndex = index
+        currentTrack = queue[index]
+        send(.userSkipped(nextIndex: index))
+        guard queue[index].song != nil else {
+            noteLoadedTargetStale()
+            return
+        }
+        if userInitiated {
+            _ = await loadSkippedSong(at: index, attempt: attempt, generation: generation)
+            return
+        }
+        do {
+            try await startTrack(at: index, autoplay: true, userInitiated: false, attempt: attempt)
+        } catch MusicKitError.superseded {
+            return
+        } catch {
+            guard attempts.isCurrent(attempt) else { return }
+            applyStartFailure(.threw(PlaybackErrorCode(error)), attempt: attempt)
+        }
+    }
+
     /// A user skip is not a natural boundary: no DJ break is triggered by it.
     ///
     /// #444 (-Echo): a second explicit Next while this one is awaiting `play()` stores one more
@@ -590,7 +742,14 @@ final class MusicKitService: ObservableObject {
             onSongSkipped?(queueIndex)
             // #367: before the end check, so a Skip from the last song continues the station.
             stationSongsBeforeSkip?(queueIndex)
-            let next = queueIndex + 1
+            // Repeat all on the last entry wraps. Repeat off and repeat one keep today's Next.
+            let next: Int
+            switch queueTransport.userNext(queue: queueTransportEntries(queue), index: queueIndex) {
+            case .existingSkip, .endOfQueue:
+                next = queueIndex + 1
+            case let .wrap(index):
+                next = index
+            }
             guard queue.indices.contains(next) else {
                 boundaries.setSkipLoadInFlight(false)
                 noteLoadedTargetStale()
@@ -850,7 +1009,9 @@ final class MusicKitService: ObservableObject {
             // watch in the usual case; cancel anyway so a stale watch cannot poll this restore).
             cancelGapEndWatch()
             queue = oldQueue
-            send(.queueStarted(tracks: oldQueue.map(\.info), startIndex: next, station: snapshot.station))
+            noteTransportQueueReplaced(startIndex: next)
+            send(.queueStarted(tracks: queue.map(\.info), startIndex: next, station: snapshot.station))
+            await onQueueReordered?(djTracksInPlayOrder())
             fellBackToOldQueue = true
         }
         #if AERODJ_P0_DIAG
@@ -1234,6 +1395,7 @@ final class MusicKitService: ObservableObject {
         boundaries.pausedByApp()
         player.pause()
         isPlaying = false
+        if transportOwnsNaturalEnd(finishedIndex: finished) { return }
         // The stopped queued entry must not be resumed after the break (`resumeIfAllowed`):
         // `startNextTrack` loads that song again, alone, from its start.
         finishedEntryID = tailEntryID
@@ -1450,6 +1612,7 @@ final class MusicKitService: ObservableObject {
         }
         isPlaying = observation.isPlaying
         noteFinishedEntry(step)
+        if transportOwnsNaturalEnd(finishedIndex: Self.finishedIndex(step)) { return }
         switch step {
         case let .advancedEntry(finishedIndex, _), let .plannedHandoff(finishedIndex, _, _):
             // Captured before PlayerView's boundary task awaits the break. Re-checked in startNextTrack.
