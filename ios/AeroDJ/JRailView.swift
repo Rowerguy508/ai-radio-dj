@@ -185,22 +185,21 @@ private struct JRailPlayPause: View {
 }
 
 /// "Starting playback" (the spinner face) does nothing on tap, so VoiceOver reads it as
-/// static text, not a button. The other faces keep the button trait and show their label
-/// and glyph in the Large Content Viewer. Traits only; nothing visual changes. -Nova
+/// static text, not a button. The other faces keep the button trait. Every face shows its
+/// label and glyph in the Large Content Viewer. The modifiers are applied unconditionally
+/// (no if/else branch) so the button keeps one structural identity when the face changes;
+/// a branch here rebuilt the button on the spinner-to-Pause flip. Traits only; nothing
+/// visual changes. -Nova
 private struct JRailPlayPauseFaceAccessibility: ViewModifier {
     let face: TransportButtonFace
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if face.isActionable {
-            content.accessibilityShowsLargeContentViewer {
+        content
+            .accessibilityShowsLargeContentViewer {
                 Label(face.accessibilityLabel, systemImage: face.systemImage ?? "play.fill")
             }
-        } else {
-            content
-                .accessibilityRemoveTraits(.isButton)
-                .accessibilityAddTraits(.isStaticText)
-        }
+            .accessibilityRemoveTraits(face.isActionable ? [] : .isButton)
+            .accessibilityAddTraits(face.isActionable ? [] : .isStaticText)
     }
 }
 
