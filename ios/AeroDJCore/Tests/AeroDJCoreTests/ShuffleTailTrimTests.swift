@@ -366,6 +366,39 @@ final class ShuffleTailTrimTests: XCTestCase {
         await rig.session.stop()
     }
 
+    /// A reorder held during the station-intro hand-out must not replace the queue
+    /// `recoverPlayedTail` just wrote when there is no forward index (`.offQueue`
+    /// passes nil; an index at or before `finished` is the same). The hand-out
+    /// would otherwise apply the older held queue over the recovered one.
+    @MainActor
+    func testAHeldIntroReorderDoesNotOverwriteATailRecoveredWithNoForwardIndex() async throws {
+        let held = ["t0", "t2", "t3", "t1", "t4", "t5", "t6", "t7"]
+        let recovered = ["t0", "t5", "t6", "t4", "t1", "t2", "t3", "t7"]
+        let rig = await makeSession(order: ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"])
+        await rig.session.songStarted(index: 0, remaining: .seconds(180))
+        let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Morning Calm",
+                               estimatedSeconds: 1, maxSeconds: 8, sourceItemID: nil, source: nil, provenance: nil)
+        rig.session.stageStationIntro(PreparedDJBreak(afterTrack: StationIntro.afterTrack, cues: [cue], clips: [],
+                                                      attributions: [cue.id: .stationName]))
+        var entered = false
+        rig.session.testBeforeStationIntroHandOut = {
+            entered = true
+            rig.session.testBeforeStationIntroHandOut = nil
+            await rig.session.queueReordered(held.map { DJTrack(id: $0, title: $0, artist: "A") })
+            await rig.session.recoverPlayedTail(
+                finished: 0, playedIndex: nil,
+                tracks: recovered.map { DJTrack(id: $0, title: $0, artist: "A") },
+                remaining: .seconds(180))
+        }
+
+        let handed = await rig.session.naturalBoundary(afterTrack: 0, airStationIntro: true)
+        XCTAssertTrue(entered, "the intro hand-out await ran")
+        XCTAssertEqual(handed?.cues.map(\.id), [cue.id], "the intro is what the boundary hands out")
+        XCTAssertEqual(rig.session.testQueueTrackIDs, recovered,
+                       "the recovered queue stays; the older held reorder is not applied over it")
+        await rig.session.stop()
+    }
+
     private func namedTrackIDs(_ planned: DJBreak) -> Set<String> {
         var ids = Set<String>()
         for attribution in planned.attributions.values {

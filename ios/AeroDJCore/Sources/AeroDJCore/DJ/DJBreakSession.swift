@@ -1137,6 +1137,7 @@ public final class DJBreakSession {
         // still holds the old generation and must not write its order over this one.
         reorderGeneration &+= 1
         let generation = reorderGeneration
+        if introHandOut, boundaryInFlight == finished { pendingIntroReorder = nil }
         // An index at or before `finished` is a song the listener already heard
         // (a repeated id matched the earlier copy). Treat it as no adopt.
         let forward = playedIndex.flatMap { $0 > finished ? $0 : nil }
