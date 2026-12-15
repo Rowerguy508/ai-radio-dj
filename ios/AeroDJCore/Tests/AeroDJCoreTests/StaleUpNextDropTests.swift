@@ -500,6 +500,202 @@ final class StaleUpNextDropTests: XCTestCase {
                           "the older reorder must not win")
         XCTAssertEqual(stopCount(), 0)
     }
+
+    /// A reorder during the intro hand-out is held and applied once the flag clears.
+    /// Boundary 0 stays taken. The new order starts at the song after the intro,
+    /// and the break at boundary 1 names the song after that one.
+    @MainActor
+    func testReorderDuringStationIntroHandOutAppliesAfterTheFlagClears() async throws {
+        let order = nextIsT2(djTracks(8))
+        let held = try await introHandOutDuringReorder(order)
+        XCTAssertEqual(held.handed.cues.map(\.id), [held.cue.id], "the intro airs once")
+        XCTAssertEqual(held.session.testQueueTrackIDs, order.map(\.id),
+                       "the held reorder is applied from the song after the intro")
+        assertIntroWasTheOnlySkip(held)
+        await assertBoundaryKStaysTaken(held)
+        try await assertPreparedBreakNames(order[2].id, on: held)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
+    /// The break handed out is the intro. A reorder in that await does not cancel it.
+    @MainActor
+    func testStationIntroIsNotSkippedWhenReorderLandsDuringHandOut() async throws {
+        let held = try await introHandOutDuringReorder(self.nextIsT2(djTracks(8)))
+        XCTAssertEqual(held.handed.cues.map(\.id), [held.cue.id], "the returned break is the intro")
+        XCTAssertFalse(held.session.testReportedSkips.contains { $0.1 == .cancelled },
+                       "the intro is not reported cancelled")
+        assertIntroWasTheOnlySkip(held)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
+    /// A reorder sent while the station edit is applying still lands. The song
+    /// after this boundary is the one the feed handed in.
+    @MainActor
+    func testReorderDuringTheStationBoundaryAwaitStillApplies() async throws {
+        let r = await rig()
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let feed = nextIsT2(djTracks(8))
+        var entered = false
+        r.session.testBeforeSongBoundary = {
+            entered = true
+            r.session.testBeforeSongBoundary = nil
+            await r.session.queueReordered(feed)
+        }
+
+        _ = await r.session.naturalBoundary(afterTrack: 0)
+        XCTAssertTrue(entered, "the station-boundary await ran")
+        await r.session.songStarted(index: 1, remaining: .seconds(180))
+        XCTAssertEqual(r.session.testQueueTrackIDs[1], feed[1].id,
+                       "tracks[k + 1] matches the feed after the next song starts")
+        XCTAssertEqual(r.session.testQueueTrackIDs, feed.map(\.id))
+    }
+
+    /// Two reorders during the hand-out. Only the later queue is applied.
+    @MainActor
+    func testTwoReordersDuringStationIntroHandOutApplyOnlyTheLast() async throws {
+        let first = nextIsT2(djTracks(8))
+        let last = nextIsT3(djTracks(8))
+        let held = try await introHandOutDuringReorder(first, last)
+        XCTAssertEqual(held.session.testQueueTrackIDs, last.map(\.id))
+        XCTAssertNotEqual(held.session.testQueueTrackIDs, first.map(\.id))
+        assertIntroWasTheOnlySkip(held)
+        await assertBoundaryKStaysTaken(held)
+        try await assertPreparedBreakNames(last[2].id, on: held)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
+    /// Shuffle during the hand-out. The queue and the prepared break follow the shuffled next song.
+    @MainActor
+    func testShuffleDuringStationIntroHandOutAppliesTheShuffledNextSong() async throws {
+        let shuffled = shuffledFromThePlayingSong(seed: 1)
+        XCTAssertNotEqual(shuffled[1].id, "t1", "this seed changes the song that plays next")
+        let held = try await introHandOutDuringReorder(shuffled)
+        XCTAssertEqual(held.session.testQueueTrackIDs, shuffled.map(\.id))
+        XCTAssertEqual(held.session.testQueueTrackIDs[1], shuffled[1].id)
+        assertIntroWasTheOnlySkip(held)
+        await assertBoundaryKStaysTaken(held)
+        try await assertPreparedBreakNames(shuffled[2].id, on: held)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
+    /// The held feed lists the playing song later than index k. It is lined up at k
+    /// and the songs after it in that feed follow. Boundary k stays empty.
+    @MainActor
+    func testHeldReorderAlignsWhenThePlayingSongIsNotAtTheSameIndex() async throws {
+        var feed = djTracks(8)
+        let playing = feed.remove(at: 0)
+        feed.insert(playing, at: 3)
+        XCTAssertNotEqual(feed[0].id, "t0")
+        XCTAssertEqual(feed[3].id, "t0")
+        let held = try await introHandOutDuringReorder(feed)
+        // Played prefix is empty at k = 0, then t0, then the feed after t0: t4 t5 t6 t7.
+        XCTAssertEqual(held.session.testQueueTrackIDs, ["t0", "t4", "t5", "t6", "t7"])
+        XCTAssertEqual(held.session.testQueueTrackIDs.dropFirst().first, "t4",
+                       "the new order applies from k + 1")
+        assertIntroWasTheOnlySkip(held)
+        await assertBoundaryKStaysTaken(held)
+        try await assertPreparedBreakNames("t5", on: held)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
+    /// No reorder while the intro is handed out. The queue and the skipped plan stay as they were.
+    @MainActor
+    func testStationIntroHandOutWithNoReorderLeavesTheQueue() async throws {
+        let held = try await introHandOutDuringReorder()
+        XCTAssertEqual(held.session.testQueueTrackIDs, held.original)
+        XCTAssertNil(held.session.testPlannedBreaks[0], "nothing is planned again when no reorder was held")
+        let preparedAgain = await held.preparer.isReady(afterTrack: 0)
+        XCTAssertFalse(preparedAgain)
+        let again = await held.session.naturalBoundary(afterTrack: 0)
+        XCTAssertNil(again)
+        XCTAssertEqual(held.stopCount(), 0)
+    }
+
+    private struct IntroHold {
+        let session: DJBreakSession
+        let preparer: DJBreakPreparer
+        let handed: PreparedDJBreak
+        let cue: NarrationCue
+        let original: [String]
+        let forgottenBefore: Int
+        let stopCount: @MainActor () -> Int
+    }
+
+    /// Upcoming order after turning shuffle on, with song 0 kept in place.
+    private func shuffledFromThePlayingSong(seed: UInt64) -> [DJTrack] {
+        let tracks = djTracks(8)
+        var transport = QueueTransport()
+        let tail = transport.toggleShuffle(
+            upcoming: tracks.dropFirst().map { QueueTransport.Entry(trackID: $0.id, hasSong: true) },
+            seed: seed)
+        let byID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+        return [tracks[0]] + tail.map { byID[$0.trackID]! }
+    }
+
+    /// Boundary k already aired as the intro. Nothing is planned or prepared there.
+    @MainActor
+    private func assertBoundaryKStaysTaken(_ held: IntroHold) async {
+        XCTAssertNil(held.session.testPlannedBreaks[0], "it is not planned again")
+        let ready = await held.preparer.isReady(afterTrack: 0)
+        XCTAssertFalse(ready, "nothing is prepared at the boundary the intro took")
+        let again = await held.session.naturalBoundary(afterTrack: 0)
+        XCTAssertNil(again, "the boundary does not hand the break out again")
+    }
+
+    /// After the song that plays next starts, the break at boundary 1 names the song after it.
+    @MainActor
+    private func assertPreparedBreakNames(_ songAfterTheNext: String, on held: IntroHold) async throws {
+        await held.session.songStarted(index: 1, remaining: .seconds(180))
+        let planned = try XCTUnwrap(held.session.testPlannedBreaks[1], "boundary 1 is planned for the new order")
+        XCTAssertTrue(solely(songAfterTheNext, on: planned),
+                      "the break at boundary 1 names the song after the one that plays next")
+    }
+
+    /// Song 0 is ready, its intro is staged, and each `orders` entry is reordered inside the hand-out await.
+    @MainActor
+    private func introHandOutDuringReorder(_ orders: [DJTrack]...) async throws -> IntroHold {
+        let r = await rig()
+        let stopCount = stops(on: r)
+        await r.session.songStarted(index: 0, remaining: .seconds(180))
+        await until({ if case .ready = r.dj.studioState { true } else { false } }, "ready")
+        let original = r.session.testQueueTrackIDs
+        #if DEBUG
+        let forgottenBefore = r.session.testForgottenPlannedBreaks.filter { $0 == 0 }.count
+        #else
+        let forgottenBefore = 0
+        #endif
+        let cue = NarrationCue(id: UUID(), order: 0, group: -1, kind: .transition, text: "Morning Calm",
+                               estimatedSeconds: 1, maxSeconds: 8, sourceItemID: nil, source: nil, provenance: nil)
+        r.session.stageStationIntro(PreparedDJBreak(afterTrack: StationIntro.afterTrack, cues: [cue], clips: [],
+                                                    attributions: [cue.id: .stationName]))
+        var entered = false
+        r.session.testBeforeStationIntroHandOut = {
+            entered = true
+            r.session.testBeforeStationIntroHandOut = nil
+            for order in orders {
+                await r.session.queueReordered(order)
+            }
+        }
+
+        let handedBreak = await r.session.naturalBoundary(afterTrack: 0, airStationIntro: true)
+        let handed = try XCTUnwrap(handedBreak, "the intro is handed out")
+        XCTAssertTrue(entered, "the hand-out await ran")
+        return IntroHold(session: r.session, preparer: r.preparer, handed: handed, cue: cue,
+                         original: original, forgottenBefore: forgottenBefore, stopCount: stopCount)
+    }
+
+    @MainActor
+    private func assertIntroWasTheOnlySkip(_ held: IntroHold) {
+        let introSkips = held.session.testReportedSkips.filter { $0 == (0, .stationIntro) }
+        XCTAssertEqual(introSkips.count, 1, "the planned break is skipped once, as the station intro")
+        XCTAssertEqual(held.session.testReportedSkips.count, 1, "that is the only skip reported")
+        #if DEBUG
+        let forgotten = held.session.testForgottenPlannedBreaks.filter { $0 == 0 }.count - held.forgottenBefore
+        XCTAssertEqual(forgotten, 1, "the break the intro replaced is forgotten once")
+        #endif
+        XCTAssertNil(held.session.testPlannedBreaks[0], "it is not planned again")
+    }
 }
 
 /// Main-actor counter the stop hook can touch. A class so the hook and the test share it.

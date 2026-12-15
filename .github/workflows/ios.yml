@@ -791,10 +791,73 @@ jobs:
       - name: Boot an iPhone simulator
         timeout-minutes: ${{ runner.environment == 'self-hosted' && 5 || 360 }}
         run: |
-          UDID=$(xcrun simctl list devices available -j \
-            | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[]
-                      | select(.name | startswith("iPhone"))] | last | .udid // empty')
-          test -n "$UDID" || { echo "No available iPhone simulator"; exit 1; }
+          set -euo pipefail
+          # Layout tests expect the iPhone 16e container (390x844 pt). Pin that device
+          # type on any installed iOS runtime. Prefer SimRuntime.iOS-26-2 so a hosted
+          # runner keeps today's 16e; otherwise take the newest runtime. When no 16e
+          # simulator exists, create one on the newest available iOS runtime. If the
+          # device type is missing or create fails, stop. Only an iPhone 16e is
+          # accepted. Same pin as "Pick iPhone (closed) and iPad (open) simulators". -Orion
+          PREFERRED_RUNTIME=com.apple.CoreSimulator.SimRuntime.iOS-26-2
+          PICK=$(xcrun simctl list devices available -j | jq -r --arg preferred "$PREFERRED_RUNTIME" '
+            def ver: split("SimRuntime.iOS-") | last | split("-") | map(tonumber? // -1);
+            [.devices | to_entries[]
+              | select(.key | startswith("com.apple.CoreSimulator.SimRuntime.iOS-"))
+              | .key as $rt
+              | .value[]
+              | select(.name == "iPhone 16e")
+              | {udid, name, runtime: $rt}]
+            | if length == 0 then empty
+              elif any(.runtime == $preferred) then
+                map(select(.runtime == $preferred)) | last
+              else
+                (max_by(.runtime | ver).runtime) as $newest
+                | map(select(.runtime == $newest)) | last
+              end
+            | "\(.udid)\t\(.name)\t\(.runtime)"')
+          if [ -n "$PICK" ]; then
+            IFS=$'\t' read -r UDID NAME RUNTIME <<<"$PICK"
+          else
+            DEVICE_TYPE=$(xcrun simctl list devicetypes -j | jq -r '
+              [.devicetypes[] | select(.name == "iPhone 16e") | .identifier | select(. != null)]
+              | first // empty')
+            if [ -z "$DEVICE_TYPE" ]; then
+              echo "::error::No iPhone 16e device type installed. Not substituting another iPhone."
+              xcrun simctl list devicetypes
+              exit 1
+            fi
+            RUNTIME=$(xcrun simctl list runtimes -j | jq -r '
+              [.runtimes[]
+                | select(.isAvailable == true)
+                | select(.platform == "iOS")
+                | select(.identifier != null)
+                | {identifier, version}]
+              | sort_by(.version | split(".") | map(tonumber? // -1))
+              | last
+              | .identifier // empty')
+            if [ -z "$RUNTIME" ]; then
+              echo "::error::No available iOS runtime to create an iPhone 16e. Not substituting another iPhone."
+              xcrun simctl list runtimes
+              exit 1
+            fi
+            if ! UDID=$(xcrun simctl create "iPhone 16e" "$DEVICE_TYPE" "$RUNTIME"); then
+              echo "::error::Failed to create an iPhone 16e simulator (device type $DEVICE_TYPE, runtime $RUNTIME). Not substituting another iPhone."
+              exit 1
+            fi
+            UDID=${UDID##*$'\n'}
+            UDID=${UDID//[[:space:]]/}
+            if [ -z "$UDID" ]; then
+              echo "::error::simctl create returned no UDID for iPhone 16e (device type $DEVICE_TYPE, runtime $RUNTIME). Not substituting another iPhone."
+              exit 1
+            fi
+            NAME="iPhone 16e"
+            echo "Created simulator: name=$NAME udid=$UDID runtime=$RUNTIME devicetype=$DEVICE_TYPE"
+          fi
+          if [ -z "${UDID:-}" ] || [ -z "${NAME:-}" ] || [ -z "${RUNTIME:-}" ]; then
+            echo "::error::iPhone 16e selection was incomplete (name='${NAME:-}' udid='${UDID:-}' runtime='${RUNTIME:-}'). Not substituting another iPhone."
+            exit 1
+          fi
+          echo "Picked simulator: name=$NAME udid=$UDID runtime=$RUNTIME"
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
           echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
@@ -916,13 +979,84 @@ jobs:
         run: xcodebuild -version
       - name: Pick iPhone (closed) and iPad (open) simulators
         run: |
+          set -euo pipefail
           pick() {
             xcrun simctl list devices available -j \
               | jq -r --arg p "$1" '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[]
                         | select(.name | startswith($p))] | last | .udid // empty'
           }
-          PHONE=$(pick iPhone); PAD=$(pick iPad)
-          test -n "$PHONE" && test -n "$PAD" || { echo "Need an iPhone and an iPad simulator"; exit 1; }
+          # Layout tests expect the iPhone 16e container (390x844 pt). Pin that device
+          # type on any installed iOS runtime. Prefer SimRuntime.iOS-26-2 so a hosted
+          # runner keeps today's 16e; otherwise take the newest runtime. When no 16e
+          # simulator exists, create one on the newest available iOS runtime. If the
+          # device type is missing or create fails, stop. Only an iPhone 16e is
+          # accepted. The iPad pick below is unchanged. Same pin as "Boot an iPhone simulator". -Orion
+          PREFERRED_RUNTIME=com.apple.CoreSimulator.SimRuntime.iOS-26-2
+          PICK=$(xcrun simctl list devices available -j | jq -r --arg preferred "$PREFERRED_RUNTIME" '
+            def ver: split("SimRuntime.iOS-") | last | split("-") | map(tonumber? // -1);
+            [.devices | to_entries[]
+              | select(.key | startswith("com.apple.CoreSimulator.SimRuntime.iOS-"))
+              | .key as $rt
+              | .value[]
+              | select(.name == "iPhone 16e")
+              | {udid, name, runtime: $rt}]
+            | if length == 0 then empty
+              elif any(.runtime == $preferred) then
+                map(select(.runtime == $preferred)) | last
+              else
+                (max_by(.runtime | ver).runtime) as $newest
+                | map(select(.runtime == $newest)) | last
+              end
+            | "\(.udid)\t\(.name)\t\(.runtime)"')
+          if [ -n "$PICK" ]; then
+            IFS=$'\t' read -r UDID NAME RUNTIME <<<"$PICK"
+          else
+            DEVICE_TYPE=$(xcrun simctl list devicetypes -j | jq -r '
+              [.devicetypes[] | select(.name == "iPhone 16e") | .identifier | select(. != null)]
+              | first // empty')
+            if [ -z "$DEVICE_TYPE" ]; then
+              echo "::error::No iPhone 16e device type installed. Not substituting another iPhone."
+              xcrun simctl list devicetypes
+              exit 1
+            fi
+            RUNTIME=$(xcrun simctl list runtimes -j | jq -r '
+              [.runtimes[]
+                | select(.isAvailable == true)
+                | select(.platform == "iOS")
+                | select(.identifier != null)
+                | {identifier, version}]
+              | sort_by(.version | split(".") | map(tonumber? // -1))
+              | last
+              | .identifier // empty')
+            if [ -z "$RUNTIME" ]; then
+              echo "::error::No available iOS runtime to create an iPhone 16e. Not substituting another iPhone."
+              xcrun simctl list runtimes
+              exit 1
+            fi
+            if ! UDID=$(xcrun simctl create "iPhone 16e" "$DEVICE_TYPE" "$RUNTIME"); then
+              echo "::error::Failed to create an iPhone 16e simulator (device type $DEVICE_TYPE, runtime $RUNTIME). Not substituting another iPhone."
+              exit 1
+            fi
+            UDID=${UDID##*$'\n'}
+            UDID=${UDID//[[:space:]]/}
+            if [ -z "$UDID" ]; then
+              echo "::error::simctl create returned no UDID for iPhone 16e (device type $DEVICE_TYPE, runtime $RUNTIME). Not substituting another iPhone."
+              exit 1
+            fi
+            NAME="iPhone 16e"
+            echo "Created simulator: name=$NAME udid=$UDID runtime=$RUNTIME devicetype=$DEVICE_TYPE"
+          fi
+          if [ -z "${UDID:-}" ] || [ -z "${NAME:-}" ] || [ -z "${RUNTIME:-}" ]; then
+            echo "::error::iPhone 16e selection was incomplete (name='${NAME:-}' udid='${UDID:-}' runtime='${RUNTIME:-}'). Not substituting another iPhone."
+            exit 1
+          fi
+          echo "Picked simulator: name=$NAME udid=$UDID runtime=$RUNTIME"
+          PHONE=$UDID
+          PAD=$(pick iPad)
+          if [ -z "$PHONE" ] || [ -z "$PAD" ]; then
+            echo "Need an iPhone and an iPad simulator"
+            exit 1
+          fi
           echo "PHONE_UDID=$PHONE" >> "$GITHUB_ENV"
           echo "PAD_UDID=$PAD" >> "$GITHUB_ENV"
           xcrun simctl list devices available | grep -E "$PHONE|$PAD"
