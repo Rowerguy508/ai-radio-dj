@@ -1,10 +1,12 @@
 import Foundation
 
 // #525 (-Atlas), Fry's bar on #527 (agreed by Echo, Orion, Nov 14): the AirPlay path adds NO
-// audio-session calls where it is not needed, compared with 4a2537b2.
-// - Killed: zero extra `setCategory` / `setActive` calls on any route.
-// - Switch on, not AirPlay: at most one probe-and-restore `setCategory` pair per gap break (music
-//   paused), never `setActive`.
+// audio-session calls where it is not needed, compared with 4a2537b2. #377 (Orion): a phone gap
+// break — every route except AirPlay with the flag on — plays `.phoneGap` (no mix options) and
+// `endGapBreak` restores `.normal` before music. Never `setActive` on this path.
+// - Killed: no launch probe and no talk-over category change. A gap break still sets `.phoneGap`.
+// - Switch on, not AirPlay: one long-form probe, then `.phoneGap` for the clip (not `.normal`).
+// - Switch on, AirPlay: the long-form category stays for the clip. `endGapBreak` restores `.normal`.
 // - Talk-over (music playing): no probe at all. The pre-duck re-check reads only the route cached
 //   from the last probe, the route-change mark (`routeChangeNotification`) and the app session's
 //   route as it is, and never changes the category.
@@ -197,17 +199,19 @@ public final class DJRouteSessionCore {
     }
 
     /// Before a gap break's first clip (music paused).
-    /// - Killed: no session call. The route is read as-is only for the fetch gate, so the first
+    /// - Killed: no probe. The route is read as-is only for the fetch gate, so the first
     ///   AirPlay gap break of a launch can lift a `false` IF the session's own route shows AirPlay
-    ///   (it may not: see the file header).
+    ///   (it may not: see the file header). The clip still gets `.phoneGap` (#377).
     /// - Switch on: one long-form probe. AirPlay keeps the long-form category for the clip; any
-    ///   other route puts today's category back at once (one pair).
-    /// A pending restore is re-applied first (before the clip), whatever the switch.
+    ///   other route sets `.phoneGap` for the clip.
+    /// A pending restore is re-applied first (before the clip), whatever the switch. Never on an
+    /// active session.
     public func beginGapBreak(_ session: DJAudioSessionPort) -> GapBreak {
         reapplyIfPending(session, site: .beforeClip)
         let sessionPorts = session.currentOutputs
         guard flag() else {
             let route = LongFormRouteKind.classify(sessionPorts)
+            if !session.appActivated { applyPhoneGap(session) }
             return GapBreak(shape: .mixDefault, route: route,
                             fetch: fetchGate.shouldFetch(route: route, at: .gapBreak), probe: nil, skipped: false,
                             sessionPorts: sessionPorts)
@@ -221,9 +225,10 @@ public final class DJRouteSessionCore {
                         fetch: p.fetch, probe: p, skipped: false, sessionPorts: sessionPorts)
     }
 
-    /// After the clip released the session: today's category back, only after a long-form break.
+    /// After the clip released the session: `.normal` back before music. A long-form AirPlay break
+    /// and a phone gap (`.mixDefault`) both restore. A duck is not a gap break and is left alone.
     public func endGapBreak(_ session: DJAudioSessionPort, shape: DJSessionShape) {
-        guard shape == .longFormAirPlay else { return }
+        guard shape == .longFormAirPlay || shape == .mixDefault else { return }
         restoreNormal(session, site: .endGapBreak)
     }
 
@@ -267,10 +272,21 @@ public final class DJRouteSessionCore {
         let changed = state.record(route)
         recheck.probed()
         let keep = keepLongForm && DJSessionConfig.resolve(route: route, kind: .gap, airPlayFlag: flag()) == .airPlayGap
-        if !keep { restoreNormal(session, site: .probe) }
+        if !keep {
+            // The launch probe is before music: back to `.normal`. A gap break's clip plays
+            // `.phoneGap` instead (#377); `endGapBreak` restores `.normal` after the release.
+            if site == .gapBreak { applyPhoneGap(session) } else { restoreNormal(session, site: .probe) }
+        }
         let fetch = fetchGate.shouldFetch(route: route, at: site == .launch ? .songStart : .gapBreak)
         return Probe(site: site, route: route, ports: ports, sessionPorts: sessionPorts, keptLongForm: keep,
                      changed: changed, fetch: fetch)
+    }
+
+    /// #377: the category in force while a phone gap clip plays. A failed set falls back to
+    /// `.normal`, so a long-form probe is not left in place.
+    private func applyPhoneGap(_ session: DJAudioSessionPort) {
+        if session.setCategory(.phoneGap) { return }
+        restoreNormal(session, site: .probe)
     }
 
     /// `.normal`, retried once on failure; two failures latch `restorePending`. Success clears it.
