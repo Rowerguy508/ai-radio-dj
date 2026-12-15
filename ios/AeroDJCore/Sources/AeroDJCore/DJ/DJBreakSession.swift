@@ -1121,6 +1121,53 @@ public final class DJBreakSession {
         }
     }
 
+    /// The player already moved off song `finished` onto `playedIndex` (an inserted tail
+    /// Shuffle or a queue replace caught too late). Drop every unheard break from `finished`
+    /// up to, but not including, `playedIndex`. A break that is on air or in flight stays,
+    /// and the plan after it is rebuilt around that. This is not a skip: nothing is cut,
+    /// and `songCut` is not used.
+    ///
+    /// When `playedIndex` is nil, or at or before `finished`, the song on the player is not
+    /// a later queue entry. `songStarted` does not run, so `playing` stays on `finished`
+    /// until the next poll reports the real song. That is intended: there is no queue index
+    /// to adopt.
+    public func recoverPlayedTail(finished: Int, playedIndex: Int?, tracks newTracks: [DJTrack],
+                                  remaining: Duration) async {
+        // Same contract as `queueReordered`: a call already suspended in `cancelAndWait`
+        // still holds the old generation and must not write its order over this one.
+        reorderGeneration &+= 1
+        let generation = reorderGeneration
+        if introHandOut, boundaryInFlight == finished { pendingIntroReorder = nil }
+        // An index at or before `finished` is a song the listener already heard
+        // (a repeated id matched the earlier copy). Treat it as no adopt.
+        let forward = playedIndex.flatMap { $0 > finished ? $0 : nil }
+        let end = forward ?? (finished + 1)
+        if end > finished {
+            for k in finished..<end {
+                guard reorderGeneration == generation else { return }
+                // On air, or `naturalBoundary` has taken it and not yet marked it on air.
+                if reorderBlocked(at: k) { continue }
+                if let stale = breaks.removeValue(forKey: k) {
+                    writer.forgetPlannedBreaks([stale])
+                }
+                breakDayParts[k] = nil
+                preparedDayParts[k] = nil
+                await preparer.cancelAndWait(afterTrack: k)
+            }
+        }
+        guard reorderGeneration == generation else { return }
+        guard !newTracks.isEmpty else { return }
+        self.tracks = newTracks
+        if let forward, newTracks.indices.contains(forward) {
+            replan(from: forward, keepingThrough: forward - 1)
+            await songStarted(index: forward, remaining: remaining)
+        } else {
+            let from = min(finished + 1, newTracks.count)
+            guard from < newTracks.count else { return }
+            replan(from: from, keepingThrough: from - 1)
+        }
+    }
+
     /// Song `k` was cut (skip, queue change): its break is dropped, never played after a cut song.
     public func songCut(afterTrack k: Int) async {
         if stationIntroToAir != nil { stationIntroWasNotAired() }

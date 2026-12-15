@@ -206,6 +206,55 @@ public struct BackgroundQueueTail: Equatable, Sendable {
 
     /// A trim of the player queue finished (or found nothing to trim).
     public mutating func trimmed() { pending = nil }
+
+    /// An inserted tail is the old next song. It comes out only when the app's next
+    /// song is no longer that song. No inserted tail: nil, so the player is left alone.
+    public static func trimForNextSongChange(insertedSongID: String?, nextSongID: String?) -> TrimReason? {
+        guard let insertedSongID, insertedSongID != nextSongID else { return nil }
+        return .queueChanged
+    }
+
+    /// True only when `next`'s song is the one the player is actually on.
+    /// A shuffle that moved a different song into that index must not be adopted as if it were.
+    public static func songActuallyPlayed(nextSongID: String?, playedSongID: String?) -> Bool {
+        guard let nextSongID, let playedSongID else { return false }
+        return nextSongID == playedSongID
+    }
+
+    /// Shared by the adopt backstop and by Shuffle / queue replace. The listener is already
+    /// hearing the song the player is on, so none of these ask for that audio to be cut.
+    public enum TailRecovery: Equatable, Sendable {
+        /// The player is still on the song the tail was queued behind. Trim if the next song changed.
+        case trim
+        /// The player has moved onto a song that is still in the app queue. Adopt that index.
+        case adopt(index: Int)
+        /// The player has moved onto a song that is not in the app queue. Leave it playing.
+        /// `realNextIndex` is the next queue entry.
+        case offQueue(realNextIndex: Int)
+        /// `currentEntry` is nil. The player position is unknown, so the tail is left as it was.
+        case unknown
+    }
+
+    /// `playerEntryID` nil means the current entry is unknown: neither trim nor adopt.
+    public static func recover(playerEntryID: String?, headEntryID: String, queueSongIDs: [String?],
+                               playedSongID: String?, finishedIndex: Int) -> TailRecovery {
+        guard let playerEntryID else { return .unknown }
+        return recover(playerStillOnHead: playerEntryID == headEntryID, queueSongIDs: queueSongIDs,
+                       playedSongID: playedSongID, finishedIndex: finishedIndex)
+    }
+
+    public static func recover(playerStillOnHead: Bool, queueSongIDs: [String?], playedSongID: String?,
+                               finishedIndex: Int) -> TailRecovery {
+        if playerStillOnHead { return .trim }
+        // A playlist can repeat a song. The copy at or before `finished` already played.
+        // Only a later copy is the song the player just moved onto.
+        let start = finishedIndex + 1
+        if let playedSongID, start < queueSongIDs.count,
+           let index = queueSongIDs[start...].firstIndex(where: { $0 == playedSongID }) {
+            return .adopt(index: index)
+        }
+        return .offQueue(realNextIndex: finishedIndex + 1)
+    }
 }
 
 extension BackgroundQueueTail.KeepReason {
@@ -249,6 +298,16 @@ extension PlaybackLog {
 
     public static func queueTailAdopted(finished: Int, next: Int, woke: Bool) -> String {
         "queueTail adopted finished=\(finished) next=\(next) woke=\(woke)"
+    }
+
+    /// The player was already on the old tail. The index is the queue entry that song occupies.
+    public static func queueTailAdoptedPlayed(index: Int) -> String {
+        "queueTail adoptedPlayed index=\(index)"
+    }
+
+    /// The old tail song is no longer in the app queue. Indices only.
+    public static func queueTailOffQueue(finished: Int, realNext: Int) -> String {
+        "queueTail offQueue finished=\(finished) realNext=\(realNext)"
     }
 
     public static func queueTailHandedBack(finished: Int) -> String {

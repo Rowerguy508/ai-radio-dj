@@ -105,6 +105,10 @@ final class MusicKitService: ObservableObject {
     /// was reordered. The DJ session replans the prepared break for the new next song
     /// and does not cut the song that is playing.
     var onQueueReordered: (@MainActor ([DJTrack]) async -> Void)?
+    /// The inserted tail was already the current entry when Shuffle or a queue replace
+    /// changed what comes next. `playedIndex` is nil when that song is not in `tracks`.
+    /// The session drops the unheard break at `finished` and replans. Not a skip.
+    var onTailRecovered: (@MainActor (_ finished: Int, _ playedIndex: Int?, _ tracks: [DJTrack], _ duration: TimeInterval?) async -> Void)?
     /// #445 (-Atlas): the listener's Play resumed the queue (in-app, lock screen or Control Center).
     /// `StationQueuePlayer` routes it to `DJBreakSession.timeOfDayMayHaveChanged`, so a pause in the
     /// morning and a Play in the afternoon re-plan the DJ's breaks for the afternoon.
@@ -296,7 +300,9 @@ final class MusicKitService: ObservableObject {
         onQueueReplaced?()
         boundaries.userRequestedChange()
         queueIndex = 0
-        noteTransportQueueReplaced(startIndex: 0)
+        // The player is about to be replaced by `startTrack`. Adopting the old tail
+        // here would fight that load. Just clear a tail the player has already left.
+        noteTransportQueueReplaced(startIndex: 0, adoptMovedPlayer: false)
         currentTrack = queue.first
         // Snapshot goes to `.preparing` here; `.playing` only after MusicKit confirms.
         send(.queueStarted(tracks: queue.map(\.info), startIndex: 0, station: station))
@@ -556,16 +562,21 @@ final class MusicKitService: ObservableObject {
     }
 
     /// A replaced queue drops the old restore order. Shuffle, when on, reshuffles the new tail.
-    private func noteTransportQueueReplaced(startIndex: Int) {
+    /// `adoptMovedPlayer` is false only for a fresh `play()`, which replaces the player next.
+    @discardableResult
+    private func noteTransportQueueReplaced(startIndex: Int, adoptMovedPlayer: Bool = false) -> Bool {
         let head = queue.isEmpty ? 0 : min((queue.indices.contains(startIndex) ? startIndex : 0) + 1, queue.count)
         let upcoming = Array(queue.dropFirst(head))
         let ordered = queueTransport.noteQueueReplaced(upcoming: queueTransportEntries(upcoming),
                                                        seed: freshTransportSeed())
-        guard queueTransport.shuffleEnabled else { return }
-        queue = Array(queue.prefix(head)) + tracks(matching: ordered, in: upcoming)
+        if queueTransport.shuffleEnabled {
+            queue = Array(queue.prefix(head)) + tracks(matching: ordered, in: upcoming)
+        }
+        return trimInsertedTailIfNextSongChanged(adoptMovedPlayer: adoptMovedPlayer)
     }
 
-    /// Shuffle. The current entry stays. The tail is rewritten, then the DJ replans.
+    /// Shuffle. The current entry stays. The tail is rewritten, a stale inserted
+    /// song is removed, then the DJ replans from the order that will play.
     func toggleShuffle() async {
         let head = min(queueIndex + 1, queue.count)
         let upcoming = Array(queue.dropFirst(head))
@@ -573,9 +584,44 @@ final class MusicKitService: ObservableObject {
                                                    seed: freshTransportSeed())
         let tail = tracks(matching: ordered, in: upcoming)
         queue = Array(queue.prefix(head)) + tail
+        let adopted = trimInsertedTailIfNextSongChanged(adoptMovedPlayer: true)
         send(.shuffleSet(queueTransport.shuffleEnabled))
         send(.upcomingReordered(tail.map(\.info)))
-        await onQueueReordered?(djTracksInPlayOrder())
+        // Recovery already replanned from the song that is playing. A second
+        // reorder while the session still had the old index would prepare it again.
+        if !adopted {
+            await onQueueReordered?(djTracksInPlayOrder())
+        }
+    }
+
+    /// The MusicKit tail, when there is one, is the next song from before this reorder.
+    /// If the player is still on the song the tail was queued behind and the next song
+    /// changed, remove the tail. If the player has already moved onto that tail, adopt
+    /// the song that is playing instead of trimming (the tail is the current entry, so
+    /// a trim removes nothing). With no tail, the player is unchanged.
+    /// True when the moved-on path adopted and replanned.
+    @discardableResult
+    private func trimInsertedTailIfNextSongChanged(adoptMovedPlayer: Bool) -> Bool {
+        guard let pending = queueTail.pending else { return false }
+        // A nil current entry is unknown, not "moved on". Leave the tail for the next poll.
+        guard player.queue.currentEntry != nil else { return false }
+        let playerEntryID = player.queue.currentEntry?.id
+        let stillOnHead = playerEntryID == pending.headEntryID
+        if stillOnHead || !adoptMovedPlayer {
+            if !stillOnHead {
+                queueTail.clear()
+                return false
+            }
+            let nextIndex = queueIndex + 1
+            let nextID = queue.indices.contains(nextIndex) ? queue[nextIndex].song?.id.rawValue : nil
+            guard let reason = BackgroundQueueTail.trimForNextSongChange(
+                insertedSongID: pending.nextSongID, nextSongID: nextID) else { return false }
+            trimQueueTail(reason)
+            return false
+        }
+        let playedSongID = player.queue.currentEntry.flatMap(Self.songID(of:))
+        applyTailRecovery(finished: pending.afterIndex, playedSongID: playedSongID)
+        return true
     }
 
     /// Repeat. Off, then all, then one, then off.
@@ -1009,9 +1055,13 @@ final class MusicKitService: ObservableObject {
             // watch in the usual case; cancel anyway so a stale watch cannot poll this restore).
             cancelGapEndWatch()
             queue = oldQueue
-            noteTransportQueueReplaced(startIndex: next)
+            // The old queue is coming back and its next song loads below. The default
+            // leaves adoptMovedPlayer false, so a tail the player has already left is not adopted.
+            let adoptedMovedTail = noteTransportQueueReplaced(startIndex: next)
             send(.queueStarted(tracks: queue.map(\.info), startIndex: next, station: snapshot.station))
-            await onQueueReordered?(djTracksInPlayOrder())
+            if !adoptedMovedTail {
+                await onQueueReordered?(djTracksInPlayOrder())
+            }
             fellBackToOldQueue = true
         }
         #if AERODJ_P0_DIAG
@@ -1365,6 +1415,12 @@ final class MusicKitService: ObservableObject {
     /// MusicKit moved to the queued song on its own: song `next` is playing. The app's own
     /// change (the detector is told first), with no break, no skip and no natural-end boundary.
     private func adoptQueueTail(finished: Int, next: Int, woke: Bool) {
+        let nextSongID = queue.indices.contains(next) ? queue[next].song?.id.rawValue : nil
+        let playedSongID = player.queue.currentEntry.flatMap(Self.songID(of:))
+        guard BackgroundQueueTail.songActuallyPlayed(nextSongID: nextSongID, playedSongID: playedSongID) else {
+            applyTailRecovery(finished: finished, playedSongID: playedSongID)
+            return
+        }
         let armed = boundaryIsArmed(finished)
         boundaries.userRequestedChange()
         // #444 (-Fry): a second lock-screen Next that cuts this song in its first 2 s is a Next.
@@ -1380,6 +1436,51 @@ final class MusicKitService: ObservableObject {
         logPlayback(PlaybackLog.queueTailAdopted(finished: finished, next: next, woke: woke))
         onQueueTailAdopted?(finished, woke && armed)
         noteSongStarted(index: next, duration: queue[next].song?.duration)
+    }
+
+    /// One path for "the player has already left the song the tail was queued behind",
+    /// used by `adoptQueueTail` and by Shuffle / queue replace. `.unknown` returns
+    /// first and leaves the tail alone. Every other branch clears `pending`. Does not
+    /// call `songCut` or pause: the listener is already hearing this audio. Reloading
+    /// `queue[next]` is not used for the same reason.
+    private func applyTailRecovery(finished: Int, playedSongID: String?) {
+        // Reloading `queue[next]` is not used: that is a skip, and it would cut audio already playing.
+        let ids = queue.map { $0.song?.id.rawValue }
+        switch BackgroundQueueTail.recover(playerStillOnHead: false, queueSongIDs: ids,
+                                           playedSongID: playedSongID, finishedIndex: finished) {
+        case .unknown:
+            return
+        case .trim:
+            queueTail.clear()
+            boundaries.userRequestedChange()
+            return
+        case let .adopt(index):
+            queueTail.clear()
+            boundaries.userRequestedChange()
+            guard queue.indices.contains(index) else { return }
+            queueIndex = index
+            currentTrack = queue[index]
+            noteLoadedTarget(index)
+            finishedEntryID = nil
+            send(.naturalBoundary(nextIndex: index))
+            stateMachine.apply(.trackEnded)
+            stateMachine.apply(.noInterlude)
+            logPlayback(PlaybackLog.queueTailAdoptedPlayed(index: index))
+            let tracks = djTracksInPlayOrder()
+            let duration = queue[index].song?.duration
+            Task { @MainActor [weak self] in
+                await self?.onTailRecovered?(finished, index, tracks, duration)
+            }
+        case let .offQueue(realNext):
+            queueTail.clear()
+            boundaries.userRequestedChange()
+            finishedEntryID = nil
+            logPlayback(PlaybackLog.queueTailOffQueue(finished: finished, realNext: realNext))
+            let tracks = djTracksInPlayOrder()
+            Task { @MainActor [weak self] in
+                await self?.onTailRecovered?(finished, nil, tracks, nil)
+            }
+        }
     }
 
     /// MusicKit moved to the queued song while the app was awake, but that boundary has work armed
