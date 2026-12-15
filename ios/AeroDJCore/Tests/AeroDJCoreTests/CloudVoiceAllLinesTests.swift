@@ -334,6 +334,13 @@ final class CloudVoiceAllLinesTests: XCTestCase {
         let matrix = try repoFile("docs/PRIVACY_MATRIX.md")
         XCTAssertTrue(matrix.contains("a local headline can name the listener's city or area"))
         XCTAssertTrue(matrix.contains("`purgePersonalItems`"))
+        let support = try repoFile("docs/site/support.md")
+        XCTAssertFalse(support.contains("Nothing personal. Your calendar"), "support FAQ must qualify what leaves when cloud voice is on")
+        XCTAssertTrue(support.contains("ElevenLabs"))
+        XCTAssertTrue(support.contains("Tune → DJ"))
+        XCTAssertTrue(privacy.contains("at any time in Tune → DJ"))
+        XCTAssertTrue(privacy.contains("turn off cloud voice in Tune → DJ"))
+        XCTAssertFalse(privacy.contains("turn off cloud voice in Settings"))
     }
 
     /// The v2 sheet still names every category it sends, with the refined location claim.
