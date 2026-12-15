@@ -215,6 +215,8 @@ final class RailDLayoutTests: XCTestCase {
             lastMidY = element.frame.midY
         }
         XCTAssertLessThan(next.frame.midY, previous.frame.midY, "Next is not above Previous", file: file, line: line)
+        // The rail-D fixture is a seekable song, so Previous is .restartCurrent or .play.
+        assertPreviousLive(previous, file: file, line: line)
         XCTAssertLessThanOrEqual(title.frame.maxX, play.frame.minX + 1, "the title runs into the column",
                                  file: file, line: line)
         XCTAssertEqual(title.label, Self.fixtureTitle, file: file, line: line)
@@ -238,6 +240,16 @@ final class RailDLayoutTests: XCTestCase {
                                  "Shuffle sits in the status band: \(shuffle.frame) in \(box)",
                                  file: file, line: line)
         }
+    }
+
+    /// Previous is live on these fixtures (`.restartCurrent` or `.play`): the button
+    /// stays tappable and VoiceOver does not read it as unavailable.
+    @MainActor
+    private func assertPreviousLive(_ previous: XCUIElement, file: StaticString = #filePath,
+                                    line: UInt = #line) {
+        XCTAssertTrue(previous.isEnabled, "Previous is live but disabled", file: file, line: line)
+        XCTAssertNotEqual(previous.value as? String, "Unavailable",
+                          "Previous is live but reads Unavailable", file: file, line: line)
     }
 
     /// The name's exposed frame (`CaptureNameFrames`, status-column capture only) carries the full
@@ -359,7 +371,11 @@ final class RailDLayoutTests: XCTestCase {
         }
         for identifier in ["transport.shuffle", "transport.repeat", "transport.next",
                            "transport.playPause", "transport.previous"] {
-            let frame = app.buttons[identifier].frame
+            let button = app.buttons[identifier]
+            if identifier == "transport.previous" {
+                assertPreviousLive(button, file: file, line: line)
+            }
+            let frame = button.frame
             XCTAssertGreaterThanOrEqual(frame.minX, edge - 1, "\(identifier) \(frame) crosses the fold",
                                         file: file, line: line)
         }
