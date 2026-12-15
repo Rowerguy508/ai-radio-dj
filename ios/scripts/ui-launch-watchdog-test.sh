@@ -37,17 +37,29 @@ fail() {
 }
 
 tmp=$(mktemp -d)
-kill_ps_alive() {
-  local p
-  [[ -s $tmp/ps-alive.pid ]] || return 0
-  p=$(tr -dc '0-9' < "$tmp/ps-alive.pid")
-  [[ -n $p ]] || return 0
-  # Only if that pid is still the fake sleep 300, never a reused pid.
-  case $(ps -o args= -p "$p" 2>/dev/null) in
-    *'sleep 300'*) kill -KILL "$p" 2>/dev/null || true ;;
-  esac
+cat > "$tmp/force-sleep-cmd.sh" << EOF
+#!/usr/bin/env bash
+# Records its pid so the EXIT traps can kill it if the test dies mid-case,
+# then becomes sleep 300 (same pid, still the group leader).
+echo \$$ >> "$tmp/force-sleep.pids"
+exec sleep 300
+EOF
+chmod +x "$tmp/force-sleep-cmd.sh"
+kill_sleep_300() {
+  local f p
+  for f in "$tmp/ps-alive.pid" "$tmp/force-sleep.pids"; do
+    [[ -s $f ]] || continue
+    while read -r p; do
+      p=$(printf '%s' "$p" | tr -dc '0-9')
+      [[ -n $p ]] || continue
+      # Only if that pid is still the fake sleep 300, never a reused pid.
+      case $(ps -o args= -p "$p" 2>/dev/null) in
+        *'sleep 300'*) kill -KILL "$p" 2>/dev/null || true ;;
+      esac
+    done < "$f"
+  done
 }
-trap 'if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true; fi; kill_ps_alive; rm -rf "$tmp"' EXIT
+trap 'if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true; fi; kill_sleep_300; rm -rf "$tmp"' EXIT
 
 # Fast variables: production defaults stay 120 / 30 / 1 / 2 / 20 / 60 / 3.
 # Time comes from DUO_LAUNCH_FAKE_CLOCK, not date +%s. Each poll adds 1,
@@ -1686,7 +1698,7 @@ cleanup_leftovers() {
   if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then
     kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true
   fi
-  kill_ps_alive
+  kill_sleep_300
   rm -rf "$tmp"
 }
 trap cleanup_leftovers EXIT
@@ -2017,7 +2029,7 @@ fpid=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
-  "$WATCHDOG" --udid FAKE-UDID -- sleep 300 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/force-sleep-cmd.sh" 2>&1)
 fpid_code=$?
 set -e
 printf 'CASE force-pid-no-clock done %ss exit %s\n' "$((SECONDS - fpid_t0))" "$fpid_code" >&2
@@ -2052,6 +2064,9 @@ printf 'CASE ps-orphan-stdout done %ss exit %s\n' "$orph_elapsed" "$orph_code" >
 [[ $orph_code -ne 142 ]] \
   || fail "ps orphan held the command substitution open (${orph_elapsed}s exit $orph_code)"
 
+# Same backstop as force-pid-no-clock: the command is sleep 300 instead of
+# sleep 8, so a slow host cannot let it exit 0 on its own before the kill.
+# A reverted gate that honors FORCE_SIGNAL_PGID=bogus still fails here.
 printf 'CASE force-pgid-no-clock\n' >&2
 fpg_t0=$SECONDS
 set +e
@@ -2066,7 +2081,7 @@ fpg=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
-  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/force-sleep-cmd.sh" 2>&1)
 fpg_code=$?
 set -e
 printf 'CASE force-pgid-no-clock done %ss exit %s\n' "$((SECONDS - fpg_t0))" "$fpg_code" >&2
