@@ -653,14 +653,23 @@ unset DUO_LAUNCH_PS_STATE_BLOCK case_label
 # returns before fail-fast. The alarm is a hang guard, not a budget scaled
 # off healthy: after the ack fix healthy is ~1s, and this case's ps cap is
 # real time (job 149346441366: 7s, exit 124). healthy+40 then becomes exit
-# 142 on a 10x slower host. 120s covers that and still dies if the 30s
-# sleep is waited out as "alive". ps-slow and ps-state-block-real have no
-# such outer alarm.
+# 142 on a 10x slower host. The command below stays up until the
+# watchdog kills it, so a slow host cannot end it first. ps-slow and
+# ps-state-block-real have no such outer alarm.
+# The command must outlive fail-fast, so it does not end on a timer it
+# races. It used to sleep 30s and exit 0 on its own. On a slow hosted Mac
+# (every perl and ps_bounded fork is seconds) fail-fast landed after those
+# 30s, the parent saw a natural exit 0 before the monitor wrote the
+# failfast marker, and the case read exit 0, want 124 (iOS run
+# 49476905945, job 152311527007: 58s, exit 0). exec makes sleep the group
+# leader, so the watchdog's kill ends it. 300s is only a backstop: a
+# watchdog that never kills it still fails here (exit 0), but not at a
+# time a slow host can reach.
 cat > "$tmp/ps-alive-cmd.sh" << 'EOF'
 #!/usr/bin/env bash
 echo "Test Case '-[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement]' started."
 echo "    t =     0.19s     Launch com.aerodj.app"
-sleep 30
+exec sleep 300
 EOF
 chmod +x "$tmp/ps-alive-cmd.sh"
 echo 1 > "$tmp/state-psalive"
