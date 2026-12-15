@@ -80,6 +80,11 @@ public final class DJBreakSession {
     /// `onAir` is written later, after the purge await, so a reorder in that gap
     /// must treat the boundary as already taken.
     private var boundaryInFlight: Int?
+    /// True only during the station-intro hand-out, while `boundaryInFlight` is set
+    /// and before the intro is marked on air. A reorder in that window is held.
+    private var introHandOut = false
+    /// The latest queue asked for while `introHandOut` is set. Cleared when applied.
+    private var pendingIntroReorder: [DJTrack]?
     /// #318: the planned break handed out at `afterTrack` (its first cue). Template ids are
     /// recorded only once its lines have actually aired, then this is cleared with `onAir`.
     private var handedBreak: (afterTrack: Int, id: UUID)?
@@ -835,15 +840,20 @@ public final class DJBreakSession {
             if staged.talkOverCueID != nil || staged.talkOverStartSeconds != nil || nextMayChange {
                 reportBreakSkipped(afterTrack: StationIntro.afterTrack, .cancelled, planned: cadencePlanned)
             } else {
-                // Taken before the hand-out await. A reorder in that gap must not
-                // cancel this boundary and prepare a second break for it. Cleared
-                // on every exit of this branch; the later take path sets its own.
+                // The hand-out await sits before on-air. A reorder in that gap is
+                // held, then applied with k kept taken: the queue from k + 1 follows
+                // the new order, and k is not planned or prepared again. The
+                // station-edit await above stays outside this flag.
                 boundaryInFlight = k
-                defer { boundaryInFlight = nil }
+                introHandOut = true
                 await skipPlannedBreakForStationIntro(at: k, wasPlanned: cadencePlanned)
                 var aired = PreparedDJBreak(afterTrack: k, cues: staged.cues, clips: staged.clips,
                                             attributions: staged.attributions)
                 aired.talkOverCueID = nil
+                let pending = endIntroHandOut()
+                if let pending {
+                    applyHeldIntroReorder(pending, keepingThrough: k)
+                }
                 onAir = (k, [], false)
                 return aired
             }
@@ -1014,6 +1024,36 @@ public final class DJBreakSession {
         onAir?.afterTrack == playing || boundaryInFlight == playing
     }
 
+    /// While the intro hand-out flag is set, keep this queue and drop nothing.
+    /// The latest call replaces the one before it. Returns whether it was held.
+    private func holdIntroReorder(_ tracks: [DJTrack], playing: Int) -> Bool {
+        guard introHandOut, boundaryInFlight == playing else { return false }
+        pendingIntroReorder = tracks
+        return true
+    }
+
+    /// Clears the intro hand-out flag and returns the queue to apply, if any.
+    private func endIntroHandOut() -> [DJTrack]? {
+        introHandOut = false
+        boundaryInFlight = nil
+        let pending = pendingIntroReorder
+        pendingIntroReorder = nil
+        return pending
+    }
+
+    /// Applies a reorder that waited out the intro. Boundary `keepingThrough` already
+    /// aired, so it stays taken: the playing song is kept at `k` and the feed's
+    /// songs after it follow, even when that song sat at another index in the feed.
+    /// Only the breaks after `k` are replanned. This does not call `queueReordered`,
+    /// which would prepare `k` again.
+    private func applyHeldIntroReorder(_ tracks: [DJTrack], keepingThrough k: Int) {
+        guard let playing = self.playing, playing == k,
+              self.tracks.indices.contains(playing),
+              let aligned = aligned(tracks, playingID: self.tracks[playing].id, playedCount: k) else { return }
+        self.tracks = aligned
+        replan(from: k + 1, keepingThrough: k)
+    }
+
     /// `proposed` with the song now playing kept at `playedCount`, and the
     /// proposed songs that follow that song placed after it.
     private func aligned(_ proposed: [DJTrack], playingID: String, playedCount: Int) -> [DJTrack]? {
@@ -1024,6 +1064,9 @@ public final class DJBreakSession {
 
     private func runReorder(_ tracks: [DJTrack], generation: Int, suspend: Bool) async {
         guard reorderGeneration == generation else { return }
+        // Hold the feed as given, including one whose playing song is not at `playing`.
+        // `applyHeldIntroReorder` lines that song up, the same way `aligned` does here.
+        if let playing = self.playing, holdIntroReorder(tracks, playing: playing) { return }
         guard let playing = self.playing,
               self.tracks.indices.contains(playing),
               tracks.indices.contains(playing),
@@ -1036,6 +1079,7 @@ public final class DJBreakSession {
         if suspend { await testReorderBoundaryWon?() }
         guard reorderGeneration == generation else { return }
         guard let now = self.playing, self.tracks.indices.contains(now) else { return }
+        if holdIntroReorder(tracks, playing: now) { return }
         if reorderBlocked(at: now) { return }
         if now != playing {
             if !reorderBlocked(at: playing) {
@@ -1054,6 +1098,7 @@ public final class DJBreakSession {
         await preparer.cancelAndWait(afterTrack: playing)
         guard reorderGeneration == generation else { return }
         if self.playing != playing || reorderBlocked(at: playing) {
+            if let later = self.playing, holdIntroReorder(tracks, playing: later) { return }
             guard reorderGeneration == generation, let later = self.playing,
                   self.tracks.indices.contains(later), !reorderBlocked(at: later),
                   let realigned = aligned(tracks, playingID: self.tracks[later].id, playedCount: later) else { return }
