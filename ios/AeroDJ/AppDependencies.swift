@@ -44,6 +44,8 @@ struct AppDependencies {
     /// Sentinel's #410 n4 (-Fry): the one purge-all, for the Settings row
     /// (`PersonalDataReset`). The same purger Connections and the session use.
     let purger: NarrationPurger
+    /// The 18+ answer the Settings reset clears. The same Keychain item the cloud-voice gate reads.
+    let paidVoiceAge: PaidVoiceAgeStore
 
     /// Starts the Studio and the DJ session once per launch.
     func start() async {
@@ -96,12 +98,20 @@ struct AppDependencies {
             access: .buildDefault)
         // The 4 s closing cap applies only while talk-over is on: the same flag the coordinator
         // reads (the Settings toggle, else ON on a live station). P0 build 26, -Fry.
+        // #719: tester and owner builds pass the live 18+ store. Other builds pass nil.
+        // The flag wraps a statement, not an argument: Swift rejects #if inside a call.
+        #if AERODJ_TESTER_VOICE || AERODJ_OWNER_AB
+        let cloudVoiceAge: (any PaidVoiceAgeProviding)? = PaidVoiceAgeStore.live
+        #else
+        let cloudVoiceAge: (any PaidVoiceAgeProviding)? = nil
+        #endif
         let preparer = DJBreakPreparer(renderer: voice, userID: "listener", stationID: "default", cadence: DJCadence(),
                                        talkOverEnabled: {
                                            // #525: on AirPlay (remote flag on) breaks are prepared on the gap-break path.
                                            DJLongFormRouteState.shared.preparerTalkOverEnabled(talkoverFlag: DJTalkoverFlag.isEnabled())
                                        },
                                        cloudVoiceConsent: TesterCloudVoiceConsentHooks.preparerConsent,
+                                       age: cloudVoiceAge,
                                        bundledClips: bundledClips)
         // Tester and owner A/B builds (Echo's N2 on #395, #433): a decline drops prepared cloud breaks and cached cloud clips.
         TesterCloudVoiceConsentHooks.attach(preparer: preparer, renderer: voice)
@@ -194,7 +204,8 @@ struct AppDependencies {
             songRating: .live(ratings: ratings, station: station, studio: studio, music: MusicKitService.shared,
                               queue: stationQueue),
             localFacts: localFacts,
-            purger: purger)
+            purger: purger,
+            paidVoiceAge: PaidVoiceAgeStore.live)
     }
 
     /// #401: Echo's #200 plumbing (`FactRefresh`, `LocalAreaStore`) behind `LocalFactsWiring`.
@@ -282,7 +293,8 @@ struct AppDependencies {
             songRating: .live(ratings: ratings, station: station, studio: studio, music: MusicKitService.shared,
                               queue: nil),
             localFacts: nil,   // #401: no weather or news in the test station
-            purger: purger)
+            purger: purger,
+            paidVoiceAge: PaidVoiceAgeStore.live)
     }
     #endif
 

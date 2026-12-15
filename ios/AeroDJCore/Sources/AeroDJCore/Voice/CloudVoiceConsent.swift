@@ -157,22 +157,20 @@ public struct CloudVoiceConsentStore: @unchecked Sendable {
 }
 
 extension VoiceRenderer {
-    /// This renderer with its cloud scope read from `store` on every cue (`CloudVoiceConsentStore.scope`):
-    /// `.allLines` after copy v2 is accepted, `.noLines` for v1 only, undecided, declined or off.
-    /// The tester and owner A/B builds both build their live renderer this way (#433). -Fry
+    /// This renderer with its cloud scope read from `store` on every cue (`CloudVoiceConsentStore.scope`).
+    /// A nil age is a denial (`.noLines`). The tester and owner builds pass `PaidVoiceAgeStore.live`
+    /// instead (#719). -Fry
     public func gated(by store: CloudVoiceConsentStore) -> VoiceRenderer {
         gated(by: store, age: nil)
     }
 
-    /// Same as `gated(by:)`, with an optional 18+ answer in front of the consent scope.
-    /// `nil` (the default, and what `gated(by:)` passes) is no age gate: the scope is exactly
-    /// `store.scope`, as on 9a1e0242. Do not pass `NoPaidVoiceAgeAnswer` as a stand-in for
-    /// "unwired"; that would treat the missing step as unanswered and drop the cloud voice.
-    /// When a store is passed and it has no yes, the scope is `.noLines`.
+    /// Consent scope after the 18+ answer. A nil age, or any answer that is not a stored yes,
+    /// is `.noLines`. A stored yes leaves the scope at `store.scope` (`.allLines` only after the
+    /// current copy is accepted). -Fry
     public func gated(by store: CloudVoiceConsentStore, age: (any PaidVoiceAgeProviding)?) -> VoiceRenderer {
         VoiceRenderer(routes: routes, budget: budget, cache: cache, revocations: revocations,
                       cloudScope: {
-                          if let age, !PaidVoiceAgeGate.allowsCloudVoice(age) { return .noLines }
+                          guard let age, PaidVoiceAgeGate.allowsCloudVoice(age) else { return .noLines }
                           return store.scope
                       })
     }

@@ -41,9 +41,10 @@ final class CloudVoiceConsentV3Tests: XCTestCase {
         let renderer = VoiceRenderer(routes: [VoiceRoute(providerID: "cloud", provider: cloud, voice: djVoice, leavesDevice: true),
                                               VoiceRoute(providerID: "device", provider: DJFakeVoice(), voice: djVoice)],
                                      budget: VoiceBudget(dailyCapMicrodollars: 0), cache: InMemoryAudioCache(),
-                                     revocations: NarrationRevocations()).gated(by: store)
+                                     revocations: NarrationRevocations()).gated(by: store, age: FixedAge(.adult))
         let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s",
-                                       cloudVoiceConsent: { @Sendable in store.isGranted })
+                                       cloudVoiceConsent: { @Sendable in store.isGranted },
+                                       age: FixedAge(.adult))
         return Rig(defaults: d, suite: suite, store: store, cloud: cloud, renderer: renderer, preparer: preparer)
     }
 

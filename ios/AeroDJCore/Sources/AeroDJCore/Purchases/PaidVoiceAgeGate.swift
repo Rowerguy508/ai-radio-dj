@@ -138,36 +138,22 @@ public struct PaidVoiceAgeStore: PaidVoiceAgeProviding {
 extension ProVoiceAccess {
     /// This gate with the age check in front of it: unless `age` answers `.adult` at the moment
     /// of the lookup, the decision is `.denied(.ageNotConfirmed)` and the inner gate (consent,
-    /// then Pro) is not even asked. `PaidVoice.publicComposition` applies it to the access it
-    /// returns, so the per-cue check, the take re-check and bundled clips all see the age.
+    /// then Pro) is not even asked. The owner trial is included: a missing yes denies it too.
+    /// `PaidVoice.publicComposition` applies it to the access it returns, so the per-cue check,
+    /// the take re-check and bundled clips all see the age.
     public func requiringAdult(_ age: any PaidVoiceAgeProviding) -> ProVoiceAccess {
         let inner = self
         return ProVoiceAccess(deciding: {
             if age.paidVoiceAgeAnswer().isAdultConfirmed { return await inner.decision() }
-            // No yes: the owner A/B trial still runs (it is not age-gated). Any other access
-            // is denied here, and the inner gate (consent, then Pro) is not asked.
-            #if AERODJ_OWNER_AB
-            let current = await inner.decision()
-            if case .ownerTrial = current { return current }
-            #endif
             return .denied(.ageNotConfirmed)
         })
     }
 }
 
-/// Build rule for the 18+ check (#267, confirmed by #281): the owner A/B trial is not
-/// age-gated, the same as it skips the consent sheet. Every other build, including a real
-/// Pro + consent grant inside an owner A/B build, still requires an explicit yes.
+/// The 18+ check (#267, #719). Every cloud-voice path, including the owner trial, requires a
+/// stored yes. A nil provider is not a yes.
 public enum PaidVoiceAgeGate {
-    public static var isRequiredInThisBuild: Bool {
-        #if AERODJ_OWNER_AB
-        false
-        #else
-        true
-        #endif
-    }
-
     public static func allowsCloudVoice(_ age: any PaidVoiceAgeProviding) -> Bool {
-        !isRequiredInThisBuild || age.paidVoiceAgeAnswer().isAdultConfirmed
+        age.paidVoiceAgeAnswer().isAdultConfirmed
     }
 }
