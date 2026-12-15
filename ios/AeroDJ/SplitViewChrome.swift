@@ -238,6 +238,45 @@ struct SplitMinimumTarget: ViewModifier {
     }
 }
 
+/// 44 pt layout, hit area and XCUI frame around the same glyph. Off is the control
+/// unchanged, so every iPhone snapshot stays byte-identical. Used on the open Duo's
+/// compact Stations toolbar, where `SplitMinimumTarget` is off because insets are nil.
+///
+/// Apply to the Label (or Image) inside the Button *and* to the Button. Hosted #551
+/// showed that a min-frame on only one of them still left XCUI at 36 pt: the Label
+/// stayed 36 inside a toolbar item, and a Button-only frame was ignored because XCUI
+/// reports the Label. `.plain` (see `OpenDuoToolbarButtonStyle`) stops UIKit from
+/// replacing the view with a 36 pt `UIBarButtonItem`.
+struct OpenDuoToolbarTarget: ViewModifier {
+    var enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        } else {
+            content
+        }
+    }
+}
+
+/// Open Duo only. Off leaves the system toolbar button style, so iPhone snapshots
+/// stay byte-identical.
+struct OpenDuoToolbarButtonStyle: ViewModifier {
+    var enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.buttonStyle(.plain)
+        } else {
+            content
+        }
+    }
+}
+
 /// Moves a trailing column to the leading edge. Text inside the columns stays left to right.
 struct SplitLeadingBar: ViewModifier {
     var enabled: Bool
