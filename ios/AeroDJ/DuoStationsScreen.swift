@@ -970,7 +970,9 @@ struct DuoStationsRail: View {
             }
             DuoRailIconButton(systemImage: "list.bullet", label: DuoVerticalRail.queueLabel(nowPlaying.upNext),
                               hint: "Opens the queue",
-                              identifier: "queue.affordance", action: { onOpenWorkspace(.queue) })
+                              identifier: "queue.affordance",
+                              value: DuoVerticalRail.queueValue(nowPlaying.upNext),
+                              action: { onOpenWorkspace(.queue) })
                 .disabled(!canOpenPlayer)
             DuoSleepTimerButton(pause: actions?.pause ?? {}, isShown: isShown)
             if slots.contains(.scrubber), let scrubber {
