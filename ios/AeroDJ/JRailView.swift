@@ -50,6 +50,9 @@ struct JRailChrome: View {
                     }
                     .accessibilityLabel("Next track")
                     .accessibilityIdentifier("transport.next")
+                    .accessibilityShowsLargeContentViewer {
+                        Label("Next track", systemImage: "forward.fill")
+                    }
                 }
                 columnButton(placement.column.play, priority: 3) {
                     JRailPlayPause(transport: transport, startTimedOut: startTimedOut,
@@ -95,6 +98,10 @@ struct JRailChrome: View {
             .accessibilityLabel(label)
             .accessibilityValue(JRailLayout.Control.unavailableValue)
             .accessibilityIdentifier(identifier)
+            // Icon-only: show the label in the Large Content Viewer at large text sizes.
+            .accessibilityShowsLargeContentViewer {
+                Label(label, systemImage: systemImage)
+            }
         }
     }
 
@@ -173,6 +180,27 @@ private struct JRailPlayPause: View {
         .buttonStyle(.plain)
         .accessibilityLabel(face.accessibilityLabel)
         .accessibilityIdentifier("transport.playPause")
+        .modifier(JRailPlayPauseFaceAccessibility(face: face))
+    }
+}
+
+/// "Starting playback" (the spinner face) does nothing on tap, so VoiceOver reads it as
+/// static text, not a button. The other faces keep the button trait and show their label
+/// and glyph in the Large Content Viewer. Traits only; nothing visual changes. -Nova
+private struct JRailPlayPauseFaceAccessibility: ViewModifier {
+    let face: TransportButtonFace
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if face.isActionable {
+            content.accessibilityShowsLargeContentViewer {
+                Label(face.accessibilityLabel, systemImage: face.systemImage ?? "play.fill")
+            }
+        } else {
+            content
+                .accessibilityRemoveTraits(.isButton)
+                .accessibilityAddTraits(.isStaticText)
+        }
     }
 }
 

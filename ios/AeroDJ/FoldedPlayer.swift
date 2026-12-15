@@ -615,6 +615,8 @@ struct FoldedPlayer: View {
                 .frame(width: CGFloat(fold.minX), height: size.height, alignment: .topLeading)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("folded.trackColumn")
+                // The left page (station header, art, heart) is read before the right page.
+                .accessibilitySortPriority(JRailReadingOrder.bookLeftPage)
                 Color.clear
                     .frame(width: CGFloat(fold.width), height: size.height)
                     .accessibilityHidden(true)
@@ -637,13 +639,20 @@ struct FoldedPlayer: View {
                 .frame(width: max(0, size.width - CGFloat(fold.maxX)), alignment: .topLeading)
             }
             jRailStatus(at: placement.status)
+                .accessibilitySortPriority(JRailReadingOrder.bookStatus)
             // With a song the heart sits beside the art on the leading page (`spreadArtColumn`), as on
             // the closed J. Without one there is no art, so the dimmed heart keeps its row (-Nova).
             if heroTrack == nil {
                 jRailHeart(at: placement.heart)
+                    .accessibilitySortPriority(JRailReadingOrder.bookHeart)
             }
             jRailMore(at: placement.more)
+                .accessibilitySortPriority(JRailReadingOrder.bookMore)
         }
+        // The right page is not wrapped in a container: it holds the collapse control inside the
+        // HStack beside the left page, and JRailChrome spans both pages. Instead the left page
+        // (priority 2) outranks the right page's status row, heart and more (priority 1), and
+        // those outrank the collapse control and the J (default 0).
         .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 
@@ -1552,6 +1561,7 @@ extension FoldedPlayer {
                 .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
                 .padding(.top, 8)
                 .padding(.trailing, CGFloat(JRailLayout.columnWidth + 8))
+                .accessibilitySortPriority(JRailReadingOrder.header)
             if isTestStation && !captureHidesTestStationTag && hasTrack {
                 FoldedTestStationTag()
                     .padding(.leading, CGFloat(FoldedOuterLayout.contentInset))
@@ -1573,13 +1583,18 @@ extension FoldedPlayer {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("\(track.title), \(track.artistName)")
                     .accessibilityIdentifier("jrail.nowPlaying")
+                    .accessibilitySortPriority(JRailReadingOrder.art)
                     .position(x: CGFloat(artBox.midX), y: CGFloat(artBox.midY))
             } else if !hasTrack {
                 jRailPlaceholder(placement)
+                    .accessibilitySortPriority(JRailReadingOrder.art)
             }
             jRailStatus(at: placement.status)
+                .accessibilitySortPriority(JRailReadingOrder.status)
             jRailHeart(at: placement.heart)
+                .accessibilitySortPriority(JRailReadingOrder.heart)
             jRailMore(at: placement.more)
+                .accessibilitySortPriority(JRailReadingOrder.more)
             if continuityProbe {
                 jRailContinuityScroller(over: artBox.width > 1 ? artBox : placement.title)
             }
@@ -1763,6 +1778,10 @@ extension FoldedPlayer {
                 .accessibilityLabel("Favorite")
                 .accessibilityValue(JRailLayout.Control.unavailableValue)
                 .accessibilityIdentifier("jrail.heart")
+                // Icon-only: show the label in the Large Content Viewer at large text sizes.
+                .accessibilityShowsLargeContentViewer {
+                    Label("Favorite", systemImage: "heart")
+                }
             }
         }
     }
@@ -3348,6 +3367,10 @@ private struct FoldedMoreMenu: View {
                 }
                 .contentShape(Circle())
                 .modifier(FoldedMoreButtonIdentifier(enabled: identifierOnLabel))
+                // Icon-only: show the label in the Large Content Viewer at large text sizes.
+                .accessibilityShowsLargeContentViewer {
+                    Label(moreLabel, systemImage: "ellipsis")
+                }
         }
         .confirmationDialog(SongRatingPresentation.clearStationTitle, isPresented: $confirmingClearStation,
                             titleVisibility: .visible) {
@@ -3749,4 +3772,23 @@ extension EnvironmentValues {
         get { self[TrailingSystemInsetKey.self] }
         set { self[TrailingSystemInsetKey.self] = newValue }
     }
+}
+
+/// VoiceOver reading order of the J-rail screens. Higher is read first; anything without a
+/// priority keeps the default (0). The J column keeps its own order inside `jrail.container`
+/// (Shuffle 6, Repeat 5, Next 4, Play/Pause 3, Previous 2). Sort priorities only; no layout
+/// changes. -Nova
+enum JRailReadingOrder {
+    // Closed J: header, art, status row, heart, more, then the J.
+    static let header: Double = 5
+    static let art: Double = 4
+    static let status: Double = 3
+    static let heart: Double = 2
+    static let more: Double = 1
+    // Open book: the left page first; then, on the right page, the status row, heart and
+    // more; then the collapse control and the J (default 0).
+    static let bookLeftPage: Double = 2
+    static let bookStatus: Double = 1
+    static let bookHeart: Double = 1
+    static let bookMore: Double = 1
 }
