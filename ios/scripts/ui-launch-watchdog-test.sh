@@ -37,7 +37,17 @@ fail() {
 }
 
 tmp=$(mktemp -d)
-trap 'if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true; fi; rm -rf "$tmp"' EXIT
+kill_ps_alive() {
+  local p
+  [[ -s $tmp/ps-alive.pid ]] || return 0
+  p=$(tr -dc '0-9' < "$tmp/ps-alive.pid")
+  [[ -n $p ]] || return 0
+  # Only if that pid is still the fake sleep 300, never a reused pid.
+  case $(ps -o args= -p "$p" 2>/dev/null) in
+    *'sleep 300'*) kill -KILL "$p" 2>/dev/null || true ;;
+  esac
+}
+trap 'if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true; fi; kill_ps_alive; rm -rf "$tmp"' EXIT
 
 # Fast variables: production defaults stay 120 / 30 / 1 / 2 / 20 / 60 / 3.
 # Time comes from DUO_LAUNCH_FAKE_CLOCK, not date +%s. Each poll adds 1,
@@ -663,12 +673,15 @@ unset DUO_LAUNCH_PS_STATE_BLOCK case_label
 # failfast marker, and the case read exit 0, want 124 (iOS run
 # 49476905945, job 152311527007: 58s, exit 0). exec makes sleep the group
 # leader, so the watchdog's kill ends it. 300s is only a backstop: a
-# watchdog that never kills it still fails here (exit 0), but not at a
-# time a slow host can reach.
-cat > "$tmp/ps-alive-cmd.sh" << 'EOF'
+# watchdog that never kills it still fails here (want 124, not a pass),
+# but not at a time a slow host can reach. These cases have no outer
+# alarm any more (#788 removed the 120s alarm), so that failure is the
+# sleep's own exit 0 after 300s, or the step's 20-minute cap.
+cat > "$tmp/ps-alive-cmd.sh" << EOF
 #!/usr/bin/env bash
 echo "Test Case '-[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement]' started."
 echo "    t =     0.19s     Launch com.aerodj.app"
+echo \$$ > "$tmp/ps-alive.pid"
 exec sleep 300
 EOF
 chmod +x "$tmp/ps-alive-cmd.sh"
@@ -1673,6 +1686,7 @@ cleanup_leftovers() {
   if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then
     kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true
   fi
+  kill_ps_alive
   rm -rf "$tmp"
 }
 trap cleanup_leftovers EXIT
@@ -1979,6 +1993,16 @@ set -e
 skip_count() {
   printf '%s\n' "$1" | grep -c -F "$2" || true
 }
+# The command must outlive a late kill, so it does not end on a timer it
+# races. It used to be sleep 8. The copier dies at 1s and the watchdog then
+# TERMs the real sleep, which exits 143. On a slow hosted Mac the kill can
+# land after 8s: sleep 8 has already exited 0 on its own, the lost log turns
+# that into exit 1, and the case read "exited 1" (iOS run 49514254255, Duo
+# job 152438686492: 34s, exit 1; the same case was 4s, exit 143 on run
+# 49510597789, job 152424088772). 300s is only a backstop: a watchdog that
+# never kills it (a reverted gate honors FORCE_SIGNAL_PID=bogus and signals
+# nothing) still fails here with exit 1, but not at a time a slow host can
+# reach before the kill.
 printf 'CASE force-pid-no-clock\n' >&2
 fpid_t0=$SECONDS
 set +e
@@ -1993,7 +2017,7 @@ fpid=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   DUO_LAUNCH_SIMCTL_BOUND_SECONDS=60 \
   DUO_LAUNCH_KILL_WAIT_SECONDS=0 \
   DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
-  "$WATCHDOG" --udid FAKE-UDID -- sleep 8 2>&1)
+  "$WATCHDOG" --udid FAKE-UDID -- sleep 300 2>&1)
 fpid_code=$?
 set -e
 printf 'CASE force-pid-no-clock done %ss exit %s\n' "$((SECONDS - fpid_t0))" "$fpid_code" >&2
