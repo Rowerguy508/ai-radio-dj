@@ -82,6 +82,8 @@ public struct PlaybackEngine: Sendable {
                 snapshot = PlaybackSnapshot(station: station, error: snapshot.error,
                                             shuffleEnabled: snapshot.shuffleEnabled,
                                             repeatMode: snapshot.repeatMode)
+                // #804 (-Fry): an empty start is not a finished queue.
+                snapshot.queueFinished = false
                 return snapshot
             }
             self.tracks = tracks
@@ -89,6 +91,8 @@ public struct PlaybackEngine: Sendable {
             index = min(max(startIndex, 0), tracks.count - 1)
             snapshot.station = station
             snapshot.startTimedOut = false
+            // #804 (-Fry): a new queue, whatever came before it.
+            snapshot.queueFinished = false
             // Preparing until MusicKit confirms playback; do not claim .playing early.
             publishPosition(transport: .preparing)
 
@@ -119,6 +123,8 @@ public struct PlaybackEngine: Sendable {
             snapshot.upNext = []
             snapshot.transport = .stopped
             snapshot.hold = nil
+            // #804 (-Fry): the queue ran to its end. Only a new `.queueStarted` clears this.
+            snapshot.queueFinished = true
 
         case .userPaused:
             holdTransport(.user)
@@ -179,6 +185,10 @@ public struct PlaybackEngine: Sendable {
             guard tracks.indices.contains(index), !added.isEmpty else { break }
             tracks += added
             snapshot.upNext = Array(tracks[(index + 1)...])
+            // #804 (-Fry): songs were added behind the queue, so it is not finished. After
+            // `.queueFinished` nothing is queued and the guard above ignores the extend,
+            // so `queueFinished` stays true there.
+            snapshot.queueFinished = false
 
         case let .shuffleSet(enabled):
             snapshot.shuffleEnabled = enabled
