@@ -50,6 +50,9 @@ struct JRailChrome: View {
                     }
                     .accessibilityLabel("Next track")
                     .accessibilityIdentifier("transport.next")
+                    .accessibilityShowsLargeContentViewer {
+                        Label("Next track", systemImage: "forward.fill")
+                    }
                 }
                 columnButton(placement.column.play, priority: 3) {
                     JRailPlayPause(transport: transport, startTimedOut: startTimedOut,
@@ -95,6 +98,10 @@ struct JRailChrome: View {
             .accessibilityLabel(label)
             .accessibilityValue(JRailLayout.Control.unavailableValue)
             .accessibilityIdentifier(identifier)
+            // Icon-only: show the label in the Large Content Viewer at large text sizes.
+            .accessibilityShowsLargeContentViewer {
+                Label(label, systemImage: systemImage)
+            }
         }
     }
 
@@ -173,6 +180,28 @@ private struct JRailPlayPause: View {
         .buttonStyle(.plain)
         .accessibilityLabel(face.accessibilityLabel)
         .accessibilityIdentifier("transport.playPause")
+        .modifier(JRailPlayPauseFaceAccessibility(face: face))
+    }
+}
+
+/// "Starting playback" (the spinner face) does nothing on tap, so VoiceOver reads it as
+/// static text, not a button. The other faces keep the button trait. Every face shows its
+/// label and glyph in the Large Content Viewer. The modifiers are applied unconditionally
+/// (no if/else branch) so the button keeps one structural identity when the face changes;
+/// a branch here rebuilt the button on the spinner-to-Pause flip. Traits only; nothing
+/// visual changes. -Nova
+private struct JRailPlayPauseFaceAccessibility: ViewModifier {
+    let face: TransportButtonFace
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityShowsLargeContentViewer {
+                // Neutral glyph for "Starting playback" so the viewer doesn't suggest a tap.
+                Label(face.accessibilityLabel,
+                      systemImage: face.isActionable ? (face.systemImage ?? "play.fill") : "hourglass")
+            }
+            .accessibilityRemoveTraits(face.isActionable ? [] : .isButton)
+            .accessibilityAddTraits(face.isActionable ? [] : .isStaticText)
     }
 }
 

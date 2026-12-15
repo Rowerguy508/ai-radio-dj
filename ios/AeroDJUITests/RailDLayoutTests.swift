@@ -238,6 +238,21 @@ final class RailDLayoutTests: XCTestCase {
                                  "Shuffle sits in the status band: \(shuffle.frame) in \(box)",
                                  file: file, line: line)
         }
+        // Accessibility pass on the J-rail (stacked on #784). New assertions only; nothing
+        // above changes. Shuffle and Repeat are gated here: VoiceOver reads the value
+        // "Unavailable" and the control is not enabled. Previous is left out on purpose:
+        // #796 makes it live, so its enabled state belongs to #796's tests. -Nova
+        for (name, element) in [("shuffle", shuffle), ("repeat", repeating)] {
+            XCTAssertEqual(element.value as? String, "Unavailable",
+                           "\(name) value \(String(describing: element.value)) is not Unavailable",
+                           file: file, line: line)
+            XCTAssertFalse(element.isEnabled, "\(name) is enabled although it is gated", file: file, line: line)
+        }
+        XCTAssertEqual(next.label, "Next track", file: file, line: line)
+        XCTAssertEqual(previous.label, "Previous track", file: file, line: line)
+        // Play/Pause reads its face: Pause, Play, Stop, or Starting playback.
+        XCTAssertTrue(["Pause", "Play", "Stop", "Starting playback"].contains(play.label),
+                      "Play/Pause label \(play.label) is not a transport face", file: file, line: line)
     }
 
     /// The name's exposed frame (`CaptureNameFrames`, status-column capture only) carries the full
