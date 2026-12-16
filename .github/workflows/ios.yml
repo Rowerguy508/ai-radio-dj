@@ -182,6 +182,8 @@ jobs:
       # job, whatever the path-filter outputs (#736 `app`, `ios`, `core`). -Atlas
       - name: full_run overrides every path-filter skip (job table check)
         run: bash ios/scripts/ios-full-run-test.sh
+      - name: Mini preamble and clean-start scripts (fake Xcode tools, fake simctl)
+        run: bash ios/scripts/ci-mini-preamble-test.sh
 
   core-tests:
     name: AeroDJCore tests
@@ -194,6 +196,13 @@ jobs:
         with:
           # Self-hosted Mac persists between jobs: do not leave the job token in .git/config (#517 N1, -Sentinel).
           persist-credentials: false
+      - name: Runner preamble (runner, head SHA, Xcode, runtime; clean start on self-hosted)
+        # First step after checkout. Prints MINI-PREAMBLE on every runner; on self-hosted only it
+        # also makes a fresh per-job TMPDIR and DerivedData. See the script. -Fry
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ios/scripts/ci-mini-preamble.sh core-tests
       - name: Self-hosted prep fails closed under 8 GiB
         run: ios/scripts/ci-selfhosted-prep-test.sh
       - name: Self-hosted disk check
@@ -249,6 +258,10 @@ jobs:
         run: ios/scripts/check-release-disables-paid-voice.sh
       - name: GDELT news only in the tester-voice Release build
         run: ios/scripts/check-release-excludes-gdelt.sh
+      - name: Self-hosted clean-start cleanup (remove this job's fresh TMPDIR and DerivedData)
+        if: always() && runner.environment == 'self-hosted'
+        timeout-minutes: 3
+        run: ios/scripts/ci-mini-clean-finish.sh
 
   # Linux SwiftPM discovery. swift test here is the official Swift 6.2 image.
   # It does not replace the macOS AeroDJCore job or the iOS simulator gates.
@@ -445,6 +458,13 @@ jobs:
         with:
           # Self-hosted Mac persists between jobs: do not leave the job token in .git/config (#517 N1, -Sentinel).
           persist-credentials: false
+      - name: Runner preamble (runner, head SHA, Xcode, runtime; clean start on self-hosted)
+        # First step after checkout. Prints MINI-PREAMBLE on every runner; on self-hosted only it
+        # also makes a fresh per-job TMPDIR and DerivedData. See the script. -Fry
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ios/scripts/ci-mini-preamble.sh device-build
       - name: Self-hosted disk check
         if: runner.environment == 'self-hosted'
         timeout-minutes: 3
@@ -604,6 +624,10 @@ jobs:
           CONTROL="$(find "$DERIVED_DATA/SourcePackages" -path '*ios-arm64/*' -name 'libptts_ffi.a' -print -quit)"
           test -n "$CONTROL" || { echo "::error::pinned libptts_ffi.a (ios-arm64) not found for the positive control"; exit 1; }
           ios/scripts/check-no-private-amx.sh "$DERIVED_DATA/Build/Products/Release-iphoneos/AeroDJ.app" "$CONTROL"
+      - name: Self-hosted clean-start cleanup (remove this job's fresh TMPDIR and DerivedData)
+        if: always() && runner.environment == 'self-hosted'
+        timeout-minutes: 3
+        run: ios/scripts/ci-mini-clean-finish.sh
 
   release-archive:
     # Release-only compile errors (TestFlight build 49, #536: a non-exhaustive switch that only
@@ -715,6 +739,13 @@ jobs:
         with:
           # Self-hosted Mac persists between jobs: do not leave the job token in .git/config (#517 N1, -Sentinel).
           persist-credentials: false
+      - name: Runner preamble (runner, head SHA, Xcode, runtime; clean start on self-hosted)
+        # First step after checkout. Prints MINI-PREAMBLE on every runner; on self-hosted only it
+        # also makes a fresh per-job TMPDIR and DerivedData. See the script. -Fry
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ios/scripts/ci-mini-preamble.sh runtime-mode
       - name: Check Xcode 26.6 and Swift 6.3
         if: runner.environment == 'self-hosted'
         run: |
@@ -861,6 +892,14 @@ jobs:
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
           echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+      - name: Fresh simulator (self-hosted clean start)
+        # Erases the picked simulator, then boots it again. Hosted is unchanged. -Fry
+        if: runner.environment == 'self-hosted'
+        timeout-minutes: 5
+        run: |
+          ios/scripts/ci-mini-fresh-sims.sh "$SIM_UDID"
+          xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
       - name: Verify the launch argument changes runtime dependencies
         timeout-minutes: ${{ runner.environment == 'self-hosted' && 25 || 360 }}
         run: |
@@ -887,6 +926,10 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         timeout-minutes: 3
         run: ios/scripts/ci-selfhosted-cleanup.sh
+      - name: Self-hosted clean-start cleanup (remove this job's fresh TMPDIR and DerivedData)
+        if: always() && runner.environment == 'self-hosted'
+        timeout-minutes: 3
+        run: ios/scripts/ci-mini-clean-finish.sh
 
   studio-screenshots:
     name: Studio UI tests and screenshots (closed + open)
@@ -905,6 +948,13 @@ jobs:
         with:
           # Self-hosted Mac persists between jobs: do not leave the job token in .git/config (#517 N1, -Sentinel).
           persist-credentials: false
+      - name: Runner preamble (runner, head SHA, Xcode, runtime; clean start on self-hosted)
+        # First step after checkout. Prints MINI-PREAMBLE on every runner; on self-hosted only it
+        # also makes a fresh per-job TMPDIR and DerivedData. See the script. -Fry
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ios/scripts/ci-mini-preamble.sh studio-screenshots
       - name: Check Xcode 26.6 and Swift 6.3
         if: runner.environment == 'self-hosted'
         run: |
@@ -1060,6 +1110,11 @@ jobs:
           echo "PHONE_UDID=$PHONE" >> "$GITHUB_ENV"
           echo "PAD_UDID=$PAD" >> "$GITHUB_ENV"
           xcrun simctl list devices available | grep -E "$PHONE|$PAD"
+      - name: Fresh simulators (self-hosted clean start)
+        # Erases the picked iPhone and iPad before anything boots them. Hosted is unchanged. -Fry
+        if: runner.environment == 'self-hosted'
+        timeout-minutes: 5
+        run: ios/scripts/ci-mini-fresh-sims.sh "$PHONE_UDID" "$PAD_UDID"
       - name: Build for testing
         run: |
           xcodebuild build-for-testing \
@@ -1313,6 +1368,10 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         timeout-minutes: 3
         run: ios/scripts/ci-selfhosted-cleanup.sh
+      - name: Self-hosted clean-start cleanup (remove this job's fresh TMPDIR and DerivedData)
+        if: always() && runner.environment == 'self-hosted'
+        timeout-minutes: 3
+        run: ios/scripts/ci-mini-clean-finish.sh
 
   # Hosted Duo UI, separate from the Studio UI job above. Fry owns ios.yml; Orion
   # assigned this job. runs-on is the literal GitHub-hosted label xcode-27 (image
