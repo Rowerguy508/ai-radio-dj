@@ -13,7 +13,7 @@ final class QueueLabelTests: XCTestCase {
 
     /// Same capture launch as StudioScreenTests (playing scenario).
     @MainActor
-    private func launchPlaying(largeText: Bool = false,
+    private func launchPlaying(largeText: Bool = false, segment: String? = nil,
                                orientation: UIDeviceOrientation = .portrait) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-AeroDJTestStation", "YES", "-AeroDJStudioCapture", "YES",
@@ -21,6 +21,7 @@ final class QueueLabelTests: XCTestCase {
         if largeText {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"]
         }
+        if let segment { app.launchArguments += ["-AeroDJStudioCaptureSegment", segment] }
         XCUIDevice.shared.orientation = orientation
         app.launchUntilAccessible(readyIdentifiers: ["layout.compact", "layout.studio", "layout.studioStacked", "capture.failed"], in: self)
         return app
@@ -62,7 +63,10 @@ final class QueueLabelTests: XCTestCase {
     func testStackedStudioUpNextCardLabelAndValue() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad,
                           "The stacked Studio is the open layout at accessibility text sizes")
-        let app = launchPlaying(largeText: true)
+        // The workspace segment defaults to Queue (`PlayingScreen` @SceneStorage default), and
+        // the Studio hides the Up next card while Zone B shows the queue (`showsUpNext:
+        // segment != .queue`, PlayingScreen.swift:405). Open on Tune so the card is drawn. -Nova
+        let app = launchPlaying(largeText: true, segment: "tune")
         XCTAssertTrue(app.descendants(matching: .any)["layout.studioStacked"].waitForExistence(timeout: 15),
                       app.debugDescription)
         assertQueueReading(app.buttons["queue.affordance"].firstMatch, "Up next card")
