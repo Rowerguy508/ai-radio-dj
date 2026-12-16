@@ -465,10 +465,13 @@ jobs:
           RUNNER_ENV: ${{ runner.environment }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ios/scripts/ci-mini-preamble.sh device-build
-      - name: Self-hosted disk check
+      - name: Self-hosted prep (volume and disk checks, DerivedData on the internal disk)
+        # Links ios/build/DerivedData-device to the fresh $MINI_FRESH_DD made by the preamble
+        # (self-hosted clean start), or to $HOME/ci-dd/device-build if none was made. Hosted is
+        # unchanged: this step runs only on self-hosted. -Fry
         if: runner.environment == 'self-hosted'
         timeout-minutes: 3
-        run: ios/scripts/ci-selfhosted-prep.sh --check-disk
+        run: ios/scripts/ci-selfhosted-prep.sh device-build
       - name: Check Xcode 26.6 and Swift 6.3
         if: runner.environment == 'self-hosted'
         run: |
@@ -893,9 +896,11 @@ jobs:
           xcrun simctl bootstatus "$UDID" -b
           echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
       - name: Fresh simulator (self-hosted clean start)
-        # Erases the picked simulator, then boots it again. Hosted is unchanged. -Fry
+        # Erases the picked simulator, then boots it again. Hosted is unchanged.
+        # Takes the mini-wide simulator lock first (waits up to 25 min for another mini job,
+        # then fails instead of erasing); the always() cleanup below releases it. -Fry
         if: runner.environment == 'self-hosted'
-        timeout-minutes: 5
+        timeout-minutes: 30
         run: |
           ios/scripts/ci-mini-fresh-sims.sh "$SIM_UDID"
           xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
@@ -1111,9 +1116,11 @@ jobs:
           echo "PAD_UDID=$PAD" >> "$GITHUB_ENV"
           xcrun simctl list devices available | grep -E "$PHONE|$PAD"
       - name: Fresh simulators (self-hosted clean start)
-        # Erases the picked iPhone and iPad before anything boots them. Hosted is unchanged. -Fry
+        # Erases the picked iPhone and iPad before anything boots them. Hosted is unchanged.
+        # Takes the mini-wide simulator lock first (waits up to 25 min for another mini job,
+        # then fails instead of erasing); the always() cleanup below releases it. -Fry
         if: runner.environment == 'self-hosted'
-        timeout-minutes: 5
+        timeout-minutes: 30
         run: ios/scripts/ci-mini-fresh-sims.sh "$PHONE_UDID" "$PAD_UDID"
       - name: Build for testing
         run: |

@@ -23,8 +23,10 @@
 #        * JOB runtime-mode / studio-screenshots: the existing prep step
 #          (ci-selfhosted-prep.sh JOB) links $DERIVED_DATA to this directory when it finds
 #          $MINI_FRESH_DD (it still wipes $HOME/ci-dd/JOB first, as before);
-#        * JOB device-build: DERIVED_DATA is exported through $GITHUB_ENV pointing at the new
-#          directory (this job only disk-checks, it does not relocate DerivedData);
+#        * JOB device-build: exports $MINI_FRESH_DD the same way; its self-hosted prep step runs
+#          ci-selfhosted-prep.sh device-build, which links the workspace-relative $DERIVED_DATA
+#          (ios/build/DerivedData-device) to the fresh directory. DERIVED_DATA is not exported:
+#          the job-level DERIVED_DATA in ios.yml would override a $GITHUB_ENV value;
 #        * JOB core-tests: `swift test` builds into ios/AeroDJCore/.build, which is removed here.
 #    - records the directories in $MINI_CLEAN_TMPDIR / $MINI_CLEAN_DD so the always() cleanup
 #      step (ci-mini-clean-finish.sh) can remove them.
@@ -97,7 +99,7 @@ case "$JOB" in
     mkdir -p "$HOME/ci-dd" || infra "could not create $HOME/ci-dd."
     fresh_dd=$(mktemp -d "$HOME/ci-dd/${JOB}.${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}.XXXXXX") \
       || infra "could not create a fresh DerivedData directory under $HOME/ci-dd."
-    set_env DERIVED_DATA "$fresh_dd"
+    set_env MINI_FRESH_DD "$fresh_dd"
     set_env MINI_CLEAN_DD "$fresh_dd"
     # The P0 diagnostic build uses a fixed $RUNNER_TEMP/DerivedDataP0Diag; drop a leftover copy.
     if [ -n "${RUNNER_TEMP:-}" ] && [ -d "$RUNNER_TEMP/DerivedDataP0Diag" ]; then

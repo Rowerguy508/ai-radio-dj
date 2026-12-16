@@ -5,10 +5,23 @@
 # Shuts down and erases each picked simulator, so the job starts from a factory-fresh device
 # instead of whatever a previous job left on it (same erase the hosted Duo job does before its
 # run). Only the UDIDs passed in are touched; no simulator is created or deleted, so the job's
-# own device pick (iPhone 16e pin, iPad pick) is unchanged. -Fry
+# own device pick (iPhone 16e pin, iPad pick) is unchanged.
+# Before erasing, takes the mini-wide simulator lock (ci-mini-sim-lock.sh, /usr/bin/lockf under
+# $HOME), waiting if another mini job holds it and failing instead of erasing if the wait runs
+# out. The lock is held until the job's always() cleanup (ci-mini-clean-finish.sh) releases it,
+# so an overlapping mini job cannot erase the same "iPhone 16e" (or iPad) mid-test. -Fry
 set -euo pipefail
 
 [ "$#" -ge 1 ] || { echo "usage: ci-mini-fresh-sims.sh UDID [UDID...]" >&2; exit 2; }
+
+for udid in "$@"; do
+  if ! [[ "$udid" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
+    echo "::error::RUNNER INFRA: refusing to erase simulator with unexpected UDID '${udid}'."
+    exit 1
+  fi
+done
+
+"$(dirname "$0")/ci-mini-sim-lock.sh" acquire || exit 1
 
 for udid in "$@"; do
   if ! [[ "$udid" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
