@@ -772,14 +772,17 @@ ps_bounded() {
 }
 
 # 0 when no member of pgid $1 is left, or every member left is a zombie.
-# Used only after a pgid kill failed with EPERM. ps -eo, not -ax or -g:
-# -g selects by process group on BSD ps but by real group id on procps,
-# and the wedged-ps test blocks any ps with ax in its arguments. A ps that
+# Used only after a pgid kill failed with EPERM. ps -Ao, not -eo, -axo or
+# -g: BSD/macOS ps reads -e as "environment" outside unix2003 mode, and
+# procps ps then rejects -E (Duo job 153314877545: CASE pgid-eperm-exited
+# failed on hosted macOS). -A lists every process on both. -g selects by
+# process group on BSD ps but by real group id on procps, and the
+# wedged-ps test blocks any ps with ax in its arguments. A ps that
 # fails, times out (ps_bounded rc > 128) or prints nothing is not proof the
 # group is gone, so the caller keeps the error.
 group_gone_or_zombie() {
   local g=$1 raw rc
-  raw=$(ps_bounded -eo pid=,state=,pgid= 2>/dev/null)
+  raw=$(ps_bounded -Ao pid=,state=,pgid= 2>/dev/null)
   rc=$?
   if (( rc != 0 )) || [[ -z ${raw//[[:space:]]/} ]]; then
     return 1
