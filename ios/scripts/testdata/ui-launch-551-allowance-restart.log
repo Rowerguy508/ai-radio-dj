@@ -1,0 +1,64 @@
+Test Suite 'Selected tests' started at 2026-12-04 17:30:53.539.
+Test Suite 'AeroDJUITests.xctest' started at 2026-12-04 17:30:53.540.
+Test Suite 'ArrangementPaneTests' started at 2026-12-04 17:30:53.540.
+Test Case '-[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement]' started.
+    t =     0.04s Start Test at 2026-12-04 17:30:53.578
+    t =     0.17s Set Up
+    t =     0.19s Open com.aerodj.app
+    t =     0.19s     Launch com.aerodj.app
+2026-12-04 17:30:57.889 xcodebuild[11880:39997] [MT] IDELaunchParametersSnapshot: debugger version lookup failed for path '<nil>': noURL
+2026-12-04 17:30:57.889 xcodebuild[11880:39997] [MT] IDELaunchParametersSnapshot: no debugger version
+objc[13719]: Class UIAccessibilityLoaderWebShared is implemented in both /private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.2.91016.19.NAHhBp/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/System/Library/Acce ...
+2026-12-04 17:30:58.430 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+Test Case '-[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement]' exceeded execution time allowance of 3 minutes. The test may have hung; check Xcode's test report for additional diagnostics. If the test requires additional time, use -[XCTestCase executionTimeAllowance] or one of xcodebuild's command-line overrides.
+/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/XCUIApplication+Terminate.swift:110: error: -[AeroDJUITests.ArrangementPaneTests testAccessibilitySizeAtTheDuoIsNotTheArrangement] : Application 'com.aerodj.app' does not have a process ID
+    t =   196.93s Tear Down
+
+
+*** If you believe this error represents a bug, please attach the result bundle at /Users/runner/work/_temp/duo-ui.xcresult
+
+2026-12-04 17:34:38.462 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 17:34:38.470 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 17:34:38.513 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 17:34:38.914 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 17:34:38.914 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 17:34:38.914 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 17:34:38.948 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 17:34:42.982952+0000 AeroDJUITests-Runner[19735:61442] [Default] Running tests...
+    t =      nans Interface orientation changed to Portrait
+
+Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.
+
+Test Suite 'Selected tests' started at 2026-12-04 17:35:03.502.
+Test Suite 'AeroDJUITests.xctest' started at 2026-12-04 17:35:03.514.
+Test Suite 'ArrangementPaneTests' started at 2026-12-04 17:35:03.515.
+Test Case '-[AeroDJUITests.ArrangementPaneTests testCompactCaptureDoesNotShowArrangementPanes]' started.
+    t =     0.52s Start Test at 2026-12-04 17:35:04.038
+    t =     0.75s Set Up
+    t =     1.22s Open com.aerodj.app
+    t =     1.22s     Launch com.aerodj.app
+objc[19735]: Class UIAccessibilityLoaderWebShared is implemented in both /private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.2.91016.19.NAHhBp/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/System/Library/Acce ...
+2026-12-04 17:35:08.217 xcodebuild[11880:39997] [MT] IDELaunchParametersSnapshot: debugger version lookup failed for path '<nil>': noURL
+2026-12-04 17:35:08.217 xcodebuild[11880:39997] [MT] IDELaunchParametersSnapshot: no debugger version
+2026-12-04 17:35:08.658 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+    t =    55.01s Tear Down
+Test Case '-[AeroDJUITests.ArrangementPaneTests testCompactCaptureDoesNotShowArrangementPanes]' passed (56.240 seconds).
+Test Suite 'Selected tests' passed at 2026-12-04 18:04:26.692.
+	 Executed 111 tests, with 68 tests skipped and 0 failures (0 unexpected) in 1762.497 (1763.190) seconds
+2026-12-04 18:04:27.014 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 18:04:27.014 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 18:04:27.018 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 18:04:27.541 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 18:04:27.541 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 18:04:27.553 xcodebuild[11880:39997] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 18:05:13.654 xcodebuild[11880:39997] [MT] IDETestOperationsObserverDebug: 2088.504 elapsed -- Testing started completed.
+2026-12-04 18:05:13.654 xcodebuild[11880:39997] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start
+2026-12-04 18:05:13.654 xcodebuild[11880:39997] [MT] IDETestOperationsObserverDebug: 2088.505 sec, +2088.505 sec -- end
+
+Test session results, code coverage, and logs:
+	/Users/runner/work/_temp/duo-ui.xcresult
+
+Failing tests:
+	ArrangementPaneTests.testAccessibilitySizeAtTheDuoIsNotTheArrangement()
+
+** TEST EXECUTE FAILED **

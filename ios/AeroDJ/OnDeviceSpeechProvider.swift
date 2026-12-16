@@ -13,10 +13,11 @@ import os
 public struct OnDeviceSpeechProvider: VoiceProvider {
     public static let providerID = "avspeech"
 
-    /// Once per launch: remove temp audio a crash or kill left in tmp/aerodj-speech/.
-    private static let launchSweep: Void = { SpeechTempFiles.shared.sweep() }()
+    public init() { self.init(launchSweep: .shared) }
 
-    public init() { _ = Self.launchSweep }
+    /// Test seam (#82 follow-up b): the sweep gate is injectable. `init()` passes the process-wide
+    /// gate, so production behavior is unchanged.
+    init(launchSweep: SpeechLaunchSweep) { launchSweep.runOnce() }
 
     /// Per `voice.id` render health, shared by every route that uses this provider.
     static let health = VoiceHealthLedger()
@@ -61,6 +62,31 @@ public struct OnDeviceSpeechProvider: VoiceProvider {
     }
 }
 
+/// Once per launch: removes temp audio a crash or kill left in tmp/aerodj-speech/ (and legacy
+/// tmp/aerodj-tts-*.caf). `shared` is the process-wide gate `OnDeviceSpeechProvider.init()` uses.
+/// Replaces a `static let launchSweep: Void` with the same run-once behavior, so tests can drive
+/// it against their own directories.
+final class SpeechLaunchSweep: @unchecked Sendable {
+    static let shared = SpeechLaunchSweep(files: .shared)
+
+    let files: SpeechTempFiles
+    private let lock = NSLock()
+    private var ran = false
+
+    init(files: SpeechTempFiles) { self.files = files }
+
+    var hasRun: Bool { lock.lock(); defer { lock.unlock() }; return ran }
+
+    /// Later callers wait for the first sweep to finish, as the old `static let` did.
+    func runOnce() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !ran else { return }
+        ran = true
+        files.sweep()
+    }
+}
+
 enum OnDeviceSpeechError: Error {
     case unexpectedBuffer
     case emptyAudio
@@ -68,7 +94,7 @@ enum OnDeviceSpeechError: Error {
     case noAudioInTime
 }
 
-private final class SpeechRenderJob: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+final class SpeechRenderJob: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
     private let synthesizer = AVSpeechSynthesizer()
     private let utterance: AVSpeechUtterance
     private let url: URL
@@ -80,8 +106,19 @@ private final class SpeechRenderJob: NSObject, AVSpeechSynthesizerDelegate, @unc
     private var closed = false  // set before the temp file is deleted; blocks late writes
 
     init(text: String, voiceID: String, url: URL) {
-        let ssml = text.hasPrefix("<speak>") ? AVSpeechUtterance(ssmlRepresentation: text) : nil
-        utterance = ssml ?? AVSpeechUtterance(string: SpeechDelivery.plainText(fromSSML: text))
+        let hints = Self.pronunciationHints
+        // #197: names the voice mangles get a respelling (or IPA) on this on-device route only.
+        // If the engine rejects the hinted SSML, the unhinted SSML is tried next, so a hint can
+        // never cost a break its pacing; the plain-text route carries the hints as well.
+        let ssml: AVSpeechUtterance?
+        if text.hasPrefix("<speak>") {
+            let hinted = hints.applying(toSSML: text)
+            ssml = (hinted != text ? AVSpeechUtterance(ssmlRepresentation: hinted) : nil)
+                ?? AVSpeechUtterance(ssmlRepresentation: text)
+        } else {
+            ssml = nil
+        }
+        utterance = ssml ?? Self.plainUtterance(SpeechDelivery.plainText(fromSSML: text), hints: hints)
         utterance.voice = AVSpeechSynthesisVoice(identifier: voiceID) ?? OnDeviceVoiceChoice.bestVoice()
         self.url = url
         super.init()
@@ -95,6 +132,18 @@ private final class SpeechRenderJob: NSObject, AVSpeechSynthesizerDelegate, @unc
     }
 
     private static let log = Logger(subsystem: "com.aerodj.app", category: "speech")
+
+    /// The pronunciation hints the on-device route applies. One place to swap in a merged table.
+    static let pronunciationHints = PronunciationHintTable.standard
+
+    /// Plain text with respellings substituted. Only a table with IPA entries takes the attributed
+    /// string path, since some voices ignore attributed text.
+    private static func plainUtterance(_ plain: String, hints: PronunciationHintTable) -> AVSpeechUtterance {
+        let segments = hints.segments(in: plain)
+        let hasIPA = segments.contains { if case .ipa = $0 { true } else { false } }
+        if hasIPA { return AVSpeechUtterance(attributedString: hints.attributedSpeech(for: plain)) }
+        return AVSpeechUtterance(string: hints.applying(toPlainText: plain))
+    }
 
     func run(firstAudioWithin limit: Duration? = nil) async throws -> (Data, Double) {
         let watchdog = limit.map { limit in
@@ -133,7 +182,7 @@ private final class SpeechRenderJob: NSObject, AVSpeechSynthesizerDelegate, @unc
     }
 
     /// Synchronous so NSLock is never held across (or called from) an async context.
-    private func closeFile() -> (AVAudioFramePosition, Double) {
+    func closeFile() -> (AVAudioFramePosition, Double) {
         lock.lock()
         defer { lock.unlock() }
         file = nil  // closes the file
@@ -141,7 +190,7 @@ private final class SpeechRenderJob: NSObject, AVSpeechSynthesizerDelegate, @unc
         return (frames, sampleRate)
     }
 
-    private func handle(_ buffer: AVAudioBuffer) {
+    func handle(_ buffer: AVAudioBuffer) {
         guard let pcm = buffer as? AVAudioPCMBuffer else { return finish(.failed, OnDeviceSpeechError.unexpectedBuffer) }
         if pcm.frameLength == 0 {
             // Higher-tier voices can send an empty buffer before any audio. Only an empty
@@ -213,7 +262,7 @@ extension VoiceRenderer {
         let cache = FileAudioCache(directory: support.appendingPathComponent("Voice/Cache"))
         // Live consent is not persisted, so personal clips from an earlier launch go first; then
         // the 7-day cap is swept hourly, not only when a clip is read.
-        AudioCacheSweeper(cache: cache).start(purgingPersonalFirst: true)
+        AudioCacheSweeper.startPurgingPersonalFirst(cache)
         return VoiceRenderer(
             routes: PhononSpeechRoutes.make(),
             budget: VoiceBudget(dailyCapMicrodollars: VoiceBetaDefaults.paidDailyCapMicrodollars, file: support.appendingPathComponent("Voice/budget.json")),
@@ -228,14 +277,9 @@ enum OnDeviceVoiceChoice {
     private static let log = Logger(subsystem: "com.aerodj.app", category: "speech")
 
     static func bestVoice() -> AVSpeechSynthesisVoice? {
-        let installed = AVSpeechSynthesisVoice.speechVoices()
-        let candidates = installed.map { voice in
-            VoiceCandidate(identifier: voice.identifier, language: voice.language, tier: tier(voice.quality),
-                           isNovelty: voice.voiceTraits.contains(.isNoveltyVoice),
-                           isPersonalVoice: voice.voiceTraits.contains(.isPersonalVoice))
-        }
-        guard let pick = VoiceQualitySelector.best(from: candidates),
-              let voice = installed.first(where: { $0.identifier == pick.identifier }) else {
+        let inventory = OnDeviceVoiceInventory(provider: AVSpeechVoiceProvider())
+        guard let pick = inventory.best(),
+              let voice = AVSpeechSynthesisVoice(identifier: pick.identifier) else {
             log.info("voice selected tier=fallback")
             return AVSpeechSynthesisVoice(language: "en-US")
         }
@@ -249,13 +293,5 @@ enum OnDeviceVoiceChoice {
     /// is unproven through `write()` on device.
     static func standardVoice() -> AVSpeechSynthesisVoice? {
         AVSpeechSynthesisVoice(language: "en-US")
-    }
-
-    private static func tier(_ quality: AVSpeechSynthesisVoiceQuality) -> VoiceQualityTier {
-        switch quality {
-        case .premium: .premium
-        case .enhanced: .enhanced
-        default: .standard
-        }
     }
 }

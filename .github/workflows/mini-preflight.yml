@@ -1,0 +1,92 @@
+name: Mini preflight
+
+# Companion to ios.yml (-Atlas, needs Fry's OK). On a same-repo pull request it asks the
+# self-hosted Mac (claudio-mini) whether it is healthy; ios.yml's "Mini route" job reads the
+# answer and sends the gated macOS jobs to macos-latest when the mini is not.
+#
+# Why a separate workflow: a job queued for an offline self-hosted runner stays queued for
+# GitHub's 24 h limit, and GITHUB_TOKEN can cancel a whole workflow run but not a single job.
+# Here the queued job is the only job of its run (besides the watchdog), so the watchdog can
+# cancel the run. ios.yml therefore never carries a job that waits on the mini for a verdict,
+# and its run status, conclusion and the "queue under 10" count are not affected.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Job-level if, not a workflow-level if: when the condition is false the jobs still
+  # appear on the PR, as skipped. A cancelled job (the watchdog cancelling this run)
+  # shows as a failed check. AERODJ_SELF_HOSTED is read only, never written.
+  # Skip when it is '0' (or anything other than '1') and AERODJ_MINI_STUDIO is not '1'. -Atlas
+  preflight:
+    name: Mini preflight (informational)
+    if: ${{ (vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: [self-hosted, macOS, aerodj]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        # A full disk can fail the checkout: that is a verdict (unhealthy), not a red job.
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      - name: Preflight checks (disk, temp dir, Xcode 26.6, Swift 6.3)
+        id: preflight
+        run: |
+          if [ -x ios/scripts/ci-mini-preflight.sh ]; then
+            ios/scripts/ci-mini-preflight.sh
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "reason=checkout failed" >> "$GITHUB_OUTPUT"
+          fi
+        continue-on-error: true
+      # ios.yml's route job reads which of these two steps ran (success vs skipped) through the API.
+      - name: Verdict - mini healthy
+        if: ${{ steps.preflight.outcome == 'success' && steps.preflight.outputs.ok == 'true' }}
+        run: echo "mini healthy"
+      - name: Verdict - mini unhealthy
+        if: ${{ !(steps.preflight.outcome == 'success' && steps.preflight.outputs.ok == 'true') }}
+        # The reason comes from a script on the mini; pass it through env so it is never parsed as shell.
+        env:
+          PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
+        run: printf 'mini unhealthy - %s\n' "$PREFLIGHT_REASON"
+
+  # Hosted. Cancels this whole run if the preflight job has not finished in WAIT_SECONDS
+  # (mini offline, busy or hung), so no run is left queued for 24 h. Cancelling the run also
+  # cancels this job: that is the intended end state ("cancelled" = the mini did not answer).
+  watchdog:
+    name: Mini preflight watchdog
+    # Same if as preflight: if only the preflight skipped, the watchdog would still
+    # cancel this run and the skipped preflight check would flip to cancelled/failed.
+    if: ${{ (vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # cancel this workflow run
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      WAIT_SECONDS: 240
+    steps:
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      - name: Cancel this run if the mini does not answer
+        run: |
+          if [ -x ios/scripts/ci-mini-watchdog.sh ]; then
+            ios/scripts/ci-mini-watchdog.sh
+          else
+            # No script (checkout failed): still cancel after the wait, with the same budget.
+            sleep "$WAIT_SECONDS"
+            gh run cancel "$RUN_ID" || true
+          fi

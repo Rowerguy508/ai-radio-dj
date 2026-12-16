@@ -103,6 +103,20 @@ public struct PlaybackSnapshot: Equatable, Sendable {
     /// duration is unknown or not above 0, and when the item cannot be seeked.
     /// Set only by `PlaybackEngine` (`.songStarted`); see `SongSeekPolicy`.
     public var canSeek: Bool
+    /// J-rail shuffle (-Atlas). The listener's mode. The tail order is `upNext`.
+    /// Set by `PlaybackEngine` (`.shuffleSet`). A new queue does not clear it.
+    public var shuffleEnabled: Bool
+    /// J-rail repeat (-Atlas). Off, then all, then one. Set by `PlaybackEngine`
+    /// (`.repeatModeSet`). A new queue does not clear it.
+    public var repeatMode: QueueTransport.RepeatMode
+    /// #804 (-Fry): true only once the current queue ran to its end (`.queueFinished`,
+    /// including a `.naturalBoundary` or `.userSkipped` past the last song). A fresh launch
+    /// and an empty `.queueStarted` also leave `nowPlaying` nil, `upNext` empty and transport
+    /// `.stopped`, with the station kept, so they cannot be told apart by those fields;
+    /// both leave this false. Every `.queueStarted` clears it. It stays true through DJ,
+    /// error and mode events, and through a `.queueExtended` that adds nothing (after the
+    /// queue finished nothing is queued, so an extend is ignored). Set only by `PlaybackEngine`.
+    public var queueFinished: Bool
 
     public init(
         station: StationRef? = nil,
@@ -113,7 +127,10 @@ public struct PlaybackSnapshot: Equatable, Sendable {
         error: PlaybackError? = nil,
         hold: PlaybackHold? = nil,
         startTimedOut: Bool = false,
-        canSeek: Bool = false
+        canSeek: Bool = false,
+        shuffleEnabled: Bool = false,
+        repeatMode: QueueTransport.RepeatMode = .off,
+        queueFinished: Bool = false
     ) {
         self.station = station
         self.nowPlaying = nowPlaying
@@ -124,5 +141,8 @@ public struct PlaybackSnapshot: Equatable, Sendable {
         self.hold = hold
         self.startTimedOut = startTimedOut
         self.canSeek = canSeek
+        self.shuffleEnabled = shuffleEnabled
+        self.repeatMode = repeatMode
+        self.queueFinished = queueFinished
     }
 }
