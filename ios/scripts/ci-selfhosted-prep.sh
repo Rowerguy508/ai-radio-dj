@@ -52,7 +52,18 @@ rm -rf "${DD_ROOT:?}/$JOB" "${REC_ROOT:?}/$JOB"
 find "$DD_ROOT" "$REC_ROOT" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +
 # Judge free space after this job's leftovers are gone, and before DerivedData is linked.
 check_free_disk
-mkdir -p "$DD_ROOT/$JOB" "$(dirname "$DERIVED_DATA")"
+# Clean start on the mini: ci-mini-preamble.sh (first step after checkout) makes a fresh
+# $HOME/ci-dd/JOB.RUN_ID-RUN_ATTEMPT-XXXXXX and exports it as MINI_FRESH_DD. Link to it when it
+# exists; otherwise keep $HOME/ci-dd/JOB as before. -Fry
+DD_TARGET="$DD_ROOT/$JOB"
+if [ -n "${MINI_FRESH_DD:-}" ] && [ -d "$MINI_FRESH_DD" ]; then
+  case "$MINI_FRESH_DD" in
+    "$DD_ROOT/$JOB".*) DD_TARGET="$MINI_FRESH_DD" ;;
+    *) echo "Ignoring unexpected MINI_FRESH_DD=$MINI_FRESH_DD; using $DD_TARGET" ;;
+  esac
+fi
+mkdir -p "$DD_TARGET" "$(dirname "$DERIVED_DATA")"
 rm -rf "$DERIVED_DATA"
-ln -s "$DD_ROOT/$JOB" "$DERIVED_DATA"
+ln -s "$DD_TARGET" "$DERIVED_DATA"
+echo "DerivedData target: $DD_TARGET"
 ls -ld "$DERIVED_DATA"
