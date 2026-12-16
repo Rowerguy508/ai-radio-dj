@@ -180,14 +180,14 @@ if [ -n "${t:-}" ]; then flock -w "$t" -x 9 || exit 75; else flock -x 9 || exit 
 exec "$@"
 INNER
 chmod +x "$tmp/lockf"
-LOCK="$SCRIPT_DIR/ci-mini-sim-lock.sh"
+export LOCK="$SCRIPT_DIR/ci-mini-sim-lock.sh"
 lk() { # lk RUN JOB cmd...  (runs a lock-aware command as one fake mini job, HOME=$tmp/home)
   local r=$1 j=$2; shift 2
   env PATH="$tmp/bin:$PATH" HOME="$tmp/home" MINI_LOCKF="$tmp/lockf" RUNNER_TEMP="$tmp/rt" \
     GITHUB_RUN_ID="$r" GITHUB_RUN_ATTEMPT=1 GITHUB_JOB="$j" "$@"
 }
 A=11111111-2222-3333-4444-555555555555
-B=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE
+export A B=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE
 : > "$FAKE_SIMCTL_LOG"
 lk 42 runtime-mode bash "$SIMS" "$A" "$B" >"$tmp/out" 2>&1 || fail "fresh sims failed: $(cat "$tmp/out")"
 grep -q "simctl erase $A" "$FAKE_SIMCTL_LOG" || fail "did not erase $A"
@@ -214,7 +214,7 @@ set -e
 : > "$FAKE_SIMCTL_LOG"
 lk 101 runtime-mode GITHUB_ENV="$tmp/envA" bash "$SIMS" "$A" >"$tmp/outA" 2>&1 || fail "job A fresh sims failed: $(cat "$tmp/outA")"
 grep -q '^MINI_SIM_LOCK_TOKEN=' "$tmp/envA" || fail "lock token not exported to GITHUB_ENV"
-tokA=$(sed -n 's/^MINI_SIM_LOCK_TOKEN=//p' "$tmp/envA")
+tokA=$(sed -n 's/^MINI_SIM_LOCK_TOKEN=//p' "$tmp/envA" | tail -n 1)
 [ "$(grep -c "simctl erase $A" "$FAKE_SIMCTL_LOG")" = 1 ] || fail "job A should erase once"
 set +e
 lk 102 studio-screenshots MINI_SIM_LOCK_WAIT_SECONDS=5 bash "$SIMS" "$A" "$B" >"$tmp/outB" 2>&1; cb=$?
@@ -258,6 +258,72 @@ set -e
 [ "$c4" -ne 0 ] || fail "missing lockf should fail"
 grep -q "simctl erase" "$FAKE_SIMCTL_LOG" && fail "must not erase without the lock"
 
+# 9d. The lock is taken in the pick step, before any simulator is selected or booted. Job A holds
+#     it (as its pick step does); job B's pick step waits and, when the wait runs out, fails
+#     without listing, picking or booting the shared simulator. Then B's always() cleanup runs:
+#     B never got the lock, so it must not shut down A's simulator. A's cleanup holds the lock
+#     and shuts down only A's own UDID, never "all", and releases the lock.
+CLEAN="$SCRIPT_DIR/ci-selfhosted-cleanup.sh"
+pick_step() { # pick_step: what the self-hosted pick step does first, then a pick and a boot
+  bash "$LOCK" acquire || return 1
+  xcrun simctl list devices available > /dev/null
+  echo "PICKED $A"
+  xcrun simctl boot "$A"
+}
+: > "$FAKE_SIMCTL_LOG"
+lk 301 runtime-mode GITHUB_ENV="$tmp/envA" bash -c "$(declare -f pick_step); pick_step" >"$tmp/outA" 2>&1 || fail "job A pick step failed: $(cat "$tmp/outA")"
+tokA=$(sed -n 's/^MINI_SIM_LOCK_TOKEN=//p' "$tmp/envA" | tail -n 1)
+grep -q "simctl boot $A" "$FAKE_SIMCTL_LOG" || fail "job A should boot its simulator"
+: > "$FAKE_SIMCTL_LOG"
+set +e
+lk 302 studio-screenshots MINI_SIM_LOCK_WAIT_SECONDS=5 bash -c "$(declare -f pick_step); pick_step" >"$tmp/outB" 2>&1; cb=$?
+set -e
+[ "$cb" -ne 0 ] || fail "job B pick step should fail while job A holds the lock: $(cat "$tmp/outB")"
+grep -q 'timed out after 5s waiting for the mini simulator lock' "$tmp/outB" || fail "job B pick step should time out waiting: $(cat "$tmp/outB")"
+grep -q 'PICKED' "$tmp/outB" && fail "job B must not pick while waiting for the lock"
+[ ! -s "$FAKE_SIMCTL_LOG" ] || fail "job B must not list, pick or boot any simulator while job A holds the lock: $(cat "$FAKE_SIMCTL_LOG")"
+# Job B never got the lock; its cleanup must not shut anything down.
+lk 302 studio-screenshots PHONE_UDID="$A" PAD_UDID="$B" bash "$CLEAN" >"$tmp/out" 2>&1 || fail "job B cleanup failed: $(cat "$tmp/out")"
+grep -q 'does not hold the mini simulator lock' "$tmp/out" || fail "cleanup of a job without the lock should say so: $(cat "$tmp/out")"
+grep -q 'simctl shutdown' "$FAKE_SIMCTL_LOG" && fail "a job that never got the lock must not shut down another job's simulator: $(cat "$FAKE_SIMCTL_LOG")"
+lk 301 runtime-mode bash "$LOCK" status | grep -q '^MINI-LOCK held by .*run=301' || fail "job A should still hold the lock after job B's cleanup"
+# Job A fails; its cleanup holds the lock, shuts down only its own UDID, then releases the lock.
+lk 301 runtime-mode SIM_UDID="$A" bash "$CLEAN" >"$tmp/out" 2>&1 || fail "job A cleanup failed: $(cat "$tmp/out")"
+grep -q "simctl shutdown $A" "$FAKE_SIMCTL_LOG" || fail "job A's cleanup should shut down its own simulator: $(cat "$FAKE_SIMCTL_LOG")"
+grep -q 'simctl shutdown all' "$FAKE_SIMCTL_LOG" && fail "cleanup must not shut down all simulators"
+lk 301 runtime-mode MINI_SIM_LOCK_TOKEN="$tokA" bash "$FIN" >"$tmp/out" 2>&1
+grep -q '^MINI-LOCK released' "$tmp/out" || fail "job A's clean-finish should release the lock: $(cat "$tmp/out")"
+# Re-entrant: the fresh-sims step of the job that holds the lock keeps it and erases.
+lk 303 runtime-mode bash "$LOCK" acquire >"$tmp/out" 2>&1 || fail "acquire failed: $(cat "$tmp/out")"
+lk 303 runtime-mode bash "$SIMS" "$A" >"$tmp/out" 2>&1 || fail "fresh sims by the lock holder failed: $(cat "$tmp/out")"
+grep -q 'already holds the mini simulator lock' "$tmp/out" || fail "fresh sims should keep the lock the pick step took: $(cat "$tmp/out")"
+lk 303 runtime-mode bash "$FIN" >"$tmp/out" 2>&1
+
+# 9e. Hold tied to the job's lifetime, no time cap: when the job's runner process is gone, the
+#     holder exits and the lock is free. No MAX_HOLD time cap remains in the lock script.
+grep -q 'MAX_HOLD' "$LOCK" && fail "the lock must not be dropped by a time cap"
+sleep 300 & jobpid=$!
+lk 401 runtime-mode MINI_SIM_LOCK_JOB_PID="$jobpid" bash "$LOCK" acquire >"$tmp/out" 2>&1 || fail "acquire with job pid failed: $(cat "$tmp/out")"
+grep -q "runner pid $jobpid" "$tmp/out" || fail "holder should record the job's runner pid: $(cat "$tmp/out")"
+lk 401 runtime-mode bash "$LOCK" status | grep -q '^MINI-LOCK held by .*run=401' || fail "lock should be held while the job lives"
+kill "$jobpid" 2>/dev/null || true
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  lk 401 runtime-mode bash "$LOCK" status | grep -q '^MINI-LOCK free' && break
+  sleep 0.3
+done
+lk 401 runtime-mode bash "$LOCK" status | grep -q '^MINI-LOCK free' || fail "lock should be free once the job's runner process is gone: $(lk 401 runtime-mode bash "$LOCK" status)"
+
+# 9f. The wait deadline is strict: a waiting job gives up within the deadline plus a small margin.
+lk 501 runtime-mode bash "$LOCK" acquire >"$tmp/out" 2>&1 || fail "acquire failed"
+t0=$(date +%s)
+set +e
+lk 502 studio-screenshots MINI_SIM_LOCK_WAIT_SECONDS=4 bash "$LOCK" acquire >"$tmp/outB" 2>&1; cb=$?
+set -e
+el=$(( $(date +%s) - t0 ))
+[ "$cb" -ne 0 ] || fail "waiting job should fail at the deadline"
+[ "$el" -le 7 ] || fail "waiting job took ${el}s for a 4s deadline"
+lk 501 runtime-mode bash "$FIN" >"$tmp/out" 2>&1
+
 # 10. Workflow wiring: every job that can run on the mini calls the preamble right after checkout.
 python3 - "$SCRIPT_DIR/../.." <<'PY' || fail "workflow wiring check failed"
 import sys, os, yaml
@@ -283,6 +349,19 @@ assert prep[0].get("run", "").strip() == "ios/scripts/ci-selfhosted-prep.sh devi
 assert prep[0].get("if") == "runner.environment == 'self-hosted'", ("device-build prep if", prep[0].get("if"))
 pre = open(os.path.join(root, "ios/scripts/ci-mini-preamble.sh")).read()
 assert "set_env DERIVED_DATA" not in pre, "preamble must not export DERIVED_DATA through GITHUB_ENV"
+# Simulator lock: taken at the start of each pick step, before any simctl call in that step.
+for job, pick in (("runtime-mode", "Boot an iPhone simulator"), ("studio-screenshots", "Pick iPhone (closed) and iPad (open) simulators")):
+    st = steps("ios.yml", job)
+    ps = [s for s in st if s.get("name") == pick]
+    assert len(ps) == 1, (job, pick, "pick step not found")
+    run = ps[0].get("run", "")
+    assert "ci-mini-sim-lock.sh acquire" in run, (job, "pick step must take the simulator lock")
+    assert '"${RUNNER_ENV:-}" = "self-hosted"' in run, (job, "lock only on self-hosted")
+    assert ps[0].get("env", {}).get("RUNNER_ENV") == "${{ runner.environment }}", (job, "RUNNER_ENV")
+    assert run.index("ci-mini-sim-lock.sh acquire") < run.index("simctl"), (job, "lock must be taken before any simctl call")
+    assert run.index("ci-mini-sim-lock.sh acquire") < run.index("pick() {") if "pick() {" in run else True, (job, "lock before pick")
+clean = open(os.path.join(root, "ios/scripts/ci-selfhosted-cleanup.sh")).read()
+assert "simctl shutdown all" not in clean, "cleanup must not shut down all simulators"
 # Simulator lock: runtime-mode and studio release it in their always() self-hosted cleanup.
 for job in ("runtime-mode", "studio-screenshots"):
     st = steps("ios.yml", job)

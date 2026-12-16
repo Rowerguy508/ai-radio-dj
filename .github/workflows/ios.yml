@@ -823,9 +823,17 @@ jobs:
               CODE_SIGNING_ALLOWED=NO
           done
       - name: Boot an iPhone simulator
-        timeout-minutes: ${{ runner.environment == 'self-hosted' && 5 || 360 }}
+        # Self-hosted: takes the mini-wide simulator lock before any simulator is selected or
+        # booted, and may wait up to 25 min for another mini job (then fails without picking).
+        # The always() cleanup releases it. Hosted does not take the lock. -Fry
+        timeout-minutes: ${{ runner.environment == 'self-hosted' && 30 || 360 }}
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
         run: |
           set -euo pipefail
+          if [ "${RUNNER_ENV:-}" = "self-hosted" ]; then
+            ios/scripts/ci-mini-sim-lock.sh acquire
+          fi
           # Layout tests expect the iPhone 16e container (390x844 pt). Pin that device
           # type on any installed iOS runtime. Prefer SimRuntime.iOS-26-2 so a hosted
           # runner keeps today's 16e; otherwise take the newest runtime. When no 16e
@@ -897,10 +905,9 @@ jobs:
           echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
       - name: Fresh simulator (self-hosted clean start)
         # Erases the picked simulator, then boots it again. Hosted is unchanged.
-        # Takes the mini-wide simulator lock first (waits up to 25 min for another mini job,
-        # then fails instead of erasing); the always() cleanup below releases it. -Fry
+        # Runs only while this job holds the mini-wide simulator lock taken in the pick step. -Fry
         if: runner.environment == 'self-hosted'
-        timeout-minutes: 30
+        timeout-minutes: 5
         run: |
           ios/scripts/ci-mini-fresh-sims.sh "$SIM_UDID"
           xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
@@ -1033,8 +1040,17 @@ jobs:
       - name: Toolchain
         run: xcodebuild -version
       - name: Pick iPhone (closed) and iPad (open) simulators
+        # Self-hosted: takes the mini-wide simulator lock before any simulator is selected, and
+        # may wait up to 25 min for another mini job (then fails without picking). The always()
+        # cleanup releases it. Hosted does not take the lock. -Fry
+        timeout-minutes: ${{ runner.environment == 'self-hosted' && 30 || 360 }}
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
         run: |
           set -euo pipefail
+          if [ "${RUNNER_ENV:-}" = "self-hosted" ]; then
+            ios/scripts/ci-mini-sim-lock.sh acquire
+          fi
           pick() {
             xcrun simctl list devices available -j \
               | jq -r --arg p "$1" '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[]
@@ -1117,10 +1133,9 @@ jobs:
           xcrun simctl list devices available | grep -E "$PHONE|$PAD"
       - name: Fresh simulators (self-hosted clean start)
         # Erases the picked iPhone and iPad before anything boots them. Hosted is unchanged.
-        # Takes the mini-wide simulator lock first (waits up to 25 min for another mini job,
-        # then fails instead of erasing); the always() cleanup below releases it. -Fry
+        # Runs only while this job holds the mini-wide simulator lock taken in the pick step. -Fry
         if: runner.environment == 'self-hosted'
-        timeout-minutes: 30
+        timeout-minutes: 5
         run: ios/scripts/ci-mini-fresh-sims.sh "$PHONE_UDID" "$PAD_UDID"
       - name: Build for testing
         run: |

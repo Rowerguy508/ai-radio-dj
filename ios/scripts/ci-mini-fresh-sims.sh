@@ -6,10 +6,10 @@
 # instead of whatever a previous job left on it (same erase the hosted Duo job does before its
 # run). Only the UDIDs passed in are touched; no simulator is created or deleted, so the job's
 # own device pick (iPhone 16e pin, iPad pick) is unchanged.
-# Before erasing, takes the mini-wide simulator lock (ci-mini-sim-lock.sh, /usr/bin/lockf under
-# $HOME), waiting if another mini job holds it and failing instead of erasing if the wait runs
-# out. The lock is held until the job's always() cleanup (ci-mini-clean-finish.sh) releases it,
-# so an overlapping mini job cannot erase the same "iPhone 16e" (or iPad) mid-test. -Fry
+# The mini-wide simulator lock (ci-mini-sim-lock.sh, /usr/bin/lockf under $HOME) is taken
+# earlier, at the start of the pick step, before any simulator is selected or booted. Before
+# erasing, this script checks it: if this job holds it, it keeps it; otherwise it waits
+# (bounded) and fails instead of erasing. The always() cleanup releases it. -Fry
 set -euo pipefail
 
 [ "$#" -ge 1 ] || { echo "usage: ci-mini-fresh-sims.sh UDID [UDID...]" >&2; exit 2; }
@@ -21,6 +21,8 @@ for udid in "$@"; do
   fi
 done
 
+# The lock is taken in the pick step, before any simulator is selected or booted. Keep it if
+# this job already holds it; otherwise take it now (waits, bounded) or fail without erasing.
 "$(dirname "$0")/ci-mini-sim-lock.sh" acquire || exit 1
 
 for udid in "$@"; do
