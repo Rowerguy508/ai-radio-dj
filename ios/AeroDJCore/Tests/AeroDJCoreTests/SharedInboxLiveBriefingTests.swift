@@ -48,7 +48,12 @@ final class SharedInboxLiveBriefingTests: XCTestCase {
             try JSONEncoder().encode(item).write(to: dir.appendingPathComponent("\(item.id.uuidString).json"))
             ids.append(item.id)
         }
-        let state = dir.deletingLastPathComponent().appendingPathComponent("nova313-\(UUID().uuidString)-state.json")
+        // Sibling of the inbox, not inside it, and not a file directly in $TMPDIR.
+        let storeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nova313-\(UUID().uuidString)-state")
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: storeDir) }
+        let state = storeDir.appendingPathComponent("state.json")
         let now: @Sendable () -> Date = { clock.now }
         func review() -> SharedInboxReview {
             SharedInboxReview(reader: SharedInboxReader(directory: dir), store: SharedReviewStore(file: state), now: now)
