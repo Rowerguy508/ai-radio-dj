@@ -150,6 +150,13 @@
 #   DUO_LAUNCH_PS_CAP_MARK          test-only file prefix. The shell ps cap
 #                                   writes <prefix>.<token>.start and .fired.
 #                                   Unset in production; not in ios.yml.
+#   DUO_LAUNCH_TEST_PGID_KILL_ERR   test-only, and only when DUO_LAUNCH_FAKE_CLOCK
+#                                   is set. eperm or esrch: a pgid TERM or KILL is
+#                                   not sent, and kill reports that error, the way
+#                                   macOS reports EPERM for a group whose members
+#                                   are all zombies. Without the fake clock it is
+#                                   ignored and one skip line is logged. Unset in
+#                                   production; not in ios.yml.
 #   DUO_LAUNCH_SWAP_CMD             test-only. After a timed-out state ps, start
 #                                   this command as the new leader and leave the
 #                                   backoff memo set. Unset in production; not
@@ -764,6 +771,25 @@ ps_bounded() {
   return "${rc:-1}"
 }
 
+# 0 when no member of pgid $1 is left, or every member left is a zombie.
+# Used only after a pgid kill failed with EPERM. ps -eo, not -ax or -g:
+# -g selects by process group on BSD ps but by real group id on procps,
+# and the wedged-ps test blocks any ps with ax in its arguments. A ps that
+# fails, times out (ps_bounded rc > 128) or prints nothing is not proof the
+# group is gone, so the caller keeps the error.
+group_gone_or_zombie() {
+  local g=$1 raw rc
+  raw=$(ps_bounded -eo pid=,state=,pgid= 2>/dev/null)
+  rc=$?
+  if (( rc != 0 )) || [[ -z ${raw//[[:space:]]/} ]]; then
+    return 1
+  fi
+  printf '%s\n' "$raw" | awk -v g="$g" '
+    NF { rows = 1 }
+    $3 == g { members = 1; if ($2 !~ /Z/) live = 1 }
+    END { exit (rows && !live) ? 0 : 1 }'
+}
+
 # True when pgid still has a member that is not a zombie. A ps that does
 # not return is treated as live so the caller still sends KILL.
 # The pgid stop path does not call this: that ps -ax must not delay KILL
@@ -809,10 +835,34 @@ signal_checked() {
   # ESRCH (no such process) is success: TERM often clears the group before
   # KILL. Other failures, such as EPERM, still surface. No set -e here
   # (set -uo pipefail); a nonzero return is what set -e would abort on.
-  err=$(kill "-$sig" -- "$target" 2>&1) && return 0
+  if [[ $kind == pgid && -n ${DUO_LAUNCH_TEST_PGID_KILL_ERR:-} ]] \
+      && fake_clock_hook DUO_LAUNCH_TEST_PGID_KILL_ERR; then
+    # Test hook: report the error without sending the signal.
+    case $DUO_LAUNCH_TEST_PGID_KILL_ERR in
+      esrch) err="kill: ($target) - No such process" ;;
+      *) err="kill: ($target) - Operation not permitted" ;;
+    esac
+  else
+    err=$(kill "-$sig" -- "$target" 2>&1) && return 0
+  fi
   case $err in
     *"No such process"*|*"no such process"*) return 0 ;;
   esac
+  # macOS kill on a process group reports EPERM, not ESRCH, when the group
+  # has already exited or only zombies are left (Duo job 153036709736,
+  # CASE wedged-ps-ax-grandchild: TERM (pgid) -24311 Operation not
+  # permitted, exit 143). Nothing is left to signal then, so that is done,
+  # like ESRCH. If any member is still live, or ps cannot tell, EPERM
+  # still surfaces below.
+  if [[ $kind == pgid ]]; then
+    case $err in
+      *"Operation not permitted"*|*"operation not permitted"*)
+        if group_gone_or_zombie "$id"; then
+          return 0
+        fi
+        ;;
+    esac
+  fi
   echo "::error::ui-launch-watchdog: $sig ($kind) ${target} failed${err:+: $err}" >&2
   return 1
 }
