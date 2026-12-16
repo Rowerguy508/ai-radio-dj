@@ -22,7 +22,11 @@ cat > "$tmp/bin/xcrun" << 'FAKE'
 state="${VERIFY_RUNTIME_FAKE_STATE:?}"
 cmd=$2
 case "$cmd" in
-  terminate) echo 0 > "$state/running" ;;
+  terminate)
+    if [ ! -f "$state/sticky" ]; then
+      echo 0 > "$state/running"
+    fi
+    ;;
   install) ;;
   launch)
     echo 1 > "$state/running"
@@ -73,7 +77,7 @@ export VERIFY_RUNTIME_FAKE_STATE="$tmp/state"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 reset_state() {
-  rm -f "$tmp/state"/launch.* "$tmp/state"/logcalls.* "$tmp/state"/spec.*
+  rm -f "$tmp/state"/launch.* "$tmp/state"/logcalls.* "$tmp/state"/spec.* "$tmp/state/sticky"
   echo 0 > "$tmp/state/launches"
   echo 0 > "$tmp/state/running"
 }
@@ -135,5 +139,58 @@ printf '%s\n' "$bad" | grep -F "The app process exited before a runtime mode lin
   || fail "dead process diagnostic missing: $bad"
 calls=$(cat "$tmp/state/logcalls.1")
 [ "$calls" = "1" ] || fail "dead process kept polling ($calls)"
+
+# Previous launch still present after 10s: fail before install/launch, do not wait out
+# the runtime-line deadline.
+reset_state
+echo 1 > "$tmp/state/running"
+: > "$tmp/state/sticky"
+set +e
+bad=$(RUNTIME_MODE_WAIT_SECONDS=30 "$CHECK" Debug.app Release.app UDID 2>&1)
+rc=$?
+set -e
+[ "$rc" = "1" ] || fail "stuck previous launch exited $rc: $bad"
+printf '%s\n' "$bad" | grep -F "FAILED: previous launch of com.aerodj.app was still running after 10s." >/dev/null \
+  || fail "pre-launch timeout diagnostic missing: $bad"
+launches=$(cat "$tmp/state/launches")
+[ "$launches" = "0" ] || fail "pre-launch timeout still launched ($launches)"
+[ ! -f "$tmp/state/logcalls.1" ] || fail "pre-launch timeout still read the runtime log"
+
+# A huge bound is capped at 300. The lines are ready immediately, so this does not wait 300s.
+reset_state
+echo 'live' > "$tmp/state/spec.1"
+echo 'testStation' > "$tmp/state/spec.2"
+echo 'live' > "$tmp/state/spec.3"
+out=$(RUNTIME_MODE_WAIT_SECONDS=99999 "$CHECK" Debug.app Release.app UDID 2>&1)
+printf '%s\n' "$out" | grep -F "RUNTIME_MODE_WAIT_SECONDS 99999 capped at 300." >/dev/null \
+  || fail "huge bound was not capped: $out"
+printf '%s\n' "$out" | grep -F "runtime wait bound: 300s" >/dev/null \
+  || fail "capped bound was not 300: $out"
+printf '%s\n' "$out" | grep -F "PASS:" >/dev/null || fail "capped bound did not finish the checks: $out"
+
+# 08 is eight seconds, not an octal error.
+reset_state
+echo 'live' > "$tmp/state/spec.1"
+echo 'testStation' > "$tmp/state/spec.2"
+echo 'live' > "$tmp/state/spec.3"
+out=$(RUNTIME_MODE_WAIT_SECONDS=08 "$CHECK" Debug.app Release.app UDID 2>&1)
+printf '%s\n' "$out" | grep -F "runtime wait bound: 8s" >/dev/null \
+  || fail "leading zero was not decimal 8: $out"
+printf '%s\n' "$out" | grep -F "PASS:" >/dev/null || fail "08 did not finish the checks: $out"
+if printf '%s\n' "$out" | grep -F "value too great for base" >/dev/null; then
+  fail "08 was read as octal: $out"
+fi
+
+# Not a whole number: fail before any launch.
+reset_state
+set +e
+bad=$(RUNTIME_MODE_WAIT_SECONDS=90s "$CHECK" Debug.app Release.app UDID 2>&1)
+rc=$?
+set -e
+[ "$rc" = "1" ] || fail "non-numeric bound exited $rc: $bad"
+printf '%s\n' "$bad" | grep -F "FAILED: RUNTIME_MODE_WAIT_SECONDS must be a whole number of seconds, got '90s'." >/dev/null \
+  || fail "non-numeric diagnostic missing: $bad"
+launches=$(cat "$tmp/state/launches")
+[ "$launches" = "0" ] || fail "non-numeric bound still launched ($launches)"
 
 echo "OK: verify-runtime-mode waits only for a missing line"
