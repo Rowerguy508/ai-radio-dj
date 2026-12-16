@@ -238,7 +238,11 @@ final class StationsLayoutTests: XCTestCase {
                                          shot: "stations-layout-c-duo-open-portrait")
         // Queue on the Stations rail opens the playing station's player on its queue.
         let queue = app.buttons["queue.affordance"]
-        XCTAssertEqual(queue.label, "Up next: Salt Lines by Paper Lanterns")
+        // Queue label unified (-Nova): every rail's Queue is labeled "Queue" and the next song
+        // is its value, so the closed and open rails read the same. Was the label check
+        // "Up next: Salt Lines by Paper Lanterns"; the same text is now asserted on the value.
+        XCTAssertEqual(queue.label, "Queue")
+        XCTAssertEqual(queue.value as? String, "Up next: Salt Lines by Paper Lanterns")
         queue.tap()
         assertPlayerOpened(app, station: "Morning Calm")
         let player = app.descendants(matching: .any)["capture.stationsLayout.player"]

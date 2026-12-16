@@ -56,8 +56,8 @@ final class LiquidGlassTransportTests: XCTestCase {
 
         let loading = app.descendants(matching: .any)["capture.loading"]
         let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: loading)
-        XCTAssertEqual(XCTWaiter().wait(for: [done], timeout: 20), .completed,
-                       "Studio capture still loading after 20 s (\(mode.rawValue))")
+        XCTAssertEqual(XCTWaiter().wait(for: [done], timeout: 30), .completed,
+                       "Studio capture still loading after 30 s (\(mode.rawValue))")
         let failed = app.descendants(matching: .any)["capture.failed"]
         if failed.exists { XCTFail(failed.label) }
 

@@ -59,7 +59,12 @@ final class IntegrationDefectTests: XCTestCase {
     func testApprovalAndRedactionSurviveRelaunch() async throws {
         let now = self.now
         let dir = try inbox(["Call Ana at 555-0100 about the lease"], sharedAt: now)
-        let storeURL = dir.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString)-state.json")
+        // Own folder under the temp dir. $TMPDIR itself can refuse backup exclusion (macOS 26.4
+        // sunlnk), and the file must not sit in `dir` where the inbox reader would load it.
+        let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent("review-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: storeDir) }
+        let storeURL = storeDir.appendingPathComponent("state.json")
         let first = SharedInboxReview(reader: SharedInboxReader(directory: dir),
                                       store: SharedReviewStore(file: storeURL), now: { now })
         try await first.refresh()
