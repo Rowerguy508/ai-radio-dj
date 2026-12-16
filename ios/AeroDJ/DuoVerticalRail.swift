@@ -85,7 +85,7 @@ struct DuoVerticalRail: View {
             }
             DuoRailIconButton(systemImage: "list.bullet", label: Self.queueLabel(upNext),
                               hint: "Opens the queue",
-                              identifier: "queue.affordance", action: onQueue)
+                              identifier: "queue.affordance", value: DuoVerticalRail.queueValue(upNext), action: onQueue)
             DuoSleepTimerButton(pause: pause)
             if let scrubber {
                 // D: the bar fills the lower rail down to the live dot.
@@ -102,7 +102,14 @@ struct DuoVerticalRail: View {
         .modifier(DuoRailGlass())
     }
 
-    static func queueLabel(_ upNext: [TrackInfo]) -> String {
+    /// Every rail's Queue button is labeled "Queue"; the next song is its value (`queueValue`),
+    /// so the closed and open rails read the same. VoiceOver only; nothing drawn changes. -Nova
+    static func queueLabel(_: [TrackInfo]) -> String {
+        "Queue"
+    }
+
+    /// "Up next: <title> by <artist>", or "Up next: nothing queued" when the queue is empty.
+    static func queueValue(_ upNext: [TrackInfo]) -> String {
         upNext.first.map { "Up next: \($0.title) by \($0.artistName)" } ?? "Up next: nothing queued"
     }
 }
@@ -140,7 +147,7 @@ struct ClosedVerticalRail<More: View>: View {
             }
             DuoRailIconButton(systemImage: "list.bullet", label: Self.queueLabel(upNext),
                               hint: "Opens the queue",
-                              identifier: "queue.affordance", action: onQueue)
+                              identifier: "queue.affordance", value: DuoVerticalRail.queueValue(upNext), action: onQueue)
             DuoSleepTimerButton(pause: pause)
             if let scrubber {
                 RailScrubber(input: scrubber)
@@ -157,9 +164,9 @@ struct ClosedVerticalRail<More: View>: View {
         .accessibilityIdentifier("folded.closedRail")
     }
 
-    /// The label the closed ⋯ row used ("Queue. Up next: …"), so VoiceOver reads the same.
+    /// The closed rail's Queue label: the same "Queue" as the open rail (`DuoVerticalRail.queueLabel`). -Nova
     static func queueLabel(_ upNext: [TrackInfo]) -> String {
-        upNext.first.map { "Queue. Up next: \($0.title) by \($0.artistName)" } ?? "Queue. Up next: nothing queued"
+        DuoVerticalRail.queueLabel(upNext)
     }
 }
 
@@ -238,6 +245,8 @@ struct DuoRailIconButton: View {
     let label: String
     let hint: String
     let identifier: String
+    /// Optional VoiceOver value (the Queue button's "Up next: …"). Nil adds no value. -Nova
+    var value: String? = nil
     let action: () -> Void
 
     var body: some View {
@@ -250,11 +259,25 @@ struct DuoRailIconButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+        .modifier(DuoRailOptionalValue(value: value))
         .accessibilityHint(hint)
         .accessibilityIdentifier(identifier)
     }
 }
 
+/// Sets an accessibility value only when one is given, so buttons without a value keep
+/// exactly the modifiers they had. VoiceOver only. -Nova
+private struct DuoRailOptionalValue: ViewModifier {
+    let value: String?
+
+    func body(content: Content) -> some View {
+        if let value {
+            content.accessibilityValue(value)
+        } else {
+            content
+        }
+    }
+}
 
 /// The player rail's top slot on the open Duo: the Stations rail's 44 pt now-playing thumbnail
 /// (`DuoStationsLayout.thumbnailSide`, the 38 pt mark with the accent ring). It keeps the
@@ -696,7 +719,8 @@ private struct DuoSystemVerticalToolbar: ViewModifier {
                         DuoRailIconButton(systemImage: "list.bullet",
                                           label: DuoVerticalRail.queueLabel(hooks.upNext),
                                           hint: "Opens the queue",
-                                          identifier: "queue.affordance", action: hooks.onQueue)
+                                          identifier: "queue.affordance",
+                                          value: DuoVerticalRail.queueValue(hooks.upNext), action: hooks.onQueue)
                     }
                     .axisBehavior(.verticalPreferred)
                     ToolbarItem(placement: .primaryAction) {
