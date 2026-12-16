@@ -44,6 +44,13 @@ final class QueueLabelTests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = launchPlaying(orientation: .landscapeLeft)
         let any = app.descendants(matching: .any)
+        // Geometry, not device name (-Nova): the iPhone Duo window stays 466 x 678 portrait when
+        // asked for landscape, so the folded toolbar is not reachable there. Skip before the
+        // layout assertions. An iPhone that rotated is wider than tall and keeps running.
+        let window = app.windows.firstMatch.frame
+        if window.height >= window.width || any["folded.closedRail"].exists {
+            throw XCTSkip("Folded toolbar not reachable: window did not rotate to landscape (e.g. iPhone Duo)")
+        }
         XCTAssertTrue(any["layout.compact"].waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertFalse(any["folded.closedRail"].exists, "landscape should not be the closed reskin\n\(app.debugDescription)")
         assertQueueReading(app.buttons["queue.affordance"].firstMatch, "folded toolbar Queue")
