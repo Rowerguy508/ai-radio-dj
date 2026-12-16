@@ -133,8 +133,9 @@ if [[ -n \${DUO_LAUNCH_PS_LOG:-} ]]; then
   echo x >> "\$DUO_LAUNCH_PS_LOG"
 fi
 # Blocks the helper in waitpid. The shell must still return at 2s.
+# CASE ps-cap-seconds holds it longer (see there); ps-helper-block keeps 8s.
 if [[ -n \${DUO_LAUNCH_PS_HELPER_BLOCK:-} ]]; then
-  sleep 8
+  sleep "\${DUO_LAUNCH_PS_HELPER_BLOCK_SECONDS:-8}"
 fi
 if [[ -n \${DUO_LAUNCH_PS_SLOW:-} ]]; then
   sleep 2.2
@@ -924,10 +925,20 @@ exec $real_perl "\$@"
 EOF
 chmod +x "$tmp/bin/perl"
 : > "$tmp/ps-cap-perl.log"
+# The ps holds 300s, not 8s, so only the cap can end a ps_bounded here.
+# With 8s, a slow host let the blocked ps finish before the deadline perl
+# had even started. The loop then saw rc, killed the deadline perl and
+# returned: no fired mark, and no deadline perl counted if it was killed
+# before its wrapper ran (Duo job 152772603946, PR #807: 13s, exit 0,
+# cap missing perls 0 starts 2). The cap fires 2s after its start mark and
+# kills the worker group, fake ps included, so the passing path is no
+# slower. 300s is only a backstop: a cap that never fires still fails
+# here (no fired mark), but not at a time a slow host can reach first.
 pcs_t0=$SECONDS
 set +e
 pcs=$(env -u DUO_LAUNCH_FAKE_CLOCK -u DUO_LAUNCH_FAKE_CLOCK_ACK \
   PATH="$PATH" DUO_LAUNCH_PS_HELPER_BLOCK=1 \
+  DUO_LAUNCH_PS_HELPER_BLOCK_SECONDS=300 \
   DUO_LAUNCH_PS_CAP_ALIGN=1 \
   DUO_LAUNCH_PS_CAP_MARK="$tmp/cap" \
   DUO_LAUNCH_HANG_SECONDS=120 \
@@ -1695,6 +1706,15 @@ cleanup_leftovers() {
       kill -KILL "$(tr -d " \n" < "$f")" 2>/dev/null || true
     fi
   done
+  # The pgid-eperm-reparented-live child, only while it is still that perl.
+  if [[ -s $tmp/rp-live.pid ]]; then
+    rp=$(tr -dc '0-9' < "$tmp/rp-live.pid")
+    if [[ -n $rp ]]; then
+      case $(ps -o args= -p "$rp" 2>/dev/null) in
+        *'sleep 300'*) kill -KILL "$rp" 2>/dev/null || true ;;
+      esac
+    fi
+  fi
   if [[ -n ${sleep_pidfile:-} && -s ${sleep_pidfile:-} ]]; then
     kill -KILL "$(tr -d " \n" < "$sleep_pidfile")" 2>/dev/null || true
   fi
@@ -2299,5 +2319,92 @@ rca_elapsed=$((SECONDS - rca_t0))
 printf 'CASE reap-copier-still-alive done %ss exit %s\n' "$rca_elapsed" "$rca_code" >&2
 [[ $rca_code -ne 142 ]] \
   || fail "reap wait blocked on a live copier (${rca_elapsed}s exit $rca_code)"
+
+# macOS kill on a process group reports EPERM ("Operation not permitted"),
+# not ESRCH, when the group has already exited or only zombies are left.
+# Duo job 153036709736 (PR #807, 5592b82c) logged "##[error]ui-launch-
+# watchdog: TERM (pgid) -24311 failed: ... Operation not permitted" in CASE
+# wedged-ps-ax-grandchild, which still exited 143. Linux reports ESRCH
+# there, so DUO_LAUNCH_TEST_PGID_KILL_ERR=eperm makes every pgid TERM and
+# KILL report EPERM without sending the signal.
+#
+# Already exited: the command is true, so no member of its group is left
+# when the killed copier makes the watchdog signal the group. The EPERM is
+# done, like ESRCH: no "(pgid) ... failed" line, and the lost-log exit 1.
+printf 'CASE pgid-eperm-exited\n' >&2
+pex_t0=$SECONDS
+set +e
+pex=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_TEST_PGID_KILL_ERR=eperm \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- true 2>&1)
+pex_code=$?
+set -e
+printf 'CASE pgid-eperm-exited done %ss exit %s\n' "$((SECONDS - pex_t0))" "$pex_code" >&2
+[[ $pex_code -eq 1 ]] || fail "pgid-eperm-exited exited $pex_code, want 1 (lost log)"
+[[ $pex == *'::error::ui-launch-watchdog: command log was lost'* ]] \
+  || fail "pgid-eperm-exited printed no lost-log ::error::"
+[[ $pex != *'(pgid) '*' failed'* ]] \
+  || fail "pgid-eperm-exited reported a group kill failure for a group that had exited"
+
+# Re-parented member still live: the command exits 0 but leaves a child
+# that ignores TERM, stays in the command's group and holds the log fifo.
+# The hook sends nothing, so that child is still live when the group kill
+# reports EPERM. That EPERM is a real failure and must still be reported.
+printf 'CASE pgid-eperm-reparented-live\n' >&2
+rm -f "$tmp/rp-live.pid"
+cat > "$tmp/reparent-cmd.sh" << 'EOF'
+#!/usr/bin/env bash
+perl -e '
+  my $f = $ARGV[0];
+  defined(my $c = fork) or exit 1;
+  if ($c == 0) {
+    $SIG{TERM} = "IGNORE";
+    sleep 300;
+    exit 0;
+  }
+  if (open my $o, ">", $f) { print $o "$c\n"; close $o; }
+  exit 0;
+' "$1"
+EOF
+chmod +x "$tmp/reparent-cmd.sh"
+prl_t0=$SECONDS
+set +e
+prl=$(env PATH="$PATH" DUO_LAUNCH_KILL_COPIER_SECONDS=1 \
+  DUO_LAUNCH_TEST_PGID_KILL_ERR=eperm \
+  DUO_LAUNCH_HANG_SECONDS="$DUO_LAUNCH_HANG_SECONDS" \
+  DUO_LAUNCH_KILL_GRACE_SECONDS="$DUO_LAUNCH_KILL_GRACE_SECONDS" \
+  DUO_LAUNCH_MAX_RECOVERIES="$DUO_LAUNCH_MAX_RECOVERIES" \
+  DUO_LAUNCH_POLL_SECONDS="$DUO_LAUNCH_POLL_SECONDS" \
+  DUO_LAUNCH_DIAG_SECONDS="$DUO_LAUNCH_DIAG_SECONDS" \
+  DUO_LAUNCH_SIMCTL_BOUND_SECONDS="$DUO_LAUNCH_SIMCTL_BOUND_SECONDS" \
+  DUO_LAUNCH_KILL_WAIT_SECONDS="$DUO_LAUNCH_KILL_WAIT_SECONDS" \
+  DUO_LAUNCH_SIMCTL="${DUO_LAUNCH_SIMCTL:-}" \
+  DUO_LAUNCH_FAKE_CLOCK="${DUO_LAUNCH_FAKE_CLOCK:-}" \
+  DUO_LAUNCH_FAKE_CLOCK_ACK= \
+  "$WATCHDOG" --udid FAKE-UDID -- "$tmp/reparent-cmd.sh" "$tmp/rp-live.pid" 2>&1)
+prl_code=$?
+set -e
+printf 'CASE pgid-eperm-reparented-live done %ss exit %s\n' "$((SECONDS - prl_t0))" "$prl_code" >&2
+prl_pid=$(tr -dc '0-9' < "$tmp/rp-live.pid" 2>/dev/null || true)
+if [[ -n $prl_pid ]]; then
+  # Only while it is still that perl child, never a reused pid.
+  case $(ps -o args= -p "$prl_pid" 2>/dev/null) in
+    *'sleep 300'*) kill -KILL "$prl_pid" 2>/dev/null || true ;;
+  esac
+fi
+[[ -n $prl_pid ]] || fail "pgid-eperm-reparented-live: child never started"
+[[ $prl_code -ne 142 ]] || fail "pgid-eperm-reparented-live hung (exit 142)"
+[[ $prl == *'pgid) '*" failed: "*"Operation not permitted"* ]] \
+  || fail "pgid-eperm-reparented-live: EPERM with a live re-parented member was not reported"
 
 echo "OK: UI launch watchdog script tests"
