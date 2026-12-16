@@ -2438,10 +2438,12 @@ private struct FoldedToolbar: View {
             HStack(spacing: 8) {
                 FoldedStationChip(heading: heading, action: onQueue)
                 if showsWorkspaceButtons {
+                    // Same VoiceOver reading as the rails: label "Queue", next song as the value. -Nova
                     FoldedToolbarButton(systemImage: "list.bullet",
-                                        label: upNext.first.map { "Up next: \($0.title) by \($0.artistName)" } ?? "Up next: nothing queued",
+                                        label: DuoVerticalRail.queueLabel(upNext),
                                         hint: "Opens the queue, tuner and connections",
                                         identifier: "queue.affordance", action: onQueue)
+                    .accessibilityValue(DuoVerticalRail.queueValue(upNext))
                     FoldedToolbarButton(systemImage: "slider.horizontal.3", label: "Tune station",
                                         hint: "Opens the tuner. Music continues.",
                                         identifier: "transport.tune", action: onTune)
@@ -2894,8 +2896,9 @@ private struct FoldedMoreMenu: View {
                 Button(action: items.onQueue) {
                     Label("Queue", systemImage: "list.bullet")
                 }
-                .accessibilityLabel(items.upNext.first.map { "Queue. Up next: \($0.title) by \($0.artistName)" }
-                                    ?? "Queue. Up next: nothing queued")
+                // VoiceOver only; the drawn "Queue" row text is unchanged. Next song as the value. -Nova
+                .accessibilityLabel(DuoVerticalRail.queueLabel(items.upNext))
+                .accessibilityValue(DuoVerticalRail.queueValue(items.upNext))
                 .accessibilityIdentifier("queue.affordance")
             case .tune:
                 Button(action: items.onTune) {
