@@ -36,6 +36,20 @@ jobs:
         continue-on-error: true
         with:
           persist-credentials: false
+      # Informational only: continue-on-error, so it can never change the verdict. It prints
+      # MINI-PREAMBLE and, on self-hosted, makes a fresh per-job TMPDIR. If checkout failed the
+      # script is missing and the step is skipped with a note. -Fry
+      - name: Runner preamble (runner, head SHA, Xcode, runtime; fresh TMPDIR)
+        continue-on-error: true
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -x ios/scripts/ci-mini-preamble.sh ]; then
+            ios/scripts/ci-mini-preamble.sh mini-preflight
+          else
+            echo "MINI-PREAMBLE skipped: ios/scripts/ci-mini-preamble.sh missing (checkout failed?)"
+          fi
       - name: Preflight checks (disk, temp dir, Xcode 26.6, Swift 6.3)
         id: preflight
         run: |
@@ -56,6 +70,13 @@ jobs:
         env:
           PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
         run: printf 'mini unhealthy - %s\n' "$PREFLIGHT_REASON"
+      - name: Clean-start cleanup (remove this job's fresh TMPDIR)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -x ios/scripts/ci-mini-clean-finish.sh ]; then
+            ios/scripts/ci-mini-clean-finish.sh
+          fi
 
   # Hosted. Cancels this whole run if the preflight job has not finished in WAIT_SECONDS
   # (mini offline, busy or hung), so no run is left queued for 24 h. Cancelling the run also
