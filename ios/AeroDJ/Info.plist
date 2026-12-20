@@ -30,8 +30,8 @@
 			</array>
 		</dict>
 	</dict>
-	<!-- #465 item 7: the on-air Live Activity (AeroDJWidgets). Inert until that extension is
-	     embedded: NowPlayingSurfaces checks for it before requesting anything. -->
+	<!-- #465 item 7: the on-air Live Activity (AeroDJWidgets). The extension is embedded in
+	     AeroDJ.app/PlugIns (project.yml); NowPlayingSurfaces decides when to request one. -->
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>

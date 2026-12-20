@@ -131,7 +131,17 @@ struct AppDependencies {
         djSession.purger = purger
         // #199: artist and song facts from the Apple Music catalog (MusicKit) only.
         djSession.catalogFactsSource = MusicKitCatalogFactsSource()
+        #if DEBUG
         precondition(djSession.isWiredForPurge, "purger and stop hook are set before playback")
+        #else
+        // Release: never crash at launch over the wiring check. Re-apply the same wiring instead.
+        if djSession.purger == nil { djSession.purger = purger }
+        if djSession.onBreakMustStop == nil {
+            djSession.onBreakMustStop = { [interlude] reason, afterTrack in
+                interlude.stopCurrentInterlude(reason: reason, afterTrack: afterTrack)
+            }
+        }
+        #endif
         let connections = ConnectionsModel(
             station: station,
             sourceReader: composition.sourceReader,
@@ -301,7 +311,15 @@ struct AppDependencies {
             interlude.stopCurrentInterlude(reason: reason, afterTrack: afterTrack)
         }
         guard speechStop.canPlay, let hook = speechStop.onBreakMustStop else {
+            #if DEBUG
             preconditionFailure("speech stop hook is installed before a clip can play")
+            #else
+            // Release: never crash. Install the same stop hook that arm would have stored.
+            session.onBreakMustStop = { [interlude] reason, afterTrack in
+                interlude.stopCurrentInterlude(reason: reason, afterTrack: afterTrack)
+            }
+            return interlude
+            #endif
         }
         session.onBreakMustStop = hook
         return interlude
