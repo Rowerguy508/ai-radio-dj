@@ -25,6 +25,9 @@ struct DuoStationsNowPlaying: Equatable {
     var transport: TransportState
     var startTimedOut: Bool
     var canSeek: Bool
+    /// #804 (-Nova): the station's queue ran to its end (`PlaybackSnapshot.queueFinished`).
+    /// Read only by the featured card's button action, never by what the card draws.
+    var queueFinished: Bool
 
     init(snapshot: PlaybackSnapshot) {
         stationID = snapshot.station?.id
@@ -36,6 +39,7 @@ struct DuoStationsNowPlaying: Equatable {
         transport = snapshot.transport
         startTimedOut = snapshot.startTimedOut
         canSeek = snapshot.canSeek
+        queueFinished = snapshot.queueFinished
     }
 }
 
@@ -873,7 +877,15 @@ struct DuoStationsFeatured: View {
                 }
                 Spacer(minLength: 8)
                 Button {
-                    if playing { onOpenPlayer(station.id) } else { onSelect(station.id) }
+                    // #804 (-Nova): after the station finishes the card still reads as playing, but
+                    // the button takes the tile/row route, which opens it and starts it again (#778).
+                    // Playing and paused keep opening the player only. The label is unchanged.
+                    if DuoStationsLayout.featuredButtonOpensPlayerOnly(featuredIsPlaying: playing,
+                                                                      queueFinished: nowPlaying.queueFinished) {
+                        onOpenPlayer(station.id)
+                    } else {
+                        onSelect(station.id)
+                    }
                 } label: {
                     Text(playing ? "Open player" : "Play")
                         .font(.subheadline.weight(.bold))
