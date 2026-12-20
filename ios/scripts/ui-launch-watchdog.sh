@@ -976,7 +976,16 @@ stop_lost_logger() {
   : > "$work/log_lost"
   # Unblock anyone stuck in open() on the fifo now that there is no reader.
   if [[ -p $work/out ]]; then
-    perl -e 'alarm 2; sysopen(F, $ARGV[0], 0) or exit 0; sleep 2' "$work/out" &
+    # Detach the unblocker from our stdout/stderr. It lives until its
+    # alarm (2s), and a caller that captures the watchdog through a pipe
+    # (the tests' command substitution) waits for every holder of that
+    # pipe, so an inherited stdout kept CASE pgid-eperm-exited open after
+    # the watchdog had exited (Duo job 153382844153: 480s, then the step's
+    # 20 minute timeout in the next case). Drop the event-fifo fds too.
+    (
+      close_fds 6 7 8 10 11
+      exec perl -e 'alarm 2; sysopen(F, $ARGV[0], 0) or exit 0; sleep 2' "$work/out"
+    ) </dev/null >/dev/null 2>&1 &
   fi
   stop_command_tree
 }
