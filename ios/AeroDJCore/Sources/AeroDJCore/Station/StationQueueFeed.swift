@@ -218,6 +218,14 @@ public final class StationQueueFeed<Item: Sendable> {
     private var lookedUpOpenerSeed: [StationQueueKey: (songID: String, seed: Int)] = [:]
     /// #418: a station does not open with any of its last `openerMemory` openers while it has another.
     static var openerMemory: Int { 3 }
+    /// #418: song IDs played in the current session of each station, oldest first.
+    /// `recentlyPlayed` is only the queue now playing, so a song from the queue before that
+    /// was eligible again on the next refill. This remembers them until the session ends.
+    /// Two default queues (`StationPoolBuilder.Options.limit` is 50): the one playing and the
+    /// one before it. Older than that, the oldest ID is dropped. In memory only. Not saved,
+    /// not logged, and not sent anywhere.
+    private var sessionPlayed: [StationQueueKey: [String]] = [:]
+    static var sessionPlayedCapacity: Int { 100 }
     /// #442: song ID -> artist key (`StationCandidate.artistKey`) from recent builds and first-song
     /// lookups, so the background fill can keep `artistGap` from the song a fast start played.
     /// Bounded; in memory only, never logged or saved.
@@ -305,6 +313,75 @@ public final class StationQueueFeed<Item: Sendable> {
         return opts
     }
 
+    /// Remembers `ids` on `key`, oldest first. IDs already recorded stay where they are.
+    /// Newly seen IDs are appended in sorted order so a replayed seed stays deterministic
+    /// (the played-song closure is a set, so it has no order of its own). Past `sessionPlayedCapacity`,
+    /// the oldest IDs are dropped. Nothing here is logged or stored.
+    private func recordPlays(_ ids: Set<String>, for key: StationQueueKey) {
+        guard !ids.isEmpty else { return }
+        var list = sessionPlayed[key] ?? []
+        let known = Set(list)
+        let novel = ids.filter { !known.contains($0) }.sorted()
+        guard !novel.isEmpty else { return }
+        list.append(contentsOf: novel)
+        let overflow = list.count - Self.sessionPlayedCapacity
+        if overflow > 0 { list.removeFirst(overflow) }
+        sessionPlayed[key] = list
+    }
+
+    /// The station session for `key` is over (a stop, a switch, a new station, or a finished queue).
+    private func endStationSession(_ key: StationQueueKey?) {
+        guard let key else { return }
+        sessionPlayed[key] = nil
+    }
+
+    /// Builds with this session's played songs left out, then lets the oldest of those back in
+    /// until the queue can fill or none remain. `options.excludedSongIDs` (the current queue's
+    /// recently played songs, plus any caller exclusions) stays excluded.
+    private func buildAvoidingSessionRepeats(_ pool: StationCandidatePool, configuration: StationConfiguration,
+                                            key: StationQueueKey, options opts: StationPoolBuilder.Options) -> [StationCandidate] {
+        let hard = opts.excludedSongIDs
+        var soft = (sessionPlayed[key] ?? []).filter { !hard.contains($0) }
+        while true {
+            var attempt = opts
+            attempt.excludedSongIDs = hard.union(soft)
+            let picks = StationPoolBuilder.build(pool, configuration: configuration, options: attempt)
+            if picks.count >= attempt.limit || soft.isEmpty { return picks }
+            soft.removeFirst()
+        }
+    }
+
+    /// Drops songs played this session. If that would leave fewer than `minimum`, the oldest
+    /// played songs are let back in first until the list fills or nothing is left to relax.
+    private func droppingSessionRepeats(_ items: [Item], key: StationQueueKey, minimum: Int) -> [Item] {
+        var soft = sessionPlayed[key] ?? []
+        func kept(_ blocked: [String]) -> [Item] {
+            let ids = Set(blocked)
+            return items.filter { item in songID(item).map { !ids.contains($0) } ?? true }
+        }
+        var result = kept(soft)
+        while result.count < minimum, !soft.isEmpty {
+            soft.removeFirst()
+            result = kept(soft)
+        }
+        return result
+    }
+
+    /// Songs not played this session, in their existing order. When every song was played,
+    /// the oldest comes first so a station with nothing else left can still open.
+    private func songsAvailableThisSession(_ items: [Item], key: StationQueueKey) -> [Item] {
+        let session = sessionPlayed[key] ?? []
+        guard !session.isEmpty else { return items }
+        let blocked = Set(session)
+        let open = items.filter { songID($0).map { !blocked.contains($0) } ?? true }
+        if !open.isEmpty { return open }
+        return items.sorted { a, b in
+            let left = songID(a).flatMap { session.firstIndex(of: $0) } ?? Int.max
+            let right = songID(b).flatMap { session.firstIndex(of: $0) } ?? Int.max
+            return left < right
+        }
+    }
+
     /// Songs staged for the next hand-off (count only), `nil` when nothing is staged.
     public var stagedCount: Int? { staged?.items.count }
     public var stagedKey: StationQueueKey? { staged?.key }
@@ -366,6 +443,7 @@ public final class StationQueueFeed<Item: Sendable> {
             return .skipped(.noSeeds)
         }
         let bias = currentRatings(for: key)
+        if playingKey == key { recordPlays(recentlyPlayed(), for: key) }
         if let s = staged, isCurrent(s.key, s.revision, against: key, bias.revision) { return .unchanged }
         if let b = building, isCurrent(b.key, b.revision, against: key, bias.revision) { return .unchanged }
         generation += 1
@@ -377,7 +455,7 @@ public final class StationQueueFeed<Item: Sendable> {
         var opts = buildOptions(for: key, seed: nextBuildSeed(for: key))
         opts.excludedSongIDs = options.excludedSongIDs.union(recentlyPlayed())
         opts.ratings = bias
-        let picks = StationPoolBuilder.build(pool, configuration: config, options: opts)
+        let picks = buildAvoidingSessionRepeats(pool, configuration: config, key: key, options: opts)
         guard !picks.isEmpty else { return finish(mine, .emptyPool, failed: pool.failedLookups) }
         let items = await materialize(picks)
         guard mine == generation else { return superseded() }
@@ -480,12 +558,13 @@ public final class StationQueueFeed<Item: Sendable> {
         var one = config
         one.seeds = [seed]
         one.reach = .only
+        if playingKey == key { recordPlays(recentlyPlayed(), for: key) }
         let pool = await resolver.resolve(seeds: [seed], reach: .only, affinity: [])
         var opts = buildOptions(for: key, seed: buildSeed)
         opts.limit = 3
         opts.excludedSongIDs = options.excludedSongIDs.union(recentlyPlayed())
         opts.ratings = bias
-        let picks = StationPoolBuilder.build(pool, configuration: one, options: opts)
+        let picks = buildAvoidingSessionRepeats(pool, configuration: one, key: key, options: opts)
         guard !picks.isEmpty else { return nil }
         rememberArtists(of: picks)
         let items = await materialize(picks)
@@ -558,9 +637,10 @@ public final class StationQueueFeed<Item: Sendable> {
         }
         let candidates: [Item]
         if !stagedSongs.isEmpty {
-            candidates = stagedSongs
+            candidates = songsAvailableThisSession(stagedSongs, key: key)
         } else {
-            candidates = cachedOpeners[key]?.filter { mayOpen(with: $0, key: key) } ?? []
+            let cached = cachedOpeners[key]?.filter { mayOpen(with: $0, key: key) } ?? []
+            candidates = songsAvailableThisSession(cached, key: key)
         }
         return firstAvailableOpener(candidates, key: key)
     }
@@ -573,6 +653,7 @@ public final class StationQueueFeed<Item: Sendable> {
     @discardableResult
     public func fastStartBegan(with song: Item, active: StationConfiguration) -> Bool {
         guard let key = StationQueueKey(active) else { return false }
+        if key != playingKey { endStationSession(key) }
         pendingHandOff = PendingHandOff(trigger: .idleStart, key: key, revision: currentRatings(for: key).revision,
                                         items: [], previousKey: playingKey, previousReported: queueStartReported,
                                         openerID: songID(song))
@@ -668,7 +749,12 @@ public final class StationQueueFeed<Item: Sendable> {
     public func queueStarted(for committed: StationConfiguration, songCount: Int? = nil) {
         // A newer queue (a tap) owns playback: an earlier hand-off's late failure restores nothing.
         pendingHandOff = nil
-        playingKey = StationQueueKey(committed)
+        let nextKey = StationQueueKey(committed)
+        if nextKey != playingKey {
+            endStationSession(playingKey)
+            endStationSession(nextKey)
+        }
+        playingKey = nextKey
         queueStartReported = true
         if let songCount, songCount <= refillLead { prefetch(committed) }
     }
@@ -696,7 +782,10 @@ public final class StationQueueFeed<Item: Sendable> {
                                  playbackMayStart: Bool, sameSong: (Item, Item) -> Bool) -> [Item]? {
         if let switched = takeForBoundary(active: active, playbackMayStart: playbackMayStart) { return switched }
         let next = finishedIndex + 1
-        guard queue.indices.contains(next) else { return nil }
+        guard queue.indices.contains(next) else {
+            endStationSession(playingKey)
+            return nil
+        }
         if queue.count - next <= refillLead { prefetch(active) }
         guard next == queue.count - 1 else { return nil }
         return takeForRefill(lastSong: queue[next], queue: queue, active: active,
@@ -707,6 +796,7 @@ public final class StationQueueFeed<Item: Sendable> {
     func takeForRefill(lastSong: Item, queue: [Item], active: StationConfiguration,
                        playbackMayStart: Bool, sameSong: (Item, Item) -> Bool) -> [Item]? {
         guard let key = StationQueueKey(active) else { return keep(.refill, .noStation) }
+        if playingKey == key { recordPlays(recentlyPlayed(), for: key) }
         guard playbackMayStart else { return keep(.refill, .playbackHeld) }
         guard let ready = staged, ready.key == key else {
             prefetch(active)
@@ -717,7 +807,8 @@ public final class StationQueueFeed<Item: Sendable> {
         // screened: a song excluded since (never, held tired) is dropped as it is handed over.
         if ready.revision != currentRatings(for: key).revision { prefetch(active) }
         let allowed = screened(ready.items, for: key)
-        let fresh = allowed.filter { item in !queue.contains { sameSong($0, item) } }
+        let notAlreadyQueued = allowed.filter { item in !queue.contains { sameSong($0, item) } }
+        let fresh = droppingSessionRepeats(notAlreadyQueued, key: key, minimum: 1)
         guard !fresh.isEmpty else {
             staged = nil
             prefetch(active)
@@ -797,6 +888,7 @@ public final class StationQueueFeed<Item: Sendable> {
             prefetch(active)
             return keep(trigger, .notReady)
         }
+        if key != playingKey { endStationSession(key) }
         // Fry nit 1 (PR B): a failed start restores the screened list, never the unscreened build.
         pendingHandOff = PendingHandOff(trigger: trigger, key: key, revision: ready.revision, items: items,
                                         previousKey: playingKey, previousReported: queueStartReported,
@@ -818,7 +910,12 @@ public final class StationQueueFeed<Item: Sendable> {
     public func handOffFinished(_ result: StationHandOffResult) {
         guard let handOff = pendingHandOff else { return }
         pendingHandOff = nil
-        guard result == .failed else { return }
+        guard result == .failed else {
+            // The station we left is done. The station we started keeps whatever it has
+            // played since this hand-off began.
+            if handOff.previousKey != handOff.key { endStationSession(handOff.previousKey) }
+            return
+        }
         playingKey = handOff.previousKey
         queueStartReported = handOff.previousReported
         if staged == nil { staged = (handOff.key, handOff.revision, handOff.items) }
