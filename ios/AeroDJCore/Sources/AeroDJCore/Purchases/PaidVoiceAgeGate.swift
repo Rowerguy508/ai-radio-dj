@@ -53,6 +53,107 @@ public enum PaidVoiceAgeKeychain {
     public static let accessibilityName = "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"
 }
 
+/// The three Keychain calls `PaidVoiceAgeKeychainStorage` makes, as plain status codes and data,
+/// so the checked write path and its fail-closed latch run the same in Linux tests and on Apple
+/// platforms. Status codes are OSStatus values (errSecSuccess is 0, errSecItemNotFound is -25300).
+struct PaidVoiceAgeKeychainOps: Sendable {
+    static let success: Int32 = 0
+    static let itemNotFound: Int32 = -25300
+
+    /// Deletes the item. Returns the status.
+    var delete: @Sendable () -> Int32
+    /// Adds the item with the given value. Returns the status.
+    var add: @Sendable (String) -> Int32
+    /// Reads the item. Returns the status and, on success, the stored string.
+    var copy: @Sendable () -> (Int32, String?)
+
+    #if canImport(Security)
+    /// The real Keychain, for the item described by `PaidVoiceAgeKeychain`.
+    static let live = PaidVoiceAgeKeychainOps(
+        delete: { Int32(SecItemDelete(KeychainPaidVoiceAgeStorage.query() as CFDictionary)) },
+        add: { value in Int32(SecItemAdd(KeychainPaidVoiceAgeStorage.addAttributes(value) as CFDictionary, nil)) },
+        copy: {
+            var q = KeychainPaidVoiceAgeStorage.query()
+            q[kSecReturnData as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            var out: CFTypeRef?
+            let status = SecItemCopyMatching(q as CFDictionary, &out)
+            guard status == errSecSuccess, let data = out as? Data else { return (Int32(status), nil) }
+            return (Int32(status), String(data: data, encoding: .utf8))
+        })
+    #endif
+}
+
+/// The checked Keychain read/write path for the age answer.
+///
+/// Every write deletes first, then (unless clearing) adds. A delete counts as done only on
+/// success or item-not-found; an add only on success. The result is then read back and must
+/// match what was written. If a clear or a "no" cannot be confirmed, a stale "yes" may still be
+/// in the Keychain, so the storage latches fail-closed: reads answer nil (.unanswered, never
+/// .adult) until a later write is confirmed. The latch is process-wide because
+/// `PaidVoiceAgeStore.live` makes a new storage for every store. It is not persisted: after a
+/// relaunch a stale "yes" would be read again.
+final class PaidVoiceAgeKeychainStorage: PaidVoiceAgeStorage, @unchecked Sendable {
+    static let shared = PaidVoiceAgeKeychainStorage(ops: {
+        #if canImport(Security)
+        PaidVoiceAgeKeychainOps.live
+        #else
+        // No Keychain off Apple platforms: nothing stored, and every write fails closed.
+        PaidVoiceAgeKeychainOps(delete: { -1 }, add: { _ in -1 }, copy: { (PaidVoiceAgeKeychainOps.itemNotFound, nil) })
+        #endif
+    }())
+
+    private let ops: PaidVoiceAgeKeychainOps
+    private let lock = NSLock()
+    private var failClosed = false
+
+    init(ops: PaidVoiceAgeKeychainOps) { self.ops = ops }
+
+    /// True while a clear or a "no" could not be confirmed in the Keychain.
+    var isFailClosed: Bool { lock.withLock { failClosed } }
+
+    private func stored() -> String? {
+        let (status, value) = ops.copy()
+        guard status == PaidVoiceAgeKeychainOps.success else { return nil }
+        return value
+    }
+
+    func readAnswer() -> String? {
+        lock.withLock {
+            if failClosed { return nil }
+            return stored()
+        }
+    }
+
+    func writeAnswer(_ value: String?) {
+        lock.withLock {
+            let deleteStatus = ops.delete()
+            let deleted = deleteStatus == PaidVoiceAgeKeychainOps.success
+                || deleteStatus == PaidVoiceAgeKeychainOps.itemNotFound
+            var confirmed = false
+            if deleted {
+                if let value {
+                    if ops.add(value) == PaidVoiceAgeKeychainOps.success {
+                        confirmed = stored() == value
+                    }
+                } else {
+                    let (status, back) = ops.copy()
+                    confirmed = status == PaidVoiceAgeKeychainOps.itemNotFound
+                        || (status == PaidVoiceAgeKeychainOps.success && back == nil)
+                }
+            }
+            if confirmed {
+                failClosed = false
+            } else if value != "yes" {
+                // A clear or a "no" that is not confirmed: never let a stale "yes" count.
+                failClosed = true
+            }
+            // An unconfirmed "yes" leaves the latch as it was, and reads back whatever is stored
+            // (not "yes" unless it already was), so it never turns a latched state into .adult.
+        }
+    }
+}
+
 #if canImport(Security)
 /// The live storage: the Keychain item described by `PaidVoiceAgeKeychain`.
 public struct KeychainPaidVoiceAgeStorage: PaidVoiceAgeStorage {
@@ -76,20 +177,10 @@ public struct KeychainPaidVoiceAgeStorage: PaidVoiceAgeStorage {
         return q
     }
 
-    public func readAnswer() -> String? {
-        var q = Self.query()
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
+    public func readAnswer() -> String? { PaidVoiceAgeKeychainStorage.shared.readAnswer() }
 
-    public func writeAnswer(_ value: String?) {
-        SecItemDelete(Self.query() as CFDictionary)
-        guard let value else { return }
-        SecItemAdd(Self.addAttributes(value) as CFDictionary, nil)
-    }
+    /// Checked: see `PaidVoiceAgeKeychainStorage`. The signature is unchanged.
+    public func writeAnswer(_ value: String?) { PaidVoiceAgeKeychainStorage.shared.writeAnswer(value) }
 }
 #endif
 
