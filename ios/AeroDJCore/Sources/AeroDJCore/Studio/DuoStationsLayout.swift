@@ -370,6 +370,17 @@ public enum DuoStationsLayout {
         return 0
     }
 
+    /// #804 (-Nova): C's featured card button. True: open the player only (`onOpenPlayer`).
+    /// False: the tile/row route (`onSelect`), which opens the station and starts it (#454).
+    /// The featured station's button opens the player only while that station is still the
+    /// player's station and its queue has not run to its end; playing and paused both qualify.
+    /// Once the queue finished (`PlaybackSnapshot.queueFinished`), the station is still the
+    /// player's station, so the card keeps its playing look, but the button restarts it.
+    /// A card that is not the playing station (nothing has played) always starts its station.
+    public static func featuredButtonOpensPlayerOnly(featuredIsPlaying: Bool, queueFinished: Bool) -> Bool {
+        featuredIsPlaying && !queueFinished
+    }
+
     /// VoiceOver for the rail's top slot on Stations.
     public static func thumbnailLabel(stationName: String?) -> String {
         guard let stationName, !stationName.isEmpty else { return "Open player, nothing playing" }
