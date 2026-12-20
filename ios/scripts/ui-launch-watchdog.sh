@@ -784,7 +784,11 @@ group_gone_or_zombie() {
   local g=$1 raw rc
   raw=$(ps_bounded -Ao pid=,state=,pgid= 2>/dev/null)
   rc=$?
-  if (( rc != 0 )) || [[ -z ${raw//[[:space:]]/} ]]; then
+  # Do not use ${raw//[[:space:]]/} here: macOS bash 3.2's global pattern
+  # substitution scales super-quadratically on full ps -Ao output (100-400s
+  # at 100% CPU; Duo job 156396964239). Empty raw returns 1 directly and
+  # awk's NF { rows = 1 } rejects whitespace-only output.
+  if (( rc != 0 )) || [[ -z $raw ]]; then
     return 1
   fi
   printf '%s\n' "$raw" | awk -v g="$g" '
