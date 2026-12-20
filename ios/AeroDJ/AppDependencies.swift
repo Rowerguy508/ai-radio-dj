@@ -129,6 +129,7 @@ struct AppDependencies {
         let purger = NarrationPurger(cache: voice.cache, preparer: preparer, session: djSession)
         // The same purger handles sources that expire mid-show (checked at each song boundary).
         djSession.purger = purger
+        predecodeGapBreaks(preparer: preparer, purger: purger, interlude: interlude) // #526 G3
         // #199: artist and song facts from the Apple Music catalog (MusicKit) only.
         djSession.catalogFactsSource = MusicKitCatalogFactsSource()
         #if DEBUG
@@ -255,6 +256,7 @@ struct AppDependencies {
         let purger = NarrationPurger(cache: voice.cache, preparer: preparer, session: djSession)
         // The same purger handles sources that expire mid-show (checked at each song boundary).
         djSession.purger = purger
+        predecodeGapBreaks(preparer: preparer, purger: purger, interlude: interlude) // #526 G3
         precondition(djSession.isWiredForPurge, "purger and stop hook are set before playback")
         let connections = ConnectionsModel(
             station: station,
@@ -301,6 +303,46 @@ struct AppDependencies {
     /// Armed here, while the session and the interlude player are created, so the
     /// hook is already non-nil when a clip can play. PlayerView must not assign it again.
     /// Fry #73 owns the stored property and the `purge` call.
+    /// #526 G3 (-Nova): when the preparer reports boundary `k` rendered, decode its clips ahead of
+    /// the boundary (`readyClips` reads without taking, so the hand-out is unchanged). No session
+    /// call. `play` reuses them only for the same boundary and bytes, and abandon clears them.
+    private static func predecodeGapBreaks(preparer: DJBreakPreparer, purger: NarrationPurger,
+                                          interlude: InterludePlaybackAdapter) {
+        Task {
+            await preparer.observe { event in
+                // Echo's pre-review (-Nova): a revoke or purge drops that boundary's prepared break
+                // and reports it skipped; its pre-decoded players go with it.
+                if case .skipped(let k, let reason) = event {
+                    Task { @MainActor in
+                        // A revoke or a purge drops every pre-decoded clip (and any read in flight).
+                        // Atlas's pre-review (-Nova): so does a cancel (station change, queue
+                        // replaced, stop) and a cut song (`.notNaturalBoundary`), each even when
+                        // nothing is stored yet, because the read for `k` may still be in flight.
+                        // Any other skip drops them only when it is for their own boundary.
+                        if reason == .cancelled || reason == .notNaturalBoundary
+                            || reason == .sourceRevoked || reason == .paidVoiceRevoked
+                            || interlude.gapPredecodedAfterTrack == k {
+                            interlude.clearPredecodedGapBreak()
+                        }
+                    }
+                    return
+                }
+                guard case .prepared(let k, _, _) = event else { return }
+                Task { @MainActor in
+                    let revocation = interlude.gapPredecodeRevocation
+                    guard let clips = await preparer.readyClips(afterTrack: k) else { return }
+                    interlude.predecodeGapBreak(clips: clips, afterTrack: k, ifNotRevokedSince: revocation)
+                }
+            }
+        }
+        // Echo's pre-review (-Nova): every completed purge (consent withdrawal, item deletion,
+        // purge-all / `PersonalDataReset`) is published on the purger's feed; drop the
+        // pre-decoded clips then, even when no break was on air.
+        Task { @MainActor in
+            for await _ in purger.feed.updates() { interlude.clearPredecodedGapBreak() }
+        }
+    }
+
     private static func makeInterlude(session: DJBreakSession, playback: MusicKitService,
                                       dj: DJPresentationStore) -> InterludePlaybackAdapter {
         let interlude = InterludePlaybackAdapter(music: playback)

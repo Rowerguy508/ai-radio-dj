@@ -16,6 +16,16 @@ import OSLog
 final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private let music: MusicKitService
     private var clipPlayer: AVAudioPlayer?
+    /// #526 G3 (-Nova): gap-break clip players decoded before the boundary, consumed by `play`.
+    private var gapPredecode = GapBreakPredecodeCache<AVAudioPlayer>()
+    /// #526 G3, Echo's pre-review (-Nova): bumped whenever the pre-decoded clips are dropped
+    /// (consent revoke, personal-data purge, abandon, refused admission, cancelled pending play,
+    /// media services reset), so a pre-decode read that started before it stores nothing.
+    /// Atlas's pre-review (-Nova): every drop goes through `clearPredecodedGapBreak()`, so a drop
+    /// while `readyClips` is still in flight (nothing stored yet) is not undone by that read.
+    private(set) var gapPredecodeRevocation = 0
+    /// The boundary the pre-decoded clips belong to. Nil when nothing is stored.
+    var gapPredecodedAfterTrack: Int? { gapPredecode.afterTrack }
     private var queue: [AVAudioPlayer] = []
     private var finish: CheckedContinuation<Void, Never>?
     private var timeout: Task<Void, Never>?
@@ -134,9 +144,39 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
         pendingPlay.handOut(afterTrack: afterTrack)
     }
 
+    /// #526 G3 (-Nova): decodes boundary `k`'s rendered gap-break clips ahead of the boundary, as
+    /// talk-over does in `decodeTalkover`, so the AirPlay gap break does not decode before its
+    /// first word. Only `AVAudioPlayer(data:)`: no `prepareToPlay()` (it activates the session,
+    /// Apple doc) and no `AVAudioSession` call, so music playback and the route are untouched.
+    /// Replaces any earlier pre-decode. `play` reuses a player only for the same boundary and
+    /// the same clip bytes; anything else is decoded at play, as before.
+    func predecodeGapBreak(clips: [Data], afterTrack k: Int) {
+        gapPredecode.store(afterTrack: k, clips: clips, players: decodeTalkover(clips))
+    }
+
+    /// #526 G3, Echo's pre-review (-Nova): drops every pre-decoded player now and invalidates
+    /// pre-decode reads still in flight. The one way the pre-decoded clips are dropped (Atlas's
+    /// pre-review): abandon, refused admission, cancelled pending play and media services reset
+    /// call it too, so each of them also bumps `gapPredecodeRevocation`.
+    func clearPredecodedGapBreak() {
+        gapPredecodeRevocation += 1
+        gapPredecode.clear()
+    }
+
+    /// #526 G3, Echo's pre-review (-Nova): stores a pre-decode read at `revocation`
+    /// (`gapPredecodeRevocation` before the read). False, storing nothing, if a revoke or purge
+    /// cleared the cache since.
+    @discardableResult
+    func predecodeGapBreak(clips: [Data], afterTrack k: Int, ifNotRevokedSince revocation: Int) -> Bool {
+        guard revocation == gapPredecodeRevocation else { return false }
+        predecodeGapBreak(clips: clips, afterTrack: k)
+        return true
+    }
+
     /// The boundary handed a break out and then found nothing to say.
     /// Drops that hand-out, including a stop that arrived during preparation.
     func abandonHandOut() {
+        clearPredecodedGapBreak() // #526 G3 (Atlas): also invalidates a pre-decode read in flight
         let abandoned = pendingPlay.handedOutTrack
         pendingPlay.abandonHandOut()
         // Echo's #410 nit 2 (-Fry): the stage staged for that hand-out goes with it.
@@ -191,6 +231,7 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
             afterTrack: afterTrack
         )
         guard admission.startAudio else {
+            clearPredecodedGapBreak() // #526 G3: a break that will not start drops its pre-decoded clips
             attribution.breakNotPlayed(afterTrack: afterTrack, whileAnotherSpeaks: isSpeaking)
             _ = pendingPlay.stop(reason: .interruption, afterTrack: nil, mayAutoResume: false)
             _ = pendingPlay.admit(mayAutoResume: false)
@@ -201,7 +242,10 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
         }
         // Decode while the play is pending. A revoke blocked on the main actor runs at the
         // yield, before any clip player is created.
-        let players = clips.compactMap { try? AVAudioPlayer(data: $0) }
+        // #526 G3 (-Nova): a clip pre-decoded for this boundary is reused; any other is decoded
+        // now, as before. The take empties the cache, so no pre-decoded player outlives this play.
+        let predecoded = gapPredecode.take(afterTrack: afterTrack, clips: clips)
+        let players = zip(clips, predecoded).compactMap { clip, ready in ready ?? (try? AVAudioPlayer(data: clip)) }
         await Task.yield()
         let admitted = pendingPlay.admit(mayAutoResume: music.mayAutoResume)
         guard admitted.startAudio else {
@@ -240,6 +284,7 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
     /// The break was handed out and audio will not start. Reports `.failed` for `afterTrack`
     /// and returns the boundary transition to music. Does not resume the player.
     private func abandonUnplayedBreak(_ reason: HandedOutBreakSkip, afterTrack: Int, skip: DJBreakSkipReason) {
+        clearPredecodedGapBreak() // #526 G3 (Atlas): also invalidates a pre-decode read in flight
         pendingPlay.abandonHandOut()
         attribution.breakNotPlayed(afterTrack: afterTrack, whileAnotherSpeaks: isSpeaking)
         let report = HandedOutBreakReport.skipped(reason, afterTrack: afterTrack, mayAutoResume: music.mayAutoResume)
@@ -430,6 +475,9 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
     /// because the session hook was nil, is outside this guarantee.
     nonisolated func stopCurrentInterlude(reason: InterludeStopReason, afterTrack: Int? = nil) {
         MainActorImmediate.run {
+            // #526 G3, Echo's pre-review (-Nova): a revoke stop drops the pre-decoded clips even
+            // while idle, where the stop itself is ignored.
+            if reason == .sourceRevoked { self.clearPredecodedGapBreak() }
             self.onStopRequested?(reason, afterTrack)
             // A tag scopes a playing stop to that afterTrack. Nil fails closed. An
             // interruption or a route removal also cancels a handed-out or pending break.
@@ -463,6 +511,7 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
     /// Resume once when the entry is still current and auto-resume is allowed. PlayerView
     /// loads the next track when this returns.
     private func cancelledPendingPlay(resumeMusic: Bool) async {
+        clearPredecodedGapBreak() // #526 G3: a cancelled pending break drops its pre-decoded clips
         attribution.breakNotPlayed(afterTrack: breakTrack, whileAnotherSpeaks: isSpeaking)
         log.notice("\(PlaybackLog.interludeStop(reason: .sourceRevoked), privacy: .public)")
         log.notice("\(PlaybackLog.breakEnd(after: self.breakTrack, result: .revoked), privacy: .public)")
@@ -501,6 +550,7 @@ final class InterludePlaybackAdapter: NSObject, ObservableObject, AVAudioPlayerD
     /// Drops all of them, so the next break decodes fresh players. Call after the break stop;
     /// idle drops nothing that is speaking. A late delegate callback finds no player.
     func discardPlayersAfterMediaServicesReset() {
+        clearPredecodedGapBreak() // #526 G3: pre-decoded players are dead after a reset too
         // Sentinel's N1: a duck the observer released (or one left by a dead session) is gone,
         // so the next talk-over cannot speak on a session that is no longer ducked.
         releaseTalkoverDuck()
