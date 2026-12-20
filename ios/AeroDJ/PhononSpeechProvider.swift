@@ -1,5 +1,7 @@
 import AeroDJCore
+#if DEBUG
 import Darwin
+#endif
 import Foundation
 import os
 
@@ -130,6 +132,9 @@ enum PhononEngineClient {
 
         private func openLocked() {
             opened = true
+            // Release: AeroDJPhonon is not embedded (project.yml), so dlopen always returned nil.
+            // Skip the dynamic load entirely; the functions stay nil and speech falls back to AVSpeech.
+            #if DEBUG
             guard let base = Bundle.main.privateFrameworksURL else { return }
             let binary = base.appendingPathComponent("AeroDJPhonon.framework/AeroDJPhonon").path
             guard let handle = dlopen(binary, RTLD_NOW | RTLD_LOCAL),
@@ -137,6 +142,7 @@ enum PhononEngineClient {
                   let synthSym = dlsym(handle, "aerodj_phonon_synthesize") else { return }
             prepareFn = unsafeBitCast(prepareSym, to: Entry.self)
             synthFn = unsafeBitCast(synthSym, to: Entry.self)
+            #endif
         }
     }
 }
