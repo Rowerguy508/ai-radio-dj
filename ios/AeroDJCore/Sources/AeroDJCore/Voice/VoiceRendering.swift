@@ -429,6 +429,8 @@ public struct FileAudioCache: AudioCache {
     let launchGate = CacheLaunchPurgeGate()
     /// #637 P1: the launch purge's deletions and `store`'s write, injectable so tests can fail them.
     let fileOps: CacheFileOps
+    /// Runtime purges that could not delete a file: withheld keys and pending retries.
+    let runtimePurges: CacheRuntimePurgeWithholding
 
     /// `maxAge` is clamped to `AudioCacheRetention.maximum` (7 days).
     /// Opening a cache whose folder already exists re-applies the excluded-from-backup flag,
@@ -457,9 +459,12 @@ public struct FileAudioCache: AudioCache {
         self.backupExclusion = backupExclusion
         self.backupExclusionLog = backupExclusionLog
         self.memoryFallback = InMemoryAudioCache(maxAge: maxAge, now: now)
+        runtimePurges = CacheRuntimePurgeWithholding(directory: directory)
         if FileManager.default.fileExists(atPath: directory.path), !applyBackupExclusion(.open) {
             diskGate.close()
-            removePersonalGroups()
+            // Same rule as the old removePersonalGroups(): personal, allLinesClipTag-only and
+            // unattributable files go; generic clips (no sources) stay.
+            purgeDisk(.allPersonal)
         }
     }
 
@@ -474,6 +479,11 @@ public struct FileAudioCache: AudioCache {
         // #82 F3: decided before the read, so a clip from an earlier launch is never served
         // while the launch purge may still delete it. Not deleted here; the purge does that.
         let withholdPersonal = launchGate.withholdsPersonal(key)
+        // A runtime purge could not delete this key (or could not list the folder): never served.
+        let withheldByPurge = diskGate.serialized { _ in
+            runtimePurges.withholds(key) { FileManager.default.fileExists(atPath: url(key).path) }
+        }
+        guard !withheldByPurge else { return nil }
         guard let clip = read(url(key)), !(withholdPersonal && clip.hasPersonalItem) else { return nil }
         // #82 F2 (#649): served only while 0 <= age <= maxAge; a future stamp is deleted, never re-stamped.
         guard AudioCacheRetention.isWithin(clip, maxAge: maxAge, now: now()) else {
@@ -494,8 +504,69 @@ public struct FileAudioCache: AudioCache {
     /// metadata is readable. A group with no readable metadata (orphaned audio, corrupt
     /// file) cannot be attributed, so every purge removes it.
     private func groups() -> [(key: String, files: [URL], clip: CachedAudio?)] {
-        Dictionary(grouping: allFiles(), by: { $0.deletingPathExtension().lastPathComponent })
+        Self.group(allFiles(), metadata: url, read: read)
+    }
+
+    private static func group(_ files: [URL], metadata url: (String) -> URL,
+                              read: (URL) -> CachedAudio?) -> [(key: String, files: [URL], clip: CachedAudio?)] {
+        Dictionary(grouping: files, by: { $0.deletingPathExtension().lastPathComponent })
             .map { key, files in (key, files, files.contains { $0.pathExtension == "json" } ? read(url(key)) : nil) }
+    }
+
+    /// The folder's regular files, or nil when it exists but cannot be listed.
+    private func listFiles() -> [URL]? {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else { return nil }
+        return entries.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false }
+    }
+
+    /// Deletes files with the checked removal. False: a file is still there.
+    private func removeChecked(_ files: [URL]) -> Bool {
+        var removed = true
+        for file in files {
+            // Already gone (a concurrent purge) counts as removed.
+            do { try fileOps.remove(file) } catch {
+                if FileManager.default.fileExists(atPath: file.path) { removed = false }
+            }
+        }
+        return removed
+    }
+
+    /// A runtime purge: checked deletions under the disk lock that orders them against a store.
+    /// Fail closed: a key with a file left is withheld from reads, and a folder that cannot be
+    /// listed keeps the purge pending and withholds every clip on disk not stored afterwards.
+    /// Either way the next `purgeExpired()` sweep tries again.
+    private func purgeDisk(_ rule: CacheRuntimePurgeWithholding.Rule) {
+        diskGate.serialized { _ in
+            guard let files = listFiles() else { runtimePurges.listingFailed(rule: rule); return }
+            var failed: Set<String> = []
+            for group in Self.group(files, metadata: url, read: read) where rule.matches(group.clip) {
+                if !removeChecked(group.files) { failed.insert(group.key) }
+            }
+            let present = Set((listFiles() ?? files).map { $0.deletingPathExtension().lastPathComponent })
+            runtimePurges.record(rule: rule, failed: failed, present: present)
+        }
+    }
+
+    /// Sweep retry of runtime purges that left files behind (or could not list the folder).
+    private func retryRuntimePurges() {
+        diskGate.serialized { _ in
+            guard runtimePurges.needsRetry else { return }
+            guard let files = listFiles() else { return }
+            let rules = runtimePurges.retryRules
+            let keys = runtimePurges.retryKeys
+            // An unreadable record quarantines every clip on disk not stored since: all of them go.
+            let quarantined = runtimePurges.isQuarantined
+            var failed: Set<String> = []
+            for group in Self.group(files, metadata: url, read: read) {
+                let targeted = (quarantined && !runtimePurges.isFresh(group.key)) || keys.contains(group.key)
+                    || (!runtimePurges.isFresh(group.key) && rules.contains { $0.matches(group.clip) })
+                if targeted, !removeChecked(group.files) { failed.insert(group.key) }
+            }
+            let present = Set((listFiles() ?? files).map { $0.deletingPathExtension().lastPathComponent })
+            runtimePurges.retried(failed: failed, present: present)
+        }
     }
 
     /// Deletes a key's metadata together with its audio, whatever the audio's extension.
@@ -505,21 +576,17 @@ public struct FileAudioCache: AudioCache {
         }
     }
 
-    private func removeGroups(where shouldRemove: (CachedAudio?) -> Bool) {
-        for group in groups() where shouldRemove(group.clip) {
-            for file in group.files { try? FileManager.default.removeItem(at: file) }
-        }
-    }
-
     public func purge(sourceItemIDs: Set<UUID>) async {
         await memoryFallback.purge(sourceItemIDs: sourceItemIDs)
-        removeGroups { clip in clip.map { !sourceItemIDs.isDisjoint(with: $0.sourceItemIDs) } ?? true }
+        purgeDisk(.sources(sourceItemIDs))
     }
 
     public func purgeExpired() async {
         // #637 P1: a launch purge that left a file behind is retried on every sweep until it
         // removes everything; the gate keeps withholding until then.
         if launchGate.needsRetry { await purgePersonalItems() }
+        // Runtime purges that left a file behind are retried on every sweep until they remove it.
+        retryRuntimePurges()
         await memoryFallback.purgeExpired()
         let t = now()
         for group in groups() {
@@ -531,7 +598,7 @@ public struct FileAudioCache: AudioCache {
 
     public func purgeAllPersonal() async {
         await memoryFallback.purgeAllPersonal()
-        removePersonalGroups()
+        purgeDisk(.allPersonal)
     }
 
     /// The launch purge: personal-item and unattributable files go; `allLinesClipTag`-only clips stay.
@@ -557,17 +624,16 @@ public struct FileAudioCache: AudioCache {
             }
         }
         if allRemoved { launchGate.finish() } else { launchGate.purgeFailed() }
-    }
-
-    /// Personal and unattributable files (the same rule as `purgeAllPersonal`), synchronously.
-    private func removePersonalGroups() {
-        removeGroups { clip in clip.map { !$0.sourceItemIDs.isEmpty } ?? true }
+        if let files = listFiles() {
+            let present = Set(files.map { $0.deletingPathExtension().lastPathComponent })
+            diskGate.serialized { _ in runtimePurges.launchPurgeListed(present: present) }
+        }
     }
 
     public func purgeClips(keepingProviders providerIDs: Set<String>) async {
         // Clips held in memory while the disk is closed obey the cloud-consent purge too.
         await memoryFallback.purgeClips(keepingProviders: providerIDs)
-        removeGroups { clip in clip.map { !providerIDs.contains($0.providerID) } ?? true }
+        purgeDisk(.keepingProviders(providerIDs))
     }
 
     /// Fail closed: if the folder could not be marked excluded from backup (on open, or now when
@@ -602,6 +668,7 @@ public struct FileAudioCache: AudioCache {
                 return true                               // handled: a miss, never old bytes
             }
             launchGate.markStored(key)                    // #82 F3: under the same lock as the purge
+            runtimePurges.stored(key)                     // the new clip replaces whatever a purge left
             return true
         }
         if !written { await memoryFallback.store(audio, for: key) }
