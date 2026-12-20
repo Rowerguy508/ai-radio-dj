@@ -733,7 +733,8 @@ jobs:
     needs: [changes, mini-route]
     if: needs.changes.outputs.ios == 'true'
     runs-on: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    timeout-minutes: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 50 }}
+    # Self-hosted 75: 30m simulator-lock wait + 25m verify + fresh sims, build/prep and cleanup overhead (was 40). Hosted stays 50. -Fry
+    timeout-minutes: ${{ (vars.AERODJ_SELF_HOSTED == '1' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 75 || 50 }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-runtime
@@ -900,9 +901,9 @@ jobs:
             exit 1
           fi
           echo "Picked simulator: name=$NAME udid=$UDID runtime=$RUNTIME"
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
-          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
       - name: Fresh simulator (self-hosted clean start)
         # Erases the picked simulator, then boots it again. Hosted is unchanged.
         # Runs only while this job holds the mini-wide simulator lock taken in the pick step. -Fry
@@ -950,7 +951,8 @@ jobs:
     # Mini when AERODJ_SELF_HOSTED=1 (all-mini) or AERODJ_MINI_STUDIO=1 (this job only),
     # and only on a same-repo pull_request. Otherwise macos-latest.
     runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 40 || 240 }}
+    # Self-hosted 150: 30m simulator-lock wait + 5m fresh sims + 5m pre-boot + 25m iPhone + 25m walkthrough + 25m iPad + build/prep and cleanup (was 40). Hosted stays 240. -Fry
+    timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 150 || 240 }}
     env:
       XCODEGEN_VERSION: 2.46.0
       DERIVED_DATA: ios/build/DerivedData-ui
@@ -1189,6 +1191,10 @@ jobs:
           fi
           xcrun simctl io "$PHONE_UDID" recordVideo --codec h264 --force "$OUT" &
           REC=$!
+          # Stop the recorder if the step exits, fails or is cancelled, so recordVideo is not left running. -Fry
+          trap 'kill -INT "$REC" 2>/dev/null || true' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           sleep 2
           # The recorder must still be running before the walkthrough starts.
           # A recorder that dies here is the Mac (disk, volume, simctl), not a Studio assertion.
