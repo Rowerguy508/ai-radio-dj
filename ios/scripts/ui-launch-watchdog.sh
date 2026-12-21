@@ -1571,6 +1571,19 @@ maybe_relaunch() {
     echo $! > "$work/relaunched_pid"
     cmd_pid=$(tr -dc '0-9' < "$work/relaunched_pid")
     unset cmd_ps_retry_at cmd_ps_retry_for cmd_ps_retry_clock
+    # Test hook only. The old leader is done once the new one is started.
+    # It used to be killed only at the very end, and only on the branch
+    # that waits for the copier. If the copier had already been reaped
+    # (copier_wait_status set), that branch was skipped and the old leader
+    # kept running its 30s sleep (Duo job 156513039426: CASE
+    # ps-relaunch-backoff 68.040s, exit 0, "the old leader was not
+    # killed"). Kill it and its group here, while its pid is still ours
+    # and cannot have been reused. Production never sets the hook.
+    old=$(tr -dc '0-9' < "$work/relaunch_old")
+    if pid_above_one "$old" && [[ $old != "$cmd_pid" ]]; then
+      kill -KILL -- "-$old" 2>/dev/null || true
+      kill -KILL "$old" 2>/dev/null || true
+    fi
   fi
 }
 # 0 when this pass should leave the loop. REAP_HOLD suppresses copier
@@ -1679,6 +1692,14 @@ if [[ -n ${DUO_LAUNCH_COPIER_KILL_DELAY:-} && -n ${copier_killer_pid:-} ]]; then
     pkill -KILL -P "$log_pid" 2>/dev/null || true
     kill -KILL "$log_pid" 2>/dev/null || true
   fi
+fi
+# Backstop: kill an old leader the relaunch or swap hook left behind,
+# also when the copier was already reaped (that branch skips the kill below).
+if [[ -s ${work:-/nonexistent}/relaunch_old ]]; then
+  kill -KILL "$(tr -dc '0-9' < "$work/relaunch_old")" 2>/dev/null || true
+fi
+if [[ -s ${work:-/nonexistent}/swap_old ]]; then
+  kill -KILL "$(tr -dc '0-9' < "$work/swap_old")" 2>/dev/null || true
 fi
 if [[ -n ${copier_wait_status:-} ]]; then
   log_status=$copier_wait_status
