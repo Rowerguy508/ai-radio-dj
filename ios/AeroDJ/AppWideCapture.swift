@@ -24,6 +24,8 @@ enum AppWideCaptureScenario: String, CaseIterable {
     case duoLandscapeLibrary
     /// #461 PR 4 (-Nova): Open-Duo Landscape (`820 × 640 pt`) horizontal two-pane Onboarding (`LocalAreaPrompt`).
     case duoLandscapeLocalArea
+    /// Cloud-voice consent sheet at Duo width. The answer callback records nothing.
+    case cloudVoiceConsent
 
     /// The scenario named in `-AeroDJStudioCaptureScenario`, if it is one of these.
     static func requested(defaults: UserDefaults = .standard) -> AppWideCaptureScenario? {
@@ -35,13 +37,14 @@ enum AppWideCaptureScenario: String, CaseIterable {
         case .duoWideLibrary, .splitNarrowLibrary, .duoLandscapeLibrary: .library
         case .duoWideStations, .duoWideStationsFold, .splitNarrowStations: .stations
         case .duoWideSettings, .splitNarrowSettings: .settings
-        case .duoWideLocalArea, .duoLandscapeLocalArea: .onboarding
+        case .duoWideLocalArea, .duoLandscapeLocalArea, .cloudVoiceConsent: .onboarding
         }
     }
 
     var input: AppWideLayout.Input {
         switch self {
         case .duoWideLibrary, .duoWideStations, .duoWideStationsFold, .duoWideSettings, .duoWideLocalArea: AppWideLayout.duoWide
+        case .cloudVoiceConsent: AppWideLayout.Input(hasRegularWidth: false, containerWidth: 374, containerHeight: 760)
         case .duoLandscapeLocalArea, .duoLandscapeLibrary: AppWideLayout.Input(hasRegularWidth: false, containerWidth: 820, containerHeight: 640, hasRegularHeight: true)
         case .splitNarrowLibrary, .splitNarrowStations, .splitNarrowSettings: AppWideLayout.splitNarrow
         }
@@ -188,15 +191,22 @@ struct AppWideCaptureView: View {
             SettingsView(isPresented: .constant(true), isTestStation: true)
                 .appWideScreen(.settings, formMargins: true)
         case .onboarding:
-            // As the Tune card presents it: a sheet, content at the top. In-memory store; the
-            // location object asks Core Location only if "Use approximate location" is tapped.
-            VStack(spacing: 0) {
-                LocalAreaPrompt(store: localAreaStore, location: localAreaLocation) {}
-                    .appWideScreen(.onboarding)
-                Spacer(minLength: 0)
+            if scenario == .cloudVoiceConsent {
+                // The real sheet. The callback does not touch the consent store.
+                CloudVoiceConsentSheet { _ in }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemBackground))
+            } else {
+                // As the Tune card presents it: a sheet, content at the top. In-memory store; the
+                // location object asks Core Location only if "Use approximate location" is tapped.
+                VStack(spacing: 0) {
+                    LocalAreaPrompt(store: localAreaStore, location: localAreaLocation) {}
+                        .appWideScreen(.onboarding)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemBackground))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(.systemBackground))
         }
     }
 }

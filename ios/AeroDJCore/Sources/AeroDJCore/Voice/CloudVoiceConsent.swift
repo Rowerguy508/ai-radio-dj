@@ -124,14 +124,16 @@ public struct CloudVoiceConsentStore: @unchecked Sendable {
 
     /// The copy version whose acceptance unlocks every DJ line (owner, Nov 9 2026: "I want it all
     /// elevenlabs."; OnAirly 2.0, #432). Version 1 said personal items never leave the device;
-    /// version 2 (#433) is superseded by v3, which adds the ElevenLabs training and retention
-    /// facts, so a v1 or v2 acceptance reads `.undecided`, sends nothing and is asked again.
-    public static let allLinesVersion = 3
+    /// version 2 (#433) was superseded by v3, which adds the ElevenLabs training and retention
+    /// facts. Version 4 corrects the location wording (a line can name the city, or places from
+    /// events and notes) and links the OnAirly privacy policy. An acceptance of v1, v2, or v3
+    /// reads `.undecided`, sends nothing and is asked again.
+    public static let allLinesVersion = 4
 
     /// What `VoiceRenderer` may send off the device (`VoiceRenderer.cloudScope`): every attributed
-    /// line once the all-lines copy (v3) is accepted, nothing otherwise. An acceptance of v1 or v2
-    /// reads `.undecided` (asked again) and so sends nothing, not even the v1 transitions, until
-    /// the listener accepts the new copy. Read straight from the store on every call. -Fry
+    /// line once the all-lines copy (v4) is accepted, nothing otherwise. An acceptance of v1, v2,
+    /// or v3 reads `.undecided` (asked again) and so sends nothing, not even the v1 transitions,
+    /// until the listener accepts the new copy. Read straight from the store on every call. -Fry
     /// #432 (-Sentinel): the grant must be of exactly `allLinesVersion`; the record is decoded
     /// once, so the state and the version it answers come from the same write (#441).
     public var scope: CloudVoiceScope {
@@ -180,8 +182,8 @@ extension VoiceRenderer {
 
 extension VoiceRenderer {
     /// #397 (-Sentinel): the launch purge for cloud clips. While consent is not granted now
-    /// (declined, never answered, or an acceptance of a superseded copy version: v2 or earlier
-    /// while v3 is current), every cached clip not rendered by an on-device, free route is
+    /// (declined, never answered, or an acceptance of a superseded copy version: v3 or earlier
+    /// while v4 is current), every cached clip not rendered by an on-device, free route is
     /// deleted. Such clips are never served (`CloudVoiceConsentCache`), but they must not wait on
     /// disk for a decline or the 7-day expiry. While consent is granted nothing is touched.
     /// Returns whether it purged. Reads `isGranted` once, at the call.
@@ -233,12 +235,14 @@ public enum CloudVoiceConsentPrompt {
 /// (OnAirly 2.0, #432, -Sentinel): the same scope, said plainly, plus the ElevenLabs facts
 /// confirmed on Nov 9 2026: model training is off for our account (R1), and ElevenLabs may still
 /// keep what it receives (zero retention is Enterprise-only, so it is never claimed).
-/// Still owner-pending and left out, not invented: the app's own Privacy Policy URL.
+/// Version 4: the location line no longer says location is never sent. Lines can name the
+/// listener's city, or places from events and notes. The OnAirly privacy policy is linked.
 public enum CloudVoiceConsentCopy {
     /// Version of the copy below. A material change must bump it (asks everyone again).
     /// 1: transitions only (#176). 2: every DJ line (#433). 3: every DJ line, with the ElevenLabs
-    /// training and retention facts (#432, `CloudVoiceConsentStore.allLinesVersion`).
-    public static let version = 3
+    /// training and retention facts (#432). 4: the same scope, with the location wording and the
+    /// OnAirly privacy policy link (`CloudVoiceConsentStore.allLinesVersion`).
+    public static let version = 4
 
     public static let title = "Use a cloud voice?"
     public static var intro: String {
@@ -247,15 +251,15 @@ public enum CloudVoiceConsentCopy {
     public static let sentHeading = "What's sent:"
     public static let sent = "the text of every DJ line. That includes your personal items (calendar events, your shared email digest and other shared items, and notes), lines about songs from your music library, the station names you type, and the news and weather lines."
     public static let neverSentHeading = "What's never sent:"
-    public static let neverSent = "your Apple ID, your contacts, your coordinates or your location itself, or anything you haven't approved for your briefing. Only the words the DJ speaks are sent, and a local news line can name your city or area."
+    public static let neverSent = "We don't send your Apple ID, contacts, or precise location, but lines can name your city or places from your events and notes."
     public static let storedHeading = "How it's stored:"
     public static let stored = "our server keeps a short technical log without the text. Model training is turned off for our ElevenLabs account, but ElevenLabs may keep the text and audio it receives under its own privacy policy."
     public static let switchBack = "You can switch back to the on-device voice at any time in Settings."
     public static let accept = "Use cloud voice"
     public static let decline = "Keep on-device voice"
     public static let privacyPolicyLabel = "Privacy Policy"
-    /// Owner-pending: no URL yet, so the link is not shown.
-    public static let privacyPolicyURL: URL? = nil
+    /// Live OnAirly privacy policy. Non-nil, so the sheet shows this link next to ElevenLabs's.
+    public static let privacyPolicyURL: URL? = URL(string: "https://onairly.app/privacy")
     public static let elevenLabsPolicyLabel = "ElevenLabs Privacy Policy"
     public static let elevenLabsPolicyURL = URL(string: "https://elevenlabs.io/privacy-policy")!
     /// Short footer under the Cloud voice toggle (§1 "Short footer").

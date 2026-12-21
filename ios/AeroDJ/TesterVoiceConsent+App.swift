@@ -4,7 +4,7 @@ import SwiftUI
 extension View {
     /// The cloud-voice consent sheet for an internal TestFlight tester build (#378 §4,
     /// `AERODJ_TESTER_VOICE`) and, since the owner's call on #433 (Nov 9 2026), the owner A/B
-    /// build (`AERODJ_OWNER_AB`, the same sheet, copy v3 since #432). A no-op in every other build, so no other
+    /// build (`AERODJ_OWNER_AB`, the same sheet, copy v4). A no-op in every other build, so no other
     /// screen or snapshot changes. -Atlas, -Fry
     @ViewBuilder func testerCloudVoiceConsent() -> some View {
         #if AERODJ_OWNER_AB
@@ -42,8 +42,8 @@ enum CloudVoiceConsentApp {
 
 #if AERODJ_OWNER_AB
 /// Owner A/B build (owner, Nov 9 2026, #433): asks once per launch, while the stored answer is
-/// undecided (never answered, or only copy v1 or v2 accepted) and a cloud voice is selected. Until
-/// "Use cloud voice" on the v3 copy (#432), the renderer's scope is `.noLines`: the owner route hears
+/// undecided (never answered, or an acceptance of copy v3 or earlier) and a cloud voice is selected. Until
+/// "Use cloud voice" on the current copy (v4), the renderer's scope is `.noLines`: the owner route hears
 /// nothing. After it, `.allLines`. -Fry
 private struct OwnerCloudVoiceConsentGate: ViewModifier {
     @MainActor private static var askedThisLaunch = false
@@ -176,11 +176,17 @@ struct TesterCloudVoiceToggleCard: View {
         }
     }
 }
+#endif
 
+#if DEBUG || AERODJ_TESTER_VOICE || AERODJ_OWNER_AB
 /// #258's copy, minus `switchBack` ("…in Settings"): the tester build's Cloud voice toggle is in
 /// Tune → DJ (`TesterCloudVoiceToggleCard`), not Settings, so the line would point testers to the
 /// wrong screen. The copy itself is left to Atlas's consent-text fix on #395 (N2).
-private struct CloudVoiceConsentSheet: View {
+///
+/// DEBUG compiles this so `AppWideCapture` can draw it when `-AeroDJStudioCapture YES` names
+/// `cloudVoiceConsent`. A Release store build has neither DEBUG nor the tester/owner flags, so
+/// this view is not in that binary. The gates above still present it only in those builds.
+struct CloudVoiceConsentSheet: View {
     let answer: (Bool) -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -255,6 +261,10 @@ private struct CloudVoiceConsentSheet: View {
             labelled(CloudVoiceConsentCopy.sentHeading, CloudVoiceConsentCopy.sent)
             labelled(CloudVoiceConsentCopy.neverSentHeading, CloudVoiceConsentCopy.neverSent)
             labelled(CloudVoiceConsentCopy.storedHeading, CloudVoiceConsentCopy.stored)
+            if let privacyPolicyURL = CloudVoiceConsentCopy.privacyPolicyURL {
+                Link(CloudVoiceConsentCopy.privacyPolicyLabel, destination: privacyPolicyURL)
+                    .font(.footnote)
+            }
             Link(CloudVoiceConsentCopy.elevenLabsPolicyLabel, destination: CloudVoiceConsentCopy.elevenLabsPolicyURL)
                 .font(.footnote)
         }

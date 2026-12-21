@@ -2,7 +2,7 @@ import XCTest
 @testable import AeroDJCore
 
 // #397 follow-up (-Sentinel): cloud clips cached under a consent that no longer grants (a
-// decline, or an acceptance of a superseded copy version, v2 or earlier while v3 is current)
+// decline, or an acceptance of a superseded copy version, v3 or earlier while v4 is current)
 // are deleted at launch and on the first read that withholds one, not left on disk until a
 // decline or the 7-day expiry. On-device clips stay. In-process fakes only: no network.
 
@@ -42,15 +42,15 @@ final class StaleConsentCloudClipPurgeTests: XCTestCase {
         return cache
     }
 
-    func testCurrentVersionIsV3() {
-        XCTAssertEqual(CloudVoiceConsentStore.currentVersion, 3, "update the stale records below with the copy version")
+    func testCurrentVersionIsV4() {
+        XCTAssertEqual(CloudVoiceConsentStore.currentVersion, 4, "update the stale records below with the copy version")
     }
 
     // MARK: Launch purge
 
     /// Every stored answer that does not grant now purges cloud clips at launch.
     func testLaunchPurgesCloudClipsForEveryNonGrantingRecord() async {
-        let records: [String?] = ["1:accepted", "2:accepted", "3:declined", "2:declined", "3:undecided", "junk", nil]
+        let records: [String?] = ["1:accepted", "2:accepted", "3:accepted", "3:declined", "2:declined", "3:undecided", "junk", nil]
         for record in records {
             let s = store(record: record)
             XCTAssertFalse(s.isGranted, "\(record ?? "legacy v2 acceptance") must not grant")
