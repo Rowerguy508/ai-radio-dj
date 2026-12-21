@@ -158,7 +158,8 @@ extension EnvironmentValues {
     }
 }
 
-/// Tune → DJ: "Local weather & news". Outside Tune's blocked group like the cloud-voice card:
+/// Tune → DJ: "Local weather", or "Local weather & news" where local news is compiled in.
+/// Outside Tune's blocked group like the cloud-voice card:
 /// consent is not a station setting, so switching off always works; switching on waits while
 /// settings are loading or read-only.
 struct LocalFactsToggleCard: View {

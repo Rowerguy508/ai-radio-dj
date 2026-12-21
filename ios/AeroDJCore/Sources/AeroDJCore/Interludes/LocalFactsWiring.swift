@@ -528,9 +528,12 @@ public struct FactAttributionStage: Equatable, Sendable {
     }
 }
 
-/// Tune copy for the local weather and news card. The prompt itself is `LocalAreaConsentCopy`.
+/// Tune copy for the local weather card. The prompt itself is `LocalAreaConsentCopy`.
 public enum LocalFactsCopy {
-    public static let title = "Local weather & news"
+    /// "Local weather & news" only where local news is compiled (`TesterLocalNews.isCompiledIn`).
+    public static var title: String {
+        TesterLocalNews.isCompiledIn ? "Local weather & news" : "Local weather"
+    }
     public static let weatherToggle = "Weather"
     public static let newsToggle = "Local news"
     public static func detail(_ status: LocalFactsStatus) -> String {
