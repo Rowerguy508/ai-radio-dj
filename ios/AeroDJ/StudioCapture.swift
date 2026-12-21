@@ -173,13 +173,16 @@ enum StudioCaptureScenario: String {
     /// #426 (-Sentinel): the "Shared with" review with a store whose backup exclusion never
     /// verifies, so the include toggle shows the fail-closed alert. Debug-only shot, not required.
     case sharedInboxSaveFailed
+    /// S07. A DJ break is on air, so the song cannot be seeked and Previous is blocked.
+    /// Debug-only shot. The closed-Duo J frame, so the column is the one Nova captures.
+    case previousBlocked
 
     /// The mockup D frames drawn in `RailDCaptureContainer`.
     var isRailDContainer: Bool {
         switch self {
         case .railDDuoClosed, .railDPortrait, .railDPortraitSidebar,
              .railDLandscapeSpread, .railDLandscapeSpreadReportedFold,
-             .railDLandscapeCentred, .railDLandscapeSidebar: true
+             .railDLandscapeCentred, .railDLandscapeSidebar, .previousBlocked: true
         default: isRailDOnAir || isRailDVoiceUnavailable || isRailDCollapsed
         }
     }
@@ -218,6 +221,7 @@ enum StudioCaptureScenario: String {
         case .railDPortraitCollapsed: .railDPortrait
         case .railDLandscapeCollapsed: .railDLandscapeCentred
         case .railDLandscapeSidebarCollapsed: .railDLandscapeSidebar
+        case .previousBlocked: .railDDuoClosed
         default: self
         }
     }
@@ -252,12 +256,24 @@ enum StudioCaptureScenario: String {
             var playing = PlaybackFixtures.playing
             playing.canSeek = true
             return playing
-        case .railDLandscapeSpreadVoiceUnavailable, .railDLandscapeCentredVoiceUnavailable,
-             .railDLandscapeSidebarVoiceUnavailable:
+        case .railDLandscapeSpreadVoiceUnavailable:
+            // The song plays on; the DJ line could not (speechFailed, the caption style). The
+            // spread is the J, which checks the fixture song, so the playing song stays (-Nova).
+            var playing = PlaybackFixtures.playing
+            playing.canSeek = true
+            playing.error = PlaybackFixtures.recoverableError.error
+            return playing
+        case .railDLandscapeCentredVoiceUnavailable, .railDLandscapeSidebarVoiceUnavailable:
             // The song plays on; the DJ line could not (speechFailed, the caption style).
             var failed = PlaybackFixtures.recoverableError
             failed.canSeek = true
             return failed
+        case .previousBlocked:
+            // A break is speaking: the engine's canSeek rule is false, so Previous
+            // at the start of the queue is a blocked seek.
+            var speaking = PlaybackFixtures.djSpeaking
+            speaking.canSeek = false
+            return speaking
         default:
             return PlaybackFixtures.playing
         }
@@ -418,7 +434,8 @@ struct StudioCaptureView: View {
                  .railDPortraitCollapsed, .railDLandscapeCollapsed, .railDLandscapeSidebarCollapsed:
                 studio.dj.send(.breakReady(afterTrack: 0, includesBriefing: false, seconds: 30))
             case .duoWideSpeaking, .onAir, .duoWideOnAir, .railDPortraitOnAir,
-                 .railDLandscapeSpreadOnAir, .railDLandscapeCentredOnAir, .railDLandscapeSidebarOnAir:
+                 .railDLandscapeSpreadOnAir, .railDLandscapeCentredOnAir, .railDLandscapeSidebarOnAir,
+                 .previousBlocked:
                 // Freeze the pill's timer before it appears, so the PNG is deterministic.
                 StudioCaptureOnAir.frozenElapsed = StudioCaptureOnAir.capturedElapsed
                 studio.dj.send(.breakReady(afterTrack: 0, includesBriefing: false, seconds: 30))

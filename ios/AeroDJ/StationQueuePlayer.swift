@@ -339,7 +339,6 @@ final class StationQueuePlayer {
     }
 
     private func start(_ tracks: [Track], _ kind: StationHandOffKind) async -> StationHandOffResult {
-        let djTracks = tracks.map { DJTrack(id: $0.id, title: $0.title, artist: $0.artistName, origin: $0.origin) }
         // #332: read at start time, like a song tap; consent runs inside (`forQueue()`).
         let offer = StationStartBriefing.offer(for: kind, briefing: briefing)
         // #438: the queue belongs to the committed station, not to whatever played before it.
@@ -372,6 +371,8 @@ final class StationQueuePlayer {
                 self.armedAppendGeneration = reservation.generation
                 self.armedAppendEpoch = self.queueEpoch
                 djSession.acceptStationAppends(generation: reservation.generation, queueEpoch: self.queueEpoch)
+                // After play(), the queue is the play order, including a shuffle-on tail.
+                let djTracks = self.music.djTracksInPlayOrder()
                 return djSession.beginQueueInBackground(reservation, djTracks,
                                                        briefing: offer.briefing, sources: offer.sources,
                                                        stationName: stationRef?.name, stationID: stationID)
