@@ -1,0 +1,233 @@
+tone,pool,text,chars,billed_chars,sha256
+warm,continuation,There's more on the way.,24,24,ac75b28ced61e4633ce072ca6767edf1a54ae198594a8e5af48a1bf5bca0eabf
+warm,continuation,Stay right there.,17,17,9f7da058f53b87bcca04bf47ed160d868888b41f6732c6d076f7b6843d38d46a
+warm,continuation,We'll keep it rolling.,22,22,78ee1409c174645e58a1ffc3620d7a5a2451629786caba1a0d5339812b201d0a
+warm,continuation,Thanks for hanging out.,23,23,39375169460a231a734598720e20bdd82058767a6323040deeeb86c00dbc03f2
+warm,continuation,"Okay, let's keep going.",23,23,38672e2826a570c51a4e3e6d55b6197cbead7517a452ec9bc88ccc05ad2d0970
+warm,continuation,We've got plenty more.,22,22,ae3f88073e988fd87716f37698c1207020148928a52df7d8c79c11167b82485d
+warm,continuation,Don't go anywhere.,18,18,0a3e87172318ee2a019220ae7292993474a60c0318ee5b0a1ff6b34086ff15ea
+warm,continuation,Lots more music ahead.,22,22,1b9ae15c50ea697857c41d2256f008c47cb0ad3cba896a0a2f677f28eb3b55f2
+warm,atmosphere.earlyMorning,Quiet start. No rush at all.,28,28,979f91e91d2ebe3b1f42bc6f6cc924ffe0869ac267b2a1ce63058850a5f3f229
+warm,atmosphere.earlyMorning,"Early one, huh? We'll take it slow.",35,35,b0a1ba05346d93cc2f7baa5a040987562deb99f4f97a9961f754b6e444a2a679
+warm,atmosphere.earlyMorning,It's still pretty early out there.,34,34,81c284c91c99b169a4d6ae598304c8c29e2f6c268b9d8250cdfe22c5ce2bc262
+warm,atmosphere.earlyMorning,Day's just getting going.,25,25,8da3c6ca73fa62ac0652e7f8ff72916bf9b9bb9526f2159aab14a443c123a99c
+warm,atmosphere.morning,It's a nice steady morning.,27,27,2f3d246bcc3e64b3226fecc0d691f7f7e3664301dc27aac92aae8c4d8795b8a0
+warm,atmosphere.morning,Morning's rolling along.,24,24,43856ec78f4ea15c6cbfb07e5de36dfa7b0ee4f46934e5c2f0a2917b1469bace
+warm,atmosphere.morning,"Take your time, there's no rush.",32,32,989bb1347a38af2b32d1f4f02f45043f636edb57414e66f6fc0da0ccddad6731
+warm,atmosphere.morning,We'll keep the morning moving.,30,30,e7f2b04120919569d561d234e07b23129c7b9606a77cd918d35642e8bcaf52ef
+warm,atmosphere.afternoon,"Ah, the afternoon stretch.",26,26,6933c6b3e0e0de042d67abc3b7f90ad2178ea73792c2d637a93f571909d514ac
+warm,atmosphere.afternoon,Afternoon's cruising along.,27,27,6f1821fdd1eee30423180d549721531650cceb3df6f1f15ba3d571fa4a8fc7ca
+warm,atmosphere.afternoon,We'll keep the afternoon going.,31,31,b9ed8819a66c6a768c83a10811c3cc2b30fdf26a4b3141f10d56e89bf359ce7b
+warm,atmosphere.afternoon,It's the afternoon. Keep it easy.,33,33,6ec65aea9f166075521d6d24acfd93a1d7808b8bb03775d7832d8af0bed8a410
+warm,atmosphere.evening,Evening's settling in.,22,22,1ac4a493595979a2380e90f04d777b512f648ef78f3076307a9acf401e2f9c7d
+warm,atmosphere.evening,We're winding down now. No rush.,32,32,b1bf2b5ec195795619a45cca13a5762f6512f408901db8543c12bd63ae2b2957
+warm,atmosphere.evening,"Kick back, it's evening.",24,24,16682a537dcab14216038e9b72a977a1d8cd8ea7d9de1d5e46cd9f0659136468
+warm,atmosphere.evening,Evening. Go ahead and take a breath.,36,36,cdfb56c7f2365a1be8c6775cd554d6455d62d5c3a6b8a93beeaef9e5511d6859
+warm,atmosphere.lateNight,It's late. Quiet stretch now.,29,29,56cd457be7d2e05c594385561812b628a32d1cbd0a8a825db9d29019c4f21883
+warm,atmosphere.lateNight,Still up? Glad you're here.,27,27,81ea0d1a674c3681f311b37cee30853824b6d9a8a83b6945dee2c168b763004e
+warm,atmosphere.lateNight,"Night owls, this one's yours.",29,29,ca02da5e354df4b13a2b69b1d264652d667297bc6ede28f9051665a549f0f0ca
+warm,atmosphere.lateNight,Late one. We'll keep it low.,28,28,6eb4e25260fe695bfa7374af1c220327cd56aba2d83b05658b3b3a68c7b2f275
+warm,greeting.earlyMorning,Early start today.,18,18,19733ebc91ccfbccf738f57e6cd497874da3037e1461d1115d7b7691502ba83f
+warm,greeting.earlyMorning,"Morning, early riser.",21,21,6dbd84617d645d83da59b05747280d5a3e3712f1429772266d4ea7ae056e3b25
+warm,greeting.earlyMorning,Up early? Good.,15,15,965b00070b57980e3b3fa4c2aea92551548dfaaf3a396570b736fc55ec234ad3
+warm,greeting.morning,Good morning.,13,13,e3522eadca07c9501d5e4422f42559a7db6e4cee9d116248117bd4af2f884659
+warm,greeting.morning,Morning — let's ease into it.,29,29,43ad7ab83b5755475eb17fc8f97864ba0eea1337f949e643751e6fffdfbaeb8c
+warm,greeting.morning,"Hey, good morning.",18,18,41feedd1a89c927477702e3dd35d2b0d07aecf137a65ae06823139aa2ef31f45
+warm,greeting.afternoon,Good afternoon.,15,15,b2a872e9f53a0e3a6416aa8db9cde6cab4b53123e351ba0274615c5556b83bfc
+warm,greeting.afternoon,Afternoon. Pull up a chair.,27,27,d27f1d3fbc97cab0a453f6720171650b0e8786240c0a5192acab195d4bded730
+warm,greeting.afternoon,"Hey there, good afternoon.",26,26,2d5629a13fc0767a52f98bfa66707ba375253cebef14f84ee92a9de9e9526884
+warm,greeting.evening,Good evening.,13,13,da545bd154e7c63011ee605a38eaddd90e1474e602837ff6e6f01a5da34b060a
+warm,greeting.evening,Evening. Glad you found us.,27,27,fef17e337c5976fe4f24c79e288232354a0ad28c9d9a2410358297c884e96be6
+warm,greeting.evening,"Hey, good evening.",18,18,c7ebc5266d89ea101d878e8f7dd472591e972a9444cb3eadcb9ccd79b625b5e8
+warm,greeting.lateNight,Late one tonight.,17,17,c18163f74598244ed288f10949a7dfa292be9a7a2638703962c8b470adb44456
+warm,greeting.lateNight,Still up? Good.,15,15,222cb5d4a799d25102e5f5d4c3aa2a17fb6dba6e2d647563edcac2db164ad862
+warm,greeting.lateNight,"Hey, night owl.",15,15,74206d59f458b93c20f80062b6dc55db3f827c2bb6c97e23c61a076bc87b253d
+warm,opener.setup.earlyMorning,No rush this early. Let the music do the work.,46,46,6bb762119a709622e33d0ac984ca0eaa6246780fe29230878ce15e8fd474145c
+warm,opener.setup.earlyMorning,Day's barely started. We'll take it one song at a time.,55,55,7744717344c34c50cc2ec06e744384b82ab56e7f07e1c08107a297dff4d2eaf3
+warm,opener.setup.earlyMorning,"Quiet start, so we'll keep it gentle for a bit.",47,47,2f03e9c9c189aadd84ff3601aaa6a6123fb8e416b6ebd67f966e2a618c846ac3
+warm,opener.setup.morning,Let's get the morning going with some good music.,49,49,60f6581397d2edcfb2d3773b06d590260bdb9886c034c7630c753bf9e70a38b7
+warm,opener.setup.morning,Grab a coffee if you've got one. Songs are lined up.,52,52,31ce6a43967e66a792217c35c3522449c6310e93b1bcea258b194beb11507b46
+warm,opener.setup.morning,"Whatever the morning's got, the music's covered.",48,48,5dd64dde24c7c0c69bd730dd9cf2c4a91388303ead53d283e5d82171ab6331b2
+warm,opener.setup.afternoon,"Let's keep the afternoon rolling, one song at a time.",53,53,62beb8a6ea85508b53ece6137d41e43dff065f01c7d9bf235da98e6304a6782e
+warm,opener.setup.afternoon,Take a breather. We've got the music.,37,37,f3a9aa38493cb2b861015d2398596a0a81603fb0989794316dc7fea709d1cf8b
+warm,opener.setup.afternoon,Kick back for a bit. We'll handle the tunes.,44,44,3d8ac449f03c49add85688a551e1ca3359352c920fa8e03754dc5566edc8db32
+warm,opener.setup.evening,Time to unwind. We'll keep it easy from here.,45,45,e89617dee6d05ea566350c008d65dbf8163ab8e6a2c3e3deb1cd5b616ca5499e
+warm,opener.setup.evening,Put your feet up and let the evening play out.,46,46,b352b31a18dd76d51269eb2cc87dad51abf290d4bb78ea7f585380bc5c8438ec
+warm,opener.setup.evening,Evening's here. Let's make it a good one.,41,41,bb7843165a4b773dfd3d02a89d92727306c9766da41709292bb31f4c3ddb2588
+warm,opener.setup.lateNight,"It's late, so we'll keep it low and easy.",41,41,9b2036a963ca3cd81bf1250359f329f753368f7116048012884c7fabef337274
+warm,opener.setup.lateNight,"Night owls, we'll keep you company for a while.",47,47,5223beff8082b4b4b48e92c8f851901d22676c6ac2e6563409112bf3491cb594
+warm,opener.setup.lateNight,"World's gone quiet. Stick around, the music's on us.",52,52,d4a2d8376984e454a91043317018208b063a495a60441ed9616716cd61521da8
+upbeat,continuation,Lots more where that came from.,31,31,d817f21fa4552b2ccd6d017ea0ea136f3f3784e42170fc4a1d583cd2db8df9d5
+upbeat,continuation,Keep it right here.,19,19,08ebc2f5e59ccb6afd0c9a81cb9ec08734a2e05a88c11cff188088bbd8d78e45
+upbeat,continuation,We're on a roll.,16,16,a6ea718ab0261e057010f5e1bd3486315cb8de8bb57f11dea097334b522b3153
+upbeat,continuation,Plenty more on the way.,23,23,a55472e180f2070bb7f3155a4e6c5bcf0d867471ee0f89847f11b3599193a720
+upbeat,continuation,Stick with me.,14,14,a29649ecc17291695982da9cc196e6ee4055feef1e9938e0cbf6dfc3bd9400e8
+upbeat,continuation,Don't touch that dial.,22,22,b528afe430b4f95d6fb0de1696e02b77048d4d8c1b14b0a9d562be0a5b064f0a
+upbeat,continuation,"Okay, onward.",13,13,ddfb251a2e73fd05dcbd3e33b7da2ec1de7ed18ef9fec4de2f2129524c26aecc
+upbeat,continuation,More coming your way.,21,21,b4c6bdf15f0e518f4533e4269531dce2ee03fc1d22c41a7b64b9b1a4a8a9de06
+upbeat,atmosphere.earlyMorning,Early start. Let's get moving.,30,30,606f22cf490c1798e7d612d2bf6097a07c6c588e0dd157f6e46afa1b42537bb7
+upbeat,atmosphere.earlyMorning,Up and at it.,13,13,c5c2657d2af192a12aba29790c55bfbd063e8e55499254586e4c71c4dfb66b41
+upbeat,atmosphere.earlyMorning,Fresh start out there.,22,22,651486f6190c03f716391917615ed936059c317d3e17a112fefa726fc35143fe
+upbeat,atmosphere.earlyMorning,"Early crew, this one's for you.",31,31,aaecb4865c1c3e73d29cc3bca82848416d630d39c8c704d59500be4515e65673
+upbeat,atmosphere.morning,Morning's in motion.,20,20,c34b898270cbfbb1f86288cb7e604770872bf0bcfcd54c9c4ce43e816574592e
+upbeat,atmosphere.morning,Good morning energy.,20,20,7e1c671fe6e1cdeaf850b6d7c0aaaa5916b39bc56e04e687c48a74a0f4230afc
+upbeat,atmosphere.morning,Let's get this morning going.,29,29,6a1e9b066714bce4251c4a8b591581a9dd24354cebe7644569bd82f73ee4b47f
+upbeat,atmosphere.morning,Morning's picking up.,21,21,7e49c955637aa90596672d4b86cccb6e7a905e133db4b56b46e3c61098c9d382
+upbeat,atmosphere.afternoon,Afternoon's rolling.,20,20,93489d7b0fde994558bf50f1d0b9620b21a036071cab62abe85c0fa5ac51aa4e
+upbeat,atmosphere.afternoon,Afternoon pick-me-up.,21,21,399e70904dea35c0387680994628b0005a1450fda07ea3b50ceff0c7b254924e
+upbeat,atmosphere.afternoon,Let's keep the afternoon up.,28,28,3da0f742e39c1b6456acdc51b46a292a00c9bf1c355db90dc3d3e4916f6298f1
+upbeat,atmosphere.afternoon,"Afternoon run, here we go.",26,26,7fd85efa0098c3cfbdf04664944d04d33eed63ee3ab8794fc25273b1a94b6c1e
+upbeat,atmosphere.evening,Evening's on.,13,13,b5898ca6e1f3aa35f5fdd0b37380137fc3a7da50d03c413b3902742bdeb47005
+upbeat,atmosphere.evening,"Evening, and we're still rolling.",33,33,ef32c015f5e74f5ae1dfc83e2ef54a330dc90deb1643f54540f9c3eb6554fc6e
+upbeat,atmosphere.evening,Into the evening we go.,23,23,504eb68b3bf761714bbc7cd876b0b0d358fe33a55189345fa3a97c126f3e1bec
+upbeat,atmosphere.evening,"Evening lift, right here.",25,25,50b9d806155f52ebf41d07a055beaf32117798e2fdae9a35e5e692ed6d9da8db
+upbeat,atmosphere.lateNight,"Late, but we're still going.",28,28,c928903618f2cf63ecb3313bb15e31edeb3df7c5cb651db61a8130c8f21d942c
+upbeat,atmosphere.lateNight,"Night crew, keep it up.",23,23,d2e60b1618d039e3869b190b843d57668664ac38e4c58b2ddad0c841a7e68f02
+upbeat,atmosphere.lateNight,"Late one, still moving.",23,23,324d2ab73d4951c923092d0c8c8c7244a621473ae78bb5f23e1c32e235350131
+upbeat,atmosphere.lateNight,"Night owls, stay with it.",25,25,b41f71da89184ad6d88aa99d4d2bbfb14058948ed6c0e6852f67ebe5cc8220c6
+upbeat,greeting.earlyMorning,"Morning, early crew.",20,20,56530ef517bdf5dab61f40b9fe67f1dee96ec43b00d36f4e1521548dac6f086e
+upbeat,greeting.earlyMorning,Up early? Let's do this.,24,24,b95881be724e6d709b65e6a5ea47c59e49dd5a414780d6273ee397252765427b
+upbeat,greeting.earlyMorning,Early start — let's get rolling.,32,32,3571e78c33d614f306138306112cbe8fa745e22078dd16a50a184bc4fb54f886
+upbeat,greeting.morning,"Good morning, let's go.",23,23,f3253cb70245dbea9e70c8481d6c2571225d440738f6474ae69d9e70ec2d131f
+upbeat,greeting.morning,"Hey, morning. Let's get into it.",32,32,e7cc82d18439176f57ca664aa3b41ece53eeb2c51fe9e471070abfca5597270d
+upbeat,greeting.morning,"Morning, everybody.",19,19,76ea8f2f921430a7057d46c8705d422670da315641c4ce1919b1ac12d9954363
+upbeat,greeting.afternoon,"Hey there, afternoon crew.",26,26,d0a09f68a3e6a4470e4e320607e6b8db651b77623056368e44cee1a9e96610db
+upbeat,greeting.afternoon,Good afternoon — let's pick it up.,34,34,0aedf9ba8ce0dc00f2796ceb5cf4d8790a03e8700e7c9bf8313dabbfc3c9545a
+upbeat,greeting.afternoon,"Afternoon, everybody.",21,21,22f33cdab2339ae1f47fe97b11f3baf23b7c1a9726a06a8e6a10527de5de9f20
+upbeat,greeting.evening,"Evening, all.",13,13,5d352bdc382e42a6c5692f24693e7e5da152f9be78b656450e38573118aedb32
+upbeat,greeting.evening,"Hey, good evening. Let's roll.",30,30,edea14e8ab69c51401f35d6ad737c2b1b94fc7b5736b896296b39ef85aa82160
+upbeat,greeting.evening,Evening — glad you're in.,25,25,e644cd076baaf6d7e47bbee30c168195dfc2d64ac3588bd02fa708cbe9de3261
+upbeat,greeting.lateNight,"Hey, late crew.",15,15,766c583874cd96d851762ba397e070e3b0e13b9ee5bad37dbe434b68cd240062
+upbeat,greeting.lateNight,"Night owls, let's go.",21,21,d597f8886996729d0e1fd35d33d0d3a4c879f7c5b594985a4925af252cc49425
+upbeat,greeting.lateNight,Still up? Let's keep it going.,30,30,e1577b51b5b645d25bf6b989b986b4c871eae3e3cfdc9786f069f4dfa9882686
+upbeat,opener.setup.earlyMorning,"Early start, so let's wake things up a little.",46,46,57ef33975a83caa750b54fff43c6e3c6ebcb3831dac890ff9686d9e00c401366
+upbeat,opener.setup.earlyMorning,Rise and shine. We've got songs to get you moving.,50,50,2300444d540cfaa8491f8f6de9a2c304e04b6a2602f7d6c662ab199266247d93
+upbeat,opener.setup.earlyMorning,"Let's kick the day off right, one track at a time.",50,50,f4af84ccdc896b7a39a1e603167edef5c2bdb3c8cd902e7a1a27ec8439e22885
+upbeat,opener.setup.morning,Let's give this morning a soundtrack.,37,37,9521635b682e2b6f63e981d10d6d806374f454315457335638be5a5946a85848
+upbeat,opener.setup.morning,We're starting strong and keeping the music coming.,51,51,0a67de35658dba29245a4c2160ebe78fd200242a074e55fb46651a8ffc5bcd61
+upbeat,opener.setup.morning,Let's get this morning moving. Plenty of music on deck.,55,55,496b6bfcacf446cdce161cb8594bd4319b7680aa68a8251bafaf755b2e7e656f
+upbeat,opener.setup.afternoon,Afternoon slump? Not here. Let's keep it moving.,48,48,7e5a776bce8589790216eef16ac36d3662b25925bd51eba17af0fa95178da038
+upbeat,opener.setup.afternoon,Let's lift the afternoon with a run of songs.,45,45,b18cc30d553ab62a2b116bae9ccc022302eb572456ffe05f20415551ce0b406a
+upbeat,opener.setup.afternoon,Let's power through the afternoon together.,43,43,1390f5c6a84cbb974c8043f59e903f9641e2edb674e7671445934213569ec343
+upbeat,opener.setup.evening,"Evening's here, and the music's just getting going.",51,51,b2166b1c3c05909bf592915be4ff5b1786903ea8139ee819c0c15770bcb23e57
+upbeat,opener.setup.evening,Let's light up the evening with a good run.,43,43,b78e5b42a3b5d1a70cb1c6292df8ccf76596efea1b9e1b30ca68bc7e8940cdb1
+upbeat,opener.setup.evening,Long day? Let's turn it around with some music.,47,47,6ac41fdaccf816fc37594e12a1f64960166ebd1dd7e24c2c189f9dc7ac53c740
+upbeat,opener.setup.lateNight,Night's still young here. Let's keep the energy up.,51,51,c77866dee78c85e443e7054b48a8fc47f578f517f2749795412a3f6f8d084baf
+upbeat,opener.setup.lateNight,Still going strong. Let's ride the night out.,45,45,15020719865f551fcc40af73940ec63236cbdda7ddcb4c719b308d826e0aab14
+upbeat,opener.setup.lateNight,We're up late together. Let's keep it rolling.,46,46,32f7562ac6e28818513c146bb573688543e1d8e1830a683b426e979f34b8e982
+laidBack,continuation,No hurry. More soon.,20,20,051a494a0f43f0a3a7917610bb3e84d71a520aef249c546cc2c4ef14ee33ca43
+laidBack,continuation,Stay as long as you like.,25,25,7d13722b95ece972b3648bda35be5f36b23e81fd8ef15a936449e1f1e405629f
+laidBack,continuation,We'll keep it easy.,19,19,0ccd159c8480feea49c364fa31eb7d5e975ddc014e5965e0755e1ea93b24d550
+laidBack,continuation,"Plenty more, no rush.",21,21,6e57e4a734d23a35b033e8b59ba569f854eab1c6e73afb20cdec7de7383041bd
+laidBack,continuation,Just sit back. We've got you.,29,29,3f934c8effbd2114b9f590b96f0ced62a336007224ff4f3f0cfdaeb7c1a7a842
+laidBack,continuation,Kick back. There's more.,24,24,85811d1f8a20ac1e57c6d46c8b7252d666f4bc04c9d5d38a7c42fe83157ef4ab
+laidBack,continuation,Right here with you.,20,20,55e6f054e608a4efd4a36bd80dd933a9ac1da94079c92dfa06eeda15854c4b46
+laidBack,continuation,We're not going anywhere.,25,25,3a4a1adf0e786626fa97a1495ed52b2f85355c87797d752410b8bbe2654935cb
+laidBack,atmosphere.earlyMorning,Soft start this morning.,24,24,5fcfffe8795534f58a0441a3f1f4c500cbd34d6fe898e9751b87a9c18be9684c
+laidBack,atmosphere.earlyMorning,Early and easy.,15,15,0ef8d528ee6517a2a95e8020cc29c40e044bf01c2a9e9fd2d87601d2da2192cb
+laidBack,atmosphere.earlyMorning,"Slow start, nothing to chase.",29,29,fd5ef3ac5c423105493ff7c4e450e9282a202e151767c059e7eeb2718f4c9809
+laidBack,atmosphere.earlyMorning,Early hours. Breathe easy.,26,26,c82256fc53dff5dc0521a00bc7686111b97b44b203eed8a781824df5b6928681
+laidBack,atmosphere.morning,It's a gentle morning.,22,22,288483918a2b4c5c90f51b490c9c697a358b933db4515ae5d6afd270f0359d0f
+laidBack,atmosphere.morning,"Morning, at your own pace.",26,26,e4af4eb655c67b9e921b42d8b17067edff0e95a1499ce80059e5e2d68571703f
+laidBack,atmosphere.morning,No hurry this morning.,22,22,74f2cfdc828d1475de3572aeb114ae8fb75464047c385984c81a803abd9c5fc8
+laidBack,atmosphere.morning,Easy morning stretch.,21,21,1fa4cbbe0e7691882c5d621a10d6940261ed5f367ebb49789e7bfa8b098dae14
+laidBack,atmosphere.afternoon,Slow afternoon.,15,15,21d1a221f9506eb70cd52eae35d8c18ce6eb061bcae186d87077eadb731b46a0
+laidBack,atmosphere.afternoon,"Afternoon, taking it easy.",26,26,f1f079d3b2ebd2f0d4dce0ee4e79e9d2468c84127c154b844b695524fe40a385
+laidBack,atmosphere.afternoon,Let the afternoon drift.,24,24,43e000cc8d082b8653b04e51fbb7c22adfbd23cd63b4984bd520912a8a82bcee
+laidBack,atmosphere.afternoon,Lazy afternoon stretch.,23,23,ffff8ac2e04115e7b213b413197a990fe62ba504638840d719917e8dad0bb10e
+laidBack,atmosphere.evening,Soft evening.,13,13,190b25abdb1f0965dbb75c03a17b96f70625f47bc197d202dd35f769ad5f0dda
+laidBack,atmosphere.evening,Evening. Feet up.,17,17,3ae3bf1edad977c56e8be55de4ae27730789c4b8ba14edc3c3e04fca2add1220
+laidBack,atmosphere.evening,It's an easy evening.,21,21,68cd64675cf12df5547e9f128d3f8537ddbfe101669344d5abc9e3a7a76a4c6b
+laidBack,atmosphere.evening,Let the evening unwind.,23,23,b418c14ef2eb5489dd8e2a2d7d6da9cb18207b24a086d61a1e3a312f0ce918e1
+laidBack,atmosphere.lateNight,Quiet hours now.,16,16,3328e6b5e67d205f4dea3ce3732022ab1a2b73d8546c668e76317977c28e92fe
+laidBack,atmosphere.lateNight,Late and low.,13,13,4a546b019f1e3719c72195749516b00eb62581f0e5a91aa0eb47cb6c1338c9ca
+laidBack,atmosphere.lateNight,Night's slow and easy.,22,22,dc98801fa7bb1e5d76b27d1c8d945cb406acccb8cccf08a0c4a34b8a0aa05618
+laidBack,atmosphere.lateNight,Just us and the late hours.,27,27,1c0b4ce7724d791a7ec75d8cdf922ef9ac7424665a3ebc564641cadfa18512bd
+laidBack,greeting.earlyMorning,Morning. Take it slow.,22,22,e71917c273067d91c8c0cb86730e9ada7c15a6d43801cf4c86f64d4b44e1314b
+laidBack,greeting.earlyMorning,"Early one, huh? Easy now.",25,25,631098dc44abc9012ed4f3a8ea50ce6cca323e2e74a6ed4969749ecbd3347c53
+laidBack,greeting.earlyMorning,Hey there. Quiet start.,23,23,7bc7414dad8ecb181efe1b1e742468dd88b6da41f536ba6465a10d3397ed1279
+laidBack,greeting.morning,Morning. No rush.,17,17,62a9350e56fee7e1e43ed25709249d132d0c7bce5936ba787120954f4dadfee7
+laidBack,greeting.morning,"Hi there, good morning.",23,23,f0508593dcf6ae6d2de34b651eaad15e3c231a39b85a09b486075b9bdc93180f
+laidBack,greeting.morning,Morning. Make yourself comfy.,29,29,21d53360ca22e87017066c0c89d1c9462b95b20eaf1106607930c45665700cd1
+laidBack,greeting.afternoon,"Hey, afternoon. Kick back.",26,26,2ebf5b3cb202ec93920ec4d46ae4aa9f02e3c970ba7020c9e2f61867f158383c
+laidBack,greeting.afternoon,"Afternoon, friend.",18,18,d96c84d18e9aaddedf544d5e61dcebf61f55eb50cb5b5d2ee69e8b9b0427b649
+laidBack,greeting.afternoon,Hi there. Easy afternoon.,25,25,9a30739a96c86dd3a072a7a41f6f0094a795ac37d14ce9875b38c84813cd5158
+laidBack,greeting.evening,"Evening, friend.",16,16,e3437d1112ad31e75bb5b988e5c93fb2f6e7bc9b600e38583b8cb1661a2b9806
+laidBack,greeting.evening,"Hey there, good evening.",24,24,1b9e14e659efa700d68ea1f5fe867bf9534595374dd889ba3f9f6e28fa971a74
+laidBack,greeting.evening,Evening. Get comfy.,19,19,2aa9fe235d327e095ff27ebb4c119efab6cce7322821e3cddbe0c5f8d8ec1757
+laidBack,greeting.lateNight,"Hey, still awake?",17,17,7e9a74088cb5ff5a6973043c39aa1c8d5328110ff8cb42d8e9f53869073082db
+laidBack,greeting.lateNight,Late one. Hi there.,19,19,d00ea39cb4068240fbe367c5ab56505d5f6da49912bb53cfd04304d356bd8d8c
+laidBack,greeting.lateNight,Night owl? Get cozy.,20,20,4e54e74de47e3de379413c85774200f479dee3c76bc00bf5385b2ca0fe9eaac5
+laidBack,opener.setup.earlyMorning,Nice and slow this morning. We'll wake up together.,51,51,bca89682d5ea61f7f00fa454de1f4e3ee3b3970d53aff20ce0b607ed58b0b464
+laidBack,opener.setup.earlyMorning,Let the day start gently. The music's here.,43,43,224db47c5ff2774e1de58f559948a5fea7362212a2dcde43b0b652fb95c409c5
+laidBack,opener.setup.earlyMorning,Early hours are for taking it easy. Stay a while.,49,49,a5e472a653218357e83e0e2553ab6659c4f92f3f2a9ad2a777d90eed40ed96b1
+laidBack,opener.setup.morning,"Slow morning, no pressure. Let the songs keep you company.",58,58,bb178dccea3ab74c11f8d52a1661f4bd37a95925bd7989f4143ecc0c4a2fcdca
+laidBack,opener.setup.morning,Pour something warm and let the music roll.,43,43,a29672d30b47dbc942f98d713aceabbc07080e12169344b7c8b11f44665eeee9
+laidBack,opener.setup.morning,No plans needed. We'll keep the tunes gentle.,45,45,2608db5ba8aaf920526889e7a4e28a743eb0a996bdff685fd093ea8a09913c81
+laidBack,opener.setup.afternoon,Let the afternoon slow down a little. We've got the music.,58,58,4eb3ee006429c625be063fa57f56bb0151e8a817446cd37fbed11b38bb25612c
+laidBack,opener.setup.afternoon,Feet up if you can. We'll keep it mellow.,41,41,4b5a105c27933eb58b55e1b10ab855246d57ffc3436f3ee387d8257e52f03289
+laidBack,opener.setup.afternoon,No hurry today. Just let it play.,33,33,7a715bdaebddca649ad36fc6642d90f48a1bd849e6065f9ac6d7be1d051faf5c
+laidBack,opener.setup.evening,Let the day go. The evening's for slowing down.,47,47,1962b2cc63fc05a3a86bf2546236aebab23bf390675e84d56e0d54280a771943
+laidBack,opener.setup.evening,Dim the lights if you like. We'll keep it soft.,47,47,ddbd5728e6a3af7a6910aa540279e347e127df8d7ee938f41eb47ebf0943b26a
+laidBack,opener.setup.evening,The evening's yours. Nothing to do but listen.,46,46,173654ab42db39f2f2ce3a4bab60c156ad8675a1cee9d486a517dad78d70f347
+laidBack,opener.setup.lateNight,Late and quiet. We'll keep it soft and low.,43,43,732b7893203a600c9bb413167dd9952e3a605488585f260fafb29f4f5371714e
+laidBack,opener.setup.lateNight,The night's gone still. Let's keep it that way.,47,47,40970f29aa3251f53cc3b37764f911703954dba9488bd93b6bf766ad5f165078
+laidBack,opener.setup.lateNight,Just a few of us up now. Get cozy.,34,34,af501065982a6cad3c8b755f5aef7c3637283df310a5ca00cf0a29f1ff9e9983
+minimal,continuation,More soon.,10,10,c5a041b2e4f93bd2ab2be97b3e890238f1f56ca35982a91346e08583c508d6a2
+minimal,continuation,There's more.,13,13,e4c64890e7e35abf4a63d7f86d6933929e8a248ccf461f8073d89acad072ae94
+minimal,continuation,Don't go far.,13,13,1e6b5df79fca6c33c08b41716e91392626e78feed3b35904f9827310616fc82c
+minimal,continuation,Back to it.,11,11,91a7b59d76af67683dd22d9e4f08349b1ad433e642f6f6b034ba4bb83b5a8466
+minimal,continuation,On we go.,9,9,3821ede690efe02d1fcdf9b266e82ea76fcd80e2de1f8654d59469643ebbf5da
+minimal,continuation,Still going.,12,12,73083dbe9fdc0700c45cd8133bdc6dda1e6b49b95e2e206e5790c3725104171a
+minimal,continuation,We'll keep going.,17,17,dc7c768087daecf66a3411aba6cbae2e9587bb6bb0391c6e7b657c25d21ca594
+minimal,continuation,More music next.,16,16,8a9d86951bbd8d08b969d585895fd822cbea9fba065db42f94bc0fdb5dc779c9
+minimal,atmosphere.earlyMorning,Early.,6,6,24655c091affa072e9b046cfd01ea349ce165e2b94aa1549fc13694f2dc03ac7
+minimal,atmosphere.earlyMorning,Early start.,12,12,fcb529e54570b6c4313be092fd47057b881521aa900439cfd66c0e356cb16e36
+minimal,atmosphere.earlyMorning,"Quiet, early.",13,13,00742cc5b64fb62adab49a851a63d1e50e71dd85efa7c942a1ecf7c059bfbd81
+minimal,atmosphere.earlyMorning,Early hours.,12,12,b6b50997a9dbfaefad15bfae5e3e20444e0f832e6e26e3334881fb5c08869823
+minimal,atmosphere.morning,Morning.,8,8,a47a3851d31f80cb6c26d931d701ccf4ac14fe42344f21b75bd55b6ba8613dc5
+minimal,atmosphere.morning,"Morning, steady.",16,16,b1c6ef0d783ec4bb492f08b973480ffa6aaab4da37847533d3c513dbc256af55
+minimal,atmosphere.morning,Morning set.,12,12,7a4248a7af6dcfc16dde54f2737e5d9b4d47ea8a5b1c01099c4c02bbc70b654b
+minimal,atmosphere.morning,Morning's going.,16,16,dab236c3d7c12a38e99ed7315a29b94a4b96552f3a35fdb3f8870232b6823080
+minimal,atmosphere.afternoon,Afternoon.,10,10,d20f1e68c42013e031d74eaa065ab9e96f2216fe75606e57cfc2eaec3b9ecf2b
+minimal,atmosphere.afternoon,Afternoon set.,14,14,d18ee88fbf89752c1999bb1286d82e7fc32e02e082ff1a1ad3ae33648acc4f58
+minimal,atmosphere.afternoon,Steady afternoon.,17,17,8710049e69777dc98dc7cf7cbb465597c155003dd2997ce09bed2db0bcebead8
+minimal,atmosphere.afternoon,Afternoon's going.,18,18,aebe3376ae2145da96a920b4dce6d5002981c5fa7aaf557284be606b3696df07
+minimal,atmosphere.evening,Evening.,8,8,e6885bbd4bb43e62c05e665b43a3cd0ab35eecc649dec5855f56c98bc22ab5ad
+minimal,atmosphere.evening,Evening set.,12,12,bd78349aaa035606aaaa9d9a679012cdf3d805b12b49839691fd7adb4c0e9743
+minimal,atmosphere.evening,Quiet evening.,14,14,479ded7b373ec70da0cc2a645e2960bb312e48b29ae4867bd17ea0cb4af07eff
+minimal,atmosphere.evening,Evening's in.,13,13,4c2120e4f2842fd0de59fe7d86fd19e40d4597533ce4c358ad247dfef6560b64
+minimal,atmosphere.lateNight,Late.,5,5,46007df3f67e170deb1b98bcc169f141667fa8e805ec9a90ef5107f1c31a14d2
+minimal,atmosphere.lateNight,Late hours.,11,11,3528840c879380d3e88f4434385426865564d0b31f33200a47ce0a45e6f37227
+minimal,atmosphere.lateNight,Late and quiet.,15,15,e2c73e30791e68ba2b98b7d4d45132d020296ebf8c719c8dbbd0ef703fa0abd2
+minimal,atmosphere.lateNight,Night's in.,11,11,7b5458782ffdfeda80076c342573f4170fd51705f5a1f1d29507ad4dfb4b5f71
+minimal,greeting.earlyMorning,"Morning, early.",15,15,3ab46b3e29388366f33f27c536549d44f666f5a3b09f3d0cc038e026116ef000
+minimal,greeting.earlyMorning,Hi. Early one.,14,14,c2848fb7ad2df6c757c9b9266bb864ca09c01dfd54c4a247ab70f87b293aa902
+minimal,greeting.earlyMorning,It's early. Hi.,15,15,569161b5686a5535f7826234226ade4c9bb88c653d6ee6600536193f7c6ca62c
+minimal,greeting.morning,"Morning, all.",13,13,f0b25388061b06e16027afa7f80039298c7ad99704989cb0792e207f31f6a666
+minimal,greeting.morning,Hi there. Morning.,18,18,e666e82b0360e89f3ffa88edefefb94d66dbb4a88858123d81501866865d6b40
+minimal,greeting.morning,Hey. Morning.,13,13,8fa0ed80f4f204dd65cd899c7497e0fb21a019a67d2b7f35a146408599c508e3
+minimal,greeting.afternoon,"Afternoon, all.",15,15,97e7c0625b0bf05dc550b1685b61172a71c0e28a52fabf74f4920be762318b87
+minimal,greeting.afternoon,Hi there. Afternoon.,20,20,6a60a13dc2a3c879a515f029bb6721d47180769d1c84df939fc0d1f50611bb79
+minimal,greeting.afternoon,Hey. Afternoon.,15,15,2379ef0593eb5f807d44928f704b48a28981d55bb4fb80a36fc64d8bbdd227dc
+minimal,greeting.evening,"Evening, all.",13,13,5d352bdc382e42a6c5692f24693e7e5da152f9be78b656450e38573118aedb32
+minimal,greeting.evening,Hi there. Evening.,18,18,cbed3e5696422dfcd67727f890bd788b5da90f07665d5af7d7a0c5ddec0748a5
+minimal,greeting.evening,Hey. Evening.,13,13,53d95d334c13228dfd279c2c8d97b2740a70734e05ebedd8ed9dfabd4370bae5
+minimal,greeting.lateNight,Hi. Late one.,13,13,9658bafcd965d9b5288bc7a7a84bdce2a57a02158ba9ce82508b36fedfdf574c
+minimal,greeting.lateNight,Hey there. Late hours.,22,22,158cd49a1158398c2ff9baf601e058655db26d3eb49ca9adaba2fc8afc1be9fc
+minimal,greeting.lateNight,You're up late. Hi.,19,19,41ea9ad35393cec05fbc3040f1b88a6f128e4a6264e659b7698ff2aee5d353d5
+minimal,opener.setup.earlyMorning,Early. Music's on.,18,18,e887d82b0386a83816473092ee1e31243f3ecc9b415ffba7381a28a5739d5669
+minimal,opener.setup.earlyMorning,Quiet start. Less talk.,23,23,6f00efd22f7ec0d74671a4f2e453d333583958b1d92c4d7dd638eaf84431a29d
+minimal,opener.setup.earlyMorning,Early hours. Easy music.,24,24,30483edb65666e5165a693dc3de8ec26ac931cc64c3c3678e4fd36d681043f24
+minimal,opener.setup.morning,Morning. Music's on.,20,20,a3ce19aa2662b866a04f70ef6992b7ff9b5d3b6d1b0fc751b3d268234bb2dbf4
+minimal,opener.setup.morning,Steady music from here.,23,23,e9766d4cc9666ed112039ffea50c9eb87eeca17a4b69578ec37eea1e1ec46e0d
+minimal,opener.setup.morning,"Less talk, more music.",22,22,9c677717850cd4e991e8826fc325cabcfae2b4b8d04e1659da5328b524816adb
+minimal,opener.setup.afternoon,Afternoon. Music's on.,22,22,48dd6fc09a62edc37e49571a5f96b79c68fc797261ff8848c24c05a87dbe5eaa
+minimal,opener.setup.afternoon,Easy afternoon music.,21,21,7c2ec663fd85256eebdac90e669e7aad96d09f09319446b209c835e725ab61da
+minimal,opener.setup.afternoon,Music first. Less talk.,23,23,4386f592be7c2fc28cf88ffe0ea8f7680fd5196b544d6394667cc14bfb77ae6c
+minimal,opener.setup.evening,Evening. Music's on.,20,20,c7231412bfb0e638e89a4add217d746fe094be42b84c52be302e582903db8555
+minimal,opener.setup.evening,Quiet evening music.,20,20,7ce53396252a080545722fe8fe36a1910c2a4cf0e6a2852b79b258b57ff30e7f
+minimal,opener.setup.evening,Music first. Talk later.,24,24,89c5e5c5779b03b29693292dcca86569b38097058dda08fe22f623d3513469a6
+minimal,opener.setup.lateNight,Late. Music's on.,17,17,c73996dc150d3083b356a978f5792f06b00b5a37f48a6e151c5fade307310524
+minimal,opener.setup.lateNight,"Low and easy, late.",19,19,6b13b488e6ad75c22f95d287daf5c9b5c89634f16fca93a83b2b17b62c276ecc
+minimal,opener.setup.lateNight,Night music. Less talk.,23,23,ef7e399b09b87f53c36b8d9729b883d2a00d802f7bb9935753e50a81ce4683af

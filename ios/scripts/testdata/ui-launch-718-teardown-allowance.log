@@ -1,0 +1,52 @@
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testAllAccessibilitySettingsTransport]' started.
+    t =     0.00s Start Test at 2026-12-04 11:21:44.628
+    t =     0.04s Set Up
+    t =     0.04s             Terminate com.aerodj.app:18873
+2026-12-04 11:21:44.705 xcodebuild[10302:40632] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 11:21:44.705 xcodebuild[10302:40632] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 11:21:44.707 xcodebuild[10302:40632] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+    t =     9.08s             Open com.aerodj.app
+    t =     9.08s                 Launch com.aerodj.app
+2026-12-04 11:21:54.008 xcodebuild[10302:40632] [MT] IDELaunchParametersSnapshot: debugger version lookup failed for path '<nil>': noURL
+2026-12-04 11:21:54.008 xcodebuild[10302:40632] [MT] IDELaunchParametersSnapshot: no debugger version
+2026-12-04 11:21:54.602 xcodebuild[10302:40632] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+    t =    11.64s                     Setting up automation session
+    t =    30.91s                     Wait for com.aerodj.app to idle
+    t =    35.78s             Wait for com.aerodj.app to become Running Foreground
+    t =    35.79s             Waiting 30.0s for Window (First Match) to exist
+    t =    36.84s                 Checking `Expect predicate `existsNoRetry == 1` for object Window (First Match)`
+    t =    36.84s                     Checking existence of `Window (First Match)`
+    t =    37.06s             Waiting 28.7s for "transport.playPause" Any to exist
+    t =    38.13s                 Checking `Expect predicate `existsNoRetry == 1` for object "transport.playPause" Any`
+    t =    38.13s                     Checking existence of `"transport.playPause" Any`
+    t =    40.65s             Checking `Expect predicate `exists == 0` for object "capture.loading" Any`
+    t =    40.65s                 Checking existence of `"capture.loading" Any`
+    t =    41.26s             Checking existence of `"capture.failed" Any`
+    t =    42.89s             Waiting 15.0s for "transport.playPause" Button to exist
+    t =    43.94s                 Checking `Expect predicate `existsNoRetry == 1` for object "transport.playPause" Button`
+    t =    43.94s                     Checking existence of `"transport.playPause" Button`
+    t =    44.13s             Find the "transport.playPause" Button
+    t =    44.40s             Find the "transport.skip" Button
+    t =    45.44s             Checking existence of `"transport.tune" Button`
+    t =    45.76s             Find the "transport.skip" Button
+    t =    49.35s             Checking existence of `"folded.systemBar" Any`
+    t =    51.68s             Checking existence of `"folded.closedRail" Any`
+    t =    58.20s             Find the "transport.playPause" Button
+    t =    65.05s             Find the Target Application 'com.aerodj.app'
+    t =    70.15s Added attachment named 'glass-all'
+    t =    71.23s             Terminate com.aerodj.app:23275
+2026-12-04 11:23:59.436 xcodebuild[10302:40632] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+2026-12-04 11:24:05.418 xcodebuild[10302:40632] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+XCTExpectFailure: matcher accepted UI Automation Failure: Failed to terminate com.aerodj.app:23275: Failed to terminate com.aerodj.app:0
+XCUIApplication+Terminate.swift:79: Expected failure in -[AeroDJUITests.LiquidGlassTransportTests testAllAccessibilitySettingsTransport]: Failed to terminate com.aerodj.app:23275: Failed to terminate com.aerodj.app:0Reason: (XCTest may report Failed to terminate while the process is still leaving)
+    t =   132.55s Tear Down
+2026-12-04 11:24:14.697 xcodebuild[10302:40632] [MT] IDESchemeActionDeviceRecord: versionAndBuild = 27.2 (24B91016s), error = invalidDigitCount(91016).
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testAllAccessibilitySettingsTransport]' exceeded execution time allowance of 3 minutes. The test may have hung; check Xcode's test report for additional diagnostics. If the test requires additional time, use -[XCTestCase executionTimeAllowance] or one of xcodebuild's command-line overrides.
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testAllAccessibilitySettingsTransport]' passed (230.454 seconds).
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testIncreaseContrastTransport]' started.
+Restarting after unexpected exit, crash, or test timeout; summary will include totals from previous launches.
+
+Failing tests:
+	LiquidGlassTransportTests.testAllAccessibilitySettingsTransport()
+
+** TEST EXECUTE FAILED **

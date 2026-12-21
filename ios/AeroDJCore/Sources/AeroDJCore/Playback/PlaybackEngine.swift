@@ -33,6 +33,17 @@ public enum PlaybackEvent: Equatable, Sendable {
     case djFailed(message: String)
     /// The user edited the songs after the one playing. The playing song is never affected.
     case upNextEdited(UpNextEdit)
+    /// #454 (-Atlas): songs appended behind the queue (a station that started on one song fills in
+    /// the background). The playing song, its position and the transport are never affected.
+    case queueExtended(tracks: [TrackInfo])
+    /// J-rail shuffle (-Atlas). The mode only. The caller reorders the tail with
+    /// `QueueTransport` and publishes that order as `.upcomingReordered`.
+    case shuffleSet(Bool)
+    /// J-rail repeat (-Atlas). Off, then all, then one.
+    case repeatModeSet(QueueTransport.RepeatMode)
+    /// The entries after the current one, in playback order. The current entry stays.
+    /// Ignored when nothing is queued. Does not cut a DJ line.
+    case upcomingReordered([TrackInfo])
     case errorRaised(PlaybackError)
     case errorCleared
     /// Song scrubbing (-Atlas): the loaded song really started (`noteSongStarted`), with its
@@ -66,7 +77,13 @@ public struct PlaybackEngine: Sendable {
                 startedSong = nil
                 self.tracks = []
                 index = 0
-                snapshot = PlaybackSnapshot(station: station, error: snapshot.error)
+                // Shuffle and repeat are listener preferences. An empty start clears
+                // the queue and keeps the mode, the same way a new station queue does.
+                snapshot = PlaybackSnapshot(station: station, error: snapshot.error,
+                                            shuffleEnabled: snapshot.shuffleEnabled,
+                                            repeatMode: snapshot.repeatMode)
+                // #804 (-Fry): an empty start is not a finished queue.
+                snapshot.queueFinished = false
                 return snapshot
             }
             self.tracks = tracks
@@ -74,6 +91,8 @@ public struct PlaybackEngine: Sendable {
             index = min(max(startIndex, 0), tracks.count - 1)
             snapshot.station = station
             snapshot.startTimedOut = false
+            // #804 (-Fry): a new queue, whatever came before it.
+            snapshot.queueFinished = false
             // Preparing until MusicKit confirms playback; do not claim .playing early.
             publishPosition(transport: .preparing)
 
@@ -104,6 +123,8 @@ public struct PlaybackEngine: Sendable {
             snapshot.upNext = []
             snapshot.transport = .stopped
             snapshot.hold = nil
+            // #804 (-Fry): the queue ran to its end. Only a new `.queueStarted` clears this.
+            snapshot.queueFinished = true
 
         case .userPaused:
             holdTransport(.user)
@@ -158,6 +179,27 @@ public struct PlaybackEngine: Sendable {
             case let .failure(reason):
                 snapshot.error = PlaybackError(kind: .playbackFailed, message: Self.message(for: reason), isRecoverable: true)
             }
+
+        case let .queueExtended(added):
+            // Nothing queued (the queue finished or was replaced by an empty one): nothing to extend.
+            guard tracks.indices.contains(index), !added.isEmpty else { break }
+            tracks += added
+            snapshot.upNext = Array(tracks[(index + 1)...])
+            // #804 (-Fry): songs were added behind the queue, so it is not finished. After
+            // `.queueFinished` nothing is queued and the guard above ignores the extend,
+            // so `queueFinished` stays true there.
+            snapshot.queueFinished = false
+
+        case let .shuffleSet(enabled):
+            snapshot.shuffleEnabled = enabled
+
+        case let .repeatModeSet(mode):
+            snapshot.repeatMode = mode
+
+        case let .upcomingReordered(tail):
+            guard tracks.indices.contains(index) else { break }
+            tracks = Array(tracks[...index]) + tail
+            snapshot.upNext = Array(tracks[(index + 1)...])
 
         case let .errorRaised(error):
             snapshot.error = error
