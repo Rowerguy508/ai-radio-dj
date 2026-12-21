@@ -604,6 +604,18 @@ fake_cmd_gone() {
 # FORCE_SIGNAL_PID being honored. Poll with WNOHANG instead. The pid stays
 # our child until we reap it, so the timeout kill cannot hit a reused pid.
 ps_bounded() {
+  # Optional first argument: the bound in whole seconds (default 2).
+  # Only group_gone_or_zombie passes one, for its retry.
+  local ps_limit=2
+  case ${1:-} in
+    --limit)
+      ps_limit=$2
+      shift 2
+      case $ps_limit in
+        ''|*[!0-9]*|0) ps_limit=2 ;;
+      esac
+      ;;
+  esac
   # The 2s bound is this shell, not perl. A command substitution waits
   # for every writer of its pipe and for waitpid, and macOS perl does not
   # run the timeout while waitpid is stuck inside a wedged ps (iOS run
@@ -616,6 +628,8 @@ ps_bounded() {
   perl -e '
     use POSIX qw(WNOHANG);
     my $dir = shift @ARGV;
+    my $limit = shift @ARGV;
+    $limit = 2 unless defined $limit && $limit =~ /^[0-9]+$/ && $limit > 0;
     my $worker = fork();
     exit 127 unless defined $worker;
     exit 0 if $worker;
@@ -679,7 +693,7 @@ ps_bounded() {
       $read_some->();
       if ($w == $pid) { $got = 1; last; }
       last if $w < 0;
-      last if ($now->() - $start) >= 2;
+      last if ($now->() - $start) >= $limit;
     }
     if (!$got) {
       kill 9, -$pid;
@@ -706,7 +720,7 @@ ps_bounded() {
     my $st = $?;
     if ($st & 127) { $finish->(142, $buf); }
     $finish->($st >> 8, $buf);
-  ' "$dir" ps "$@"
+  ' "$dir" "$ps_limit" ps "$@"
   # Test hook. Capture the clock just before it ticks. A whole-second
   # SECONDS compare then fires after about 1s (CASE ps-cap-seconds, 1.121s).
   # The deadline below is CLOCK_MONOTONIC, so that alignment does not
@@ -731,7 +745,9 @@ ps_bounded() {
       return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC) if $hires;
       return time();
     };
-    my $end = $now->() + 2;
+    my $limit = $ARGV[1];
+    $limit = 2 unless defined $limit && $limit =~ /^[0-9]+$/ && $limit > 0;
+    my $end = $now->() + $limit;
     while ($now->() < $end) {
       my $left = $end - $now->();
       last if $left <= 0;
@@ -740,7 +756,7 @@ ps_bounded() {
     open(my $f, ">", $ARGV[0]) or exit 0;
     print $f "1\n";
     close $f;
-  ' "$dir/cap_due" >/dev/null 2>&1 &
+  ' "$dir/cap_due" "$ps_limit" >/dev/null 2>&1 &
   cap_pid=$!
   while [[ ! -s $dir/rc ]]; do
     if [[ -s $dir/cap_due ]]; then
@@ -781,9 +797,25 @@ ps_bounded() {
 # fails, times out (ps_bounded rc > 128) or prints nothing is not proof the
 # group is gone, so the caller keeps the error.
 group_gone_or_zombie() {
-  local g=$1 raw rc
-  raw=$(ps_bounded -Ao pid=,state=,pgid= 2>/dev/null)
-  rc=$?
+  local g=$1 raw rc attempt
+  # A listing that fails, times out or is empty is not proof of anything.
+  # On a loaded hosted macOS the 2s ps cap can expire before ps -Ao has
+  # listed the table (Duo jobs 156762088160 and 156641249177: CASE
+  # pgid-eperm-exited reported the EPERM of a group that had exited). Ask
+  # again, with a longer bound, before the caller keeps the EPERM. A
+  # listing that answers is judged on the first answer: a live member is
+  # still reported, and a wedged ps costs at most 2s + 6s here.
+  for attempt in 1 2; do
+    if [[ $attempt -eq 1 ]]; then
+      raw=$(ps_bounded -Ao pid=,state=,pgid= 2>/dev/null)
+    else
+      raw=$(ps_bounded --limit 6 -Ao pid=,state=,pgid= 2>/dev/null)
+    fi
+    rc=$?
+    if (( rc == 0 )) && [[ -n $raw ]]; then
+      break
+    fi
+  done
   # Do not use ${raw//[[:space:]]/} here: macOS bash 3.2's global pattern
   # substitution scales super-quadratically on full ps -Ao output (100-400s
   # at 100% CPU; Duo job 156396964239). Empty raw returns 1 directly and
