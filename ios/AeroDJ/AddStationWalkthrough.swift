@@ -500,6 +500,7 @@ struct AddStationWalkthroughView: View {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(AddStationStyle.secondary)
                 }
                 .accessibilityLabel("Clear search")
+                .accessibilityIdentifier("addStation.search.clear")
             }
         }
         .padding(.horizontal, 14)
@@ -523,6 +524,7 @@ struct AddStationWalkthroughView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Remove \(seed.name)")
+                .accessibilityIdentifier("addStation.selected.\(seed.kind.rawValue).\(seed.catalogID)")
             }
         }
         .accessibilityElement(children: .contain)
@@ -640,6 +642,7 @@ struct AddStationWalkthroughView: View {
         .accessibilityValue(picked ? "Picked" : "")
         .accessibilityHint(blocked ? "You've picked the most artists allowed" : (picked ? "Double-tap to remove" : "Double-tap to pick"))
         .accessibilityAddTraits(picked ? .isSelected : [])
+        .accessibilityIdentifier("addStation.result.\(row.seed.kind.rawValue).\(row.seed.catalogID)")
     }
 
     // MARK: Step 3: discovery level
