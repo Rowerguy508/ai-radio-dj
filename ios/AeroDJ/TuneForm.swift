@@ -181,7 +181,7 @@ struct TuneForm: View {
             LevelControl(row: row(.energy), value: model.displayed.energy, low: "Calm", high: "High energy") { v in
                 Task { await model.setEnergy(v) }
             }
-            LevelControl(row: row(.discovery), value: model.displayed.discovery, low: "Favourites", high: "New music") { v in
+            LevelControl(row: row(.discovery), value: model.displayed.discovery, low: "Favorites", high: "New music") { v in
                 Task { await model.setDiscovery(v) }
             }
         }

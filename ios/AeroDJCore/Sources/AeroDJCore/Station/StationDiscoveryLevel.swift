@@ -53,7 +53,7 @@ public enum StationDiscoveryLevel: String, Codable, Sendable, CaseIterable, Hash
     /// One-line picker description. Fixed copy; carries no station data.
     public var summary: String {
         switch self {
-        case .familiar: "Just what you picked, favourites first."
+        case .familiar: "Just what you picked, favorites first."
         case .balanced: "What you picked plus similar artists, with some new songs."
         case .adventurous: "Goes further into the genre. Mostly new songs."
         }
