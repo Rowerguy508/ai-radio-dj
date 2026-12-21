@@ -951,7 +951,7 @@ jobs:
     # Mini when AERODJ_SELF_HOSTED=1 (all-mini) or AERODJ_MINI_STUDIO=1 (this job only),
     # and only on a same-repo pull_request. Otherwise macos-latest.
     runs-on: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && fromJSON('["self-hosted","macOS","aerodj"]') || 'macos-latest' }}
-    # Self-hosted 150: 30m simulator-lock wait + 5m fresh sims + 5m pre-boot + 25m iPhone + 25m walkthrough + 25m iPad + build/prep and cleanup (was 40). Hosted stays 240. -Fry
+    # Self-hosted 150: 30m simulator-lock wait + 5m fresh sims + 5m pre-boot + 25m iPhone + 25m walkthrough + 45m iPad + build/prep and cleanup (was 40). Hosted stays 240. -Fry
     timeout-minutes: ${{ ((vars.AERODJ_SELF_HOSTED == '1' || vars.AERODJ_MINI_STUDIO == '1') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.mini-route.outputs.mini != 'down') && 150 || 240 }}
     env:
       XCODEGEN_VERSION: 2.46.0
@@ -1257,7 +1257,10 @@ jobs:
       - name: UI tests on iPad (open, two-zone Studio)
         # Hosted cap: see the iPhone UI step. -Atlas
         # Hosted 100: run 46713780904 attempt 4 lost ~48 min to SpringBoard animations-complete stalls. -Atlas
-        timeout-minutes: ${{ runner.environment == 'self-hosted' && 25 || 100 }}
+        # Self-hosted 45: the full iPad suite needs more than 25 min even on claudio-mini. Canary #825
+        # job 156603925878 ran ~1.4x faster per test than hosted #824 (156548383535, 48m29s) but hit the
+        # 25 min cap at test 103 of 132 with 0 failures; estimated ~33 min for the whole step. -Fry
+        timeout-minutes: ${{ runner.environment == 'self-hosted' && 45 || 100 }}
         run: |
           # One simulator at a time: the iPhone stays booted after its steps, and a cold iPad
           # booted by xcodebuild mid-run made launches, terminations and accessibility
