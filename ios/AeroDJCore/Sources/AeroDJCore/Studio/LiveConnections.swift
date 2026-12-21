@@ -89,6 +89,11 @@ public actor LiveConnectionSources: ConnectionSourceReading, IntegrationConsentR
     private let store: any ConnectionChoicesStore
     private let shareInboxAvailable: Bool
     private var cached: ConnectionChoices?
+    /// Bumped by every completed change, so a load that started earlier never caches stale choices.
+    private var changes = 0
+    /// Tail of the change queue: each change runs its read-modify-write only after the previous
+    /// change's save has finished, so two overlapping changes cannot lose one another.
+    private var lastChange: Task<Void, Never>?
 
     /// `calendar` / `files` nil: that source is unavailable on this device or build.
     public init(calendar: (any CalendarEventReading)?, files: (any SecurityScopedFileReading)?,
@@ -134,37 +139,37 @@ public actor LiveConnectionSources: ConnectionSourceReading, IntegrationConsentR
     }
 
     public func setSelectedCalendars(_ ids: Set<String>) async throws {
-        var c = await choices()
-        c.calendarIDs = ids
-        if !ids.isEmpty { c.revokedSources.remove(.calendar) }
-        try await save(c)
+        try await change { c in
+            c.calendarIDs = ids
+            if !ids.isEmpty { c.revokedSources.remove(.calendar) }
+        }
     }
 
     public func clearSelection(_ integration: StationIntegration) async throws {
-        var c = await choices()
-        switch integration {
-        case .calendar:
-            c.calendarIDs = []
-        case .obsidian:
-            c.notes = []
-            c.approvedNoteItems = []
-            c.revokedNoteItems = []
-        case .shareInbox:
-            break   // shared items are approved and revoked one by one
+        try await change { c in
+            switch integration {
+            case .calendar:
+                c.calendarIDs = []
+            case .obsidian:
+                c.notes = []
+                c.approvedNoteItems = []
+                c.revokedNoteItems = []
+            case .shareInbox:
+                break   // shared items are approved and revoked one by one
+            }
+            c.revokedSources.insert(integration)
         }
-        c.revokedSources.insert(integration)
-        try await save(c)
     }
 
     // MARK: Notes
 
     /// Adds files the user just picked. Same file name replaces the earlier pick.
     public func addNotes(_ picked: [PickedNote]) async throws {
-        var c = await choices()
-        let names = Set(picked.map(\.fileName))
-        c.notes = c.notes.filter { !names.contains($0.fileName) } + picked
-        c.revokedSources.remove(.obsidian)
-        try await save(c)
+        try await change { c in
+            let names = Set(picked.map(\.fileName))
+            c.notes = c.notes.filter { !names.contains($0.fileName) } + picked
+            c.revokedSources.remove(.obsidian)
+        }
     }
 
     func notePaths() async -> [String] { await choices().notes.map(\.path) }
@@ -178,25 +183,26 @@ public actor LiveConnectionSources: ConnectionSourceReading, IntegrationConsentR
         guard let files else { throw MarkdownReadError.accessDenied }
         let result = try await files.read(bookmark: note.bookmark)
         if let renewed = result.renewedBookmark {
-            var c = await choices()
-            if let i = c.notes.firstIndex(where: { $0.id == note.id }) { c.notes[i].bookmark = renewed; try? await save(c) }
+            try? await change { c in
+                if let i = c.notes.firstIndex(where: { $0.id == note.id }) { c.notes[i].bookmark = renewed }
+            }
         }
         return result.data
     }
 
     func setNoteItem(_ id: UUID, approved: Bool) async throws {
-        var c = await choices()
-        if approved { c.approvedNoteItems.insert(id); c.revokedNoteItems.remove(id) }
-        else { c.approvedNoteItems.remove(id); c.revokedNoteItems.insert(id) }
-        try await save(c)
+        try await change { c in
+            if approved { c.approvedNoteItems.insert(id); c.revokedNoteItems.remove(id) }
+            else { c.approvedNoteItems.remove(id); c.revokedNoteItems.insert(id) }
+        }
     }
 
     /// Forgets a stored approval without recording a revoke, so the note goes back to waiting
     /// for a fresh OK. Used when a note is marked `aerodj-sensitivity: blocked`.
     func clearNoteApproval(_ id: UUID) async throws {
-        var c = await choices()
-        guard c.approvedNoteItems.remove(id) != nil else { return }
-        try await save(c)
+        try await change { c in
+            c.approvedNoteItems.remove(id)
+        }
     }
 
     func noteConsent(_ id: UUID) async -> ConsentState {
@@ -243,14 +249,32 @@ public actor LiveConnectionSources: ConnectionSourceReading, IntegrationConsentR
 
     private func choices() async -> ConnectionChoices {
         if let cached { return cached }
+        let started = changes
         let loaded = (try? await store.load()) ?? .init()
+        // A change (or another load) landed while this load was suspended: use the current choices.
+        if let cached { return cached }
+        guard started == changes else { return (try? await store.load()) ?? .init() }
         cached = loaded
         return loaded
+    }
+
+    /// Runs one read-modify-write after every earlier change has finished saving.
+    private func change(_ edit: @escaping @Sendable (inout ConnectionChoices) -> Void) async throws {
+        let previous = lastChange
+        let task = Task { () throws -> Void in
+            await previous?.value
+            var c = await self.choices()
+            edit(&c)
+            try await self.save(c)
+        }
+        lastChange = Task { _ = try? await task.value }
+        try await task.value
     }
 
     private func save(_ c: ConnectionChoices) async throws {
         try await store.save(c)
         cached = c
+        changes += 1
     }
 }
 
