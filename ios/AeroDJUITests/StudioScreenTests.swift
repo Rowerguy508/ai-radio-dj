@@ -105,6 +105,12 @@ final class StudioScreenTests: XCTestCase {
             ready = ["capture.duoContainer"]
         case "duoLandscape", "duoLandscapeTune", "duoSidebar":
             ready = ["capture.duoOpenContainer"]
+        case "duoLandscapeLocalArea", "duoLandscapeCloudConsent":
+            // AppWideCapture scenarios: the container id is capture.appWideContainer,
+            // not capture.duoOpenContainer. Listed so a StudioScreenTests launch
+            // (the #690/#611 ready-id path) does not fall through to PlayingScreen
+            // layout ids and time out. -Nova
+            ready = ["capture.appWideContainer"]
         case "duoTent":
             ready = ["capture.tentContainer"]
         case "duoContinuity":
