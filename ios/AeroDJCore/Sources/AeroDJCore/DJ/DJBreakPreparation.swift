@@ -627,6 +627,14 @@ public actor DJBreakPreparer {
         return false
     }
 
+    /// #526 G3 (-Nova): the clip audio of boundary `k`'s rendered break, without taking it,
+    /// cancelling a render or closing the boundary. Nil unless a break is ready. Read-only, so
+    /// the hand-out at the boundary is unchanged; the take still runs every consent re-check.
+    public func readyClips(afterTrack k: Int) -> [Data]? {
+        guard case .ready(let prepared)? = results[k] else { return nil }
+        return prepared.clips.map(\.audio.data)
+    }
+
     public func takeBreak(afterTrack k: Int, natural: Bool = true) -> DJBreakOutcome {
         let timeCheck = timeChecks.removeValue(forKey: k), earlyDrop = timeCheckDrops.removeValue(forKey: k)
         let timeCheckDeadline = timeCheckDeadlines.removeValue(forKey: k)
