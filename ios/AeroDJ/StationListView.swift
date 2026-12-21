@@ -33,6 +33,9 @@ struct StationListView: View {
             } else if let layouts = StationsLayoutCaptureScenario.requested() {
                 // Open-Duo Stations designs and the Settings picker (-Nova).
                 StationsLayoutCaptureView(scenario: layouts)
+            } else if let columns = SplitColumnsCaptureScenario.requested() {
+                // #499 (-Nova): the split with a station selected at each width.
+                SplitColumnsCaptureView(scenario: columns, dependencies: dependencies)
             } else {
                 StudioCaptureView(dependencies: dependencies)
             }
