@@ -180,7 +180,7 @@ final class AirPlayTalkoverParityTests: XCTestCase {
     /// change, re-check, restore, handoff) is `k=v` pairs of known keys with code, integer or `-`
     /// values. A song title, cue text, station, port name, UID or device name cannot appear.
     @MainActor
-    func testAirPlayRouteAndHandoffDiagRowsCarryCodesAndMillisecondsOnly() throws {
+    func testAirPlayRouteAndHandoffDiagRowsCarryCodesAndMillisecondsOnly() async throws {
         var rows: [String] = []
         var trace = P0EventTrace()
         var events: [DJRouteSessionCore.RestoreEvent] = []
