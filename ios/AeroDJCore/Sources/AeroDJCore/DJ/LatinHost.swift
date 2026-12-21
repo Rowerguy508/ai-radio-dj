@@ -474,14 +474,25 @@ public enum LatinHostPromptRules {
 /// A host that speaks Spanish swaps only the closing pool for `LatinHostCopy.closingPool`, and
 /// empties `combined` (its lines are English) so that shape falls back to the closing line.
 /// Every other pool stays the personality's own. No new copy, request field or provider.
+/// (The Spanish back-announce and station-ID pools exist but are held behind
+/// `LatinHostCopy.spanishBreakPoolsApproved`, `false` until the owner OKs the copy.)
 public extension EditorialTone {
-    func hosted(by host: ResolvedHostLanguage, genre: LatinGenre?) -> EditorialTone {
+    func hosted(by host: ResolvedHostLanguage, genre: LatinGenre?,
+                spanishBreakPoolsApproved: Bool = LatinHostCopy.spanishBreakPoolsApproved) -> EditorialTone {
         guard host.speaksSpanish else { return self }
         let pool = LatinHostCopy.closingPool(host: host, genre: genre).map(\.text)
         guard !pool.isEmpty else { return self }
         var tone = self
         tone.closing = pool
         tone.combined = []
+        // HELD for the owner's copy OK (LatinHostPools.swift): until `spanishBreakPoolsApproved`
+        // is true the back-announce and station-ID pools stay the personality's own.
+        if spanishBreakPoolsApproved {
+            let back = LatinHostCopy.backAnnouncePool(host: host, genre: genre).map(\.text)
+            if !back.isEmpty { tone.backAnnounce = back }
+            let ids = LatinHostCopy.stationIDPool(host: host, genre: genre).map(\.text)
+            if !ids.isEmpty { tone.stationID = ids }
+        }
         return tone
     }
 
