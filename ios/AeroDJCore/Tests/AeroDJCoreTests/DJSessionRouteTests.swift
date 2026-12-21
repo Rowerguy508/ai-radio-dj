@@ -36,7 +36,13 @@ final class DJSessionRouteTests: XCTestCase {
                     XCTAssertFalse(talk.talkoverAllowed, "no talk-over on AirPlay: a long-form session cannot duck. \(label)")
                     XCTAssertTrue(talk.fellBackToGap, label)
                 } else {
-                    XCTAssertEqual(gap, .normal, "today's session, unchanged. \(label)")
+                    // #377: the phone gap is non-mixable while the clip plays. This expectation
+                    // changed because that is the intended behavior. Talk-over is unchanged.
+                    XCTAssertEqual(gap, Self.exclusivePhoneGap, "phone gap, no mix options. \(label)")
+                    XCTAssertEqual(gap.policy, .default, label)
+                    XCTAssertEqual(gap.options, [], label)
+                    XCTAssertFalse(gap.options.contains(.mixWithOthers), label)
+                    XCTAssertFalse(gap.options.contains(.duckOthers), label)
                     XCTAssertEqual(talk, .talkoverDuck, "today's duck, unchanged. \(label)")
                     XCTAssertTrue(talk.talkoverAllowed, label)
                     XCTAssertFalse(talk.fellBackToGap, label)
@@ -52,6 +58,15 @@ final class DJSessionRouteTests: XCTestCase {
         XCTAssertEqual(DJSessionConfig.normal.options.rawValue, 0x1)
         XCTAssertEqual(DJSessionConfig.normal.shape, .mixDefault)
         XCTAssertTrue(DJSessionConfig.normal.talkoverAllowed)
+        // #377 phone gap: .playback, .default, default policy, no options. Not the music category.
+        XCTAssertEqual(Self.exclusivePhoneGap.category, .playback)
+        XCTAssertEqual(Self.exclusivePhoneGap.mode, .default)
+        XCTAssertEqual(Self.exclusivePhoneGap.policy, .default)
+        XCTAssertEqual(Self.exclusivePhoneGap.options.rawValue, 0)
+        XCTAssertEqual(Self.exclusivePhoneGap.shape, .mixDefault)
+        XCTAssertTrue(Self.exclusivePhoneGap.talkoverAllowed)
+        XCTAssertFalse(Self.exclusivePhoneGap.fellBackToGap)
+        XCTAssertEqual(DJSessionConfig.resolve(route: .builtIn, kind: .gap, airPlayFlag: false), Self.exclusivePhoneGap)
         // Talk-over duck: .playback, .default, default policy, [.duckOthers] (0x2).
         XCTAssertEqual(DJSessionConfig.talkoverDuck.policy, .default)
         XCTAssertEqual(DJSessionConfig.talkoverDuck.options.rawValue, 0x2)
@@ -61,6 +76,65 @@ final class DJSessionRouteTests: XCTestCase {
         XCTAssertEqual(DJSessionConfig.airPlayGap.options.rawValue, 0)
         XCTAssertEqual(DJSessionConfig.airPlayGap.category, .playback)
         XCTAssertEqual(DJSessionConfig.airPlayGap.mode, .default)
+    }
+
+    /// #377: the category in force for a phone gap clip is `.playback` / `.default` / default
+    /// policy / options []. `endGapBreak` then restores `DJSessionConfig.normal`. AirPlay with the
+    /// flag on stays long-form.
+    @MainActor
+    func testPhoneGapBreakIsExclusiveWhileTheClipPlaysAndEndRestoresNormal() {
+        let phones: [(String, Bool, [LongFormPortType])] = [
+            ("killed speaker", false, [.builtInSpeaker]),
+            ("killed headphones", false, [.headphones]),
+            ("killed AirPlay route", false, [.airPlay]),
+            ("killed bluetooth", false, [.bluetoothA2DP]),
+            ("killed car", false, [.carAudio]),
+            ("on speaker", true, [.builtInSpeaker]),
+            ("on headphones", true, [.headphones]),
+            ("on bluetooth", true, [.bluetoothA2DP]),
+            ("on car", true, [.carAudio]),
+            ("on unknown", true, []),
+        ]
+        for (name, flag, ports) in phones {
+            let local = ports
+            // The probe's long-form read must not be AirPlay, or this case would keep that session.
+            let s = CountingSession(longForm: [.builtInSpeaker], local: local)
+            let core = DJRouteSessionCore(state: DJLongFormRouteState(flag: { flag }), flag: { flag })
+            let gap = core.beginGapBreak(s)
+            XCTAssertEqual(gap.shape, .mixDefault, name)
+            guard case let .setCategory(policy, raw)? = s.calls.last else {
+                XCTFail("\(name): beginGapBreak set no category (\(s.calls))")
+                continue
+            }
+            XCTAssertEqual(policy, .default, name)
+            XCTAssertEqual(raw, 0, "\(name): options [] while the clip plays")
+            XCTAssertFalse(s.calls.contains { if case .setActive(true, notify: _) = $0 { true } else { false } },
+                           "\(name): this path never activates")
+            let resolved = DJSessionConfig.resolve(route: LongFormRouteKind.classify(local), kind: .gap, airPlayFlag: flag)
+            XCTAssertEqual(resolved, Self.exclusivePhoneGap, name)
+            XCTAssertEqual(resolved.category, .playback, name)
+            XCTAssertEqual(resolved.mode, .default, name)
+            XCTAssertEqual(resolved.policy, .default, name)
+            s.appActivated = true
+            s.calls = []
+            s.setActive(false, notifyOthers: true)
+            s.appActivated = false
+            core.endGapBreak(s, shape: gap.shape)
+            XCTAssertEqual(s.calls, [.setActive(false, notify: true),
+                                     .setCategory(.default, DJSessionConfig.normal.options.rawValue)], name)
+        }
+        let air = CountingSession(longForm: [.airPlay], local: [.builtInSpeaker])
+        let airCore = DJRouteSessionCore(state: DJLongFormRouteState(flag: { true }), flag: { true })
+        let airGap = airCore.beginGapBreak(air)
+        XCTAssertEqual(airGap.shape, .longFormAirPlay)
+        XCTAssertEqual(air.calls, [.setCategory(.longFormAudio, 0)])
+        air.appActivated = true
+        air.calls = []
+        air.setActive(false, notifyOthers: true)
+        air.appActivated = false
+        airCore.endGapBreak(air, shape: airGap.shape)
+        XCTAssertEqual(air.calls, [.setActive(false, notify: true), .setCategory(.default, 0x1)],
+                       "AirPlay long-form still restores .normal and does not take the phone category")
     }
 
     // MARK: Route classification
@@ -74,9 +148,9 @@ final class DJSessionRouteTests: XCTestCase {
         for p in [LongFormPortType.headphones, .usbAudio, .hdmi, .lineOut] { XCTAssertEqual(LongFormRouteKind.classify([p]), .wired) }
         for p in [LongFormPortType.builtInSpeaker, .builtInReceiver] { XCTAssertEqual(LongFormRouteKind.classify([p]), .builtIn) }
         XCTAssertEqual(LongFormRouteKind.classify([.other]), .other)
-        // Only AirPlay changes the session; every other route keeps today's.
+        // Only AirPlay with the flag on takes long-form. Every other route's gap is the phone gap (#377).
         for p in LongFormPortType.allCases where p != .airPlay {
-            XCTAssertEqual(DJSessionConfig.resolve(route: .classify([p]), kind: .gap, airPlayFlag: true), .normal, "\(p)")
+            XCTAssertEqual(DJSessionConfig.resolve(route: .classify([p]), kind: .gap, airPlayFlag: true), Self.exclusivePhoneGap, "\(p)")
             XCTAssertEqual(DJSessionConfig.resolve(route: .classify([p]), kind: .talkover, airPlayFlag: true), .talkoverDuck, "\(p)")
         }
     }
@@ -277,6 +351,13 @@ final class DJSessionRouteTests: XCTestCase {
         .setActive(false, notify: true),
     ]
     static let probePair: [CountingSession.Call] = [.setCategory(.longFormAudio, 0), .setCategory(.default, 0x1)]
+    /// #377: `.playback` / `.default` / default policy / options []. Same value as `DJSessionConfig.phoneGap`.
+    static let exclusivePhoneGap = DJSessionConfig(category: .playback, mode: .default, policy: .default,
+                                                   options: [], shape: .mixDefault,
+                                                   talkoverAllowed: true, fellBackToGap: false)
+    /// #377: exclusive category for the clip, the break's release, then `.normal` (mixWithOthers).
+    static let phoneGapCall: CountingSession.Call = .setCategory(.default, 0)
+    static let phoneGapSequence: [CountingSession.Call] = [phoneGapCall, .setActive(false, notify: true), .setCategory(.default, 0x1)]
 
     @MainActor
     func testTheSessionCallsMatch4a2537b2KilledAndOffAirPlayAndTalkoverNeverProbes() {
@@ -294,7 +375,9 @@ final class DJSessionRouteTests: XCTestCase {
             let gapSession = CountingSession(longForm: c.longForm, local: c.local)
             let gapCore = DJRouteSessionCore(state: DJLongFormRouteState(flag: { c.flag }), flag: { c.flag })
             Self.gapBreak(gapCore, gapSession)
-            let expectedGap = c.flag ? Self.probePair + Self.baselineGap : Self.baselineGap
+            // #377: probe (flag on) then exclusive for the clip, then `.normal` after release.
+            // Killed: no probe; the same exclusive clip and restore.
+            let expectedGap = (c.flag ? [Self.longFormCall] : []) + Self.phoneGapSequence
             XCTAssertEqual(gapSession.calls, expectedGap, "\(c.name): gap break")
             XCTAssertFalse(gapSession.calls.contains { if case .setActive = $0 { return $0 != .setActive(false, notify: true) } else { return false } },
                            "\(c.name): no setActive of ours")
@@ -316,7 +399,8 @@ final class DJSessionRouteTests: XCTestCase {
         XCTAssertNil(core.probeBeforeSong(s))
         Self.gapBreak(core, s)
         Self.talkoverBoundary(core, s)
-        XCTAssertEqual(s.calls, Self.baselineGap + Self.baselineTalkover, "killed: exactly 4a2537b2")
+        XCTAssertEqual(s.calls, Self.phoneGapSequence + Self.baselineTalkover,
+                       "killed: no launch probe; the gap break is exclusive then mixable again; talk-over unchanged")
     }
 
     @MainActor
@@ -347,7 +431,8 @@ final class DJSessionRouteTests: XCTestCase {
         let local = CountingSession(longForm: [.airPlay], local: [.builtInSpeaker])
         let b = DJRouteSessionCore(state: DJLongFormRouteState(flag: { false }), flag: { false })
         XCTAssertFalse(b.beginGapBreak(local).fetch)
-        XCTAssertEqual(shows.calls + local.calls, [], "no session call while killed")
+        XCTAssertEqual(shows.calls, [Self.phoneGapCall], "killed AirPlay route: exclusive, no probe")
+        XCTAssertEqual(local.calls, [Self.phoneGapCall], "killed phone route: exclusive, no probe")
     }
 
     // MARK: Fry's launch-probe conditions
@@ -371,7 +456,8 @@ final class DJSessionRouteTests: XCTestCase {
         XCTAssertEqual(s.calls, Self.baselineTalkover, "talk-over after the launch probe: exactly 4a2537b2")
         s.calls = []
         Self.gapBreak(core, s)
-        XCTAssertEqual(s.calls, Self.probePair + Self.baselineGap, "the gap break's own pair only")
+        XCTAssertEqual(s.calls, [Self.longFormCall] + Self.phoneGapSequence,
+                       "phone gap: long-form probe, exclusive for the clip, .normal after")
         XCTAssertNil(core.probeBeforeSong(s))
         // Killed launch: no launch probe.
         let k = CountingSession(longForm: [.airPlay], local: [.builtInSpeaker])
@@ -417,8 +503,11 @@ final class DJSessionRouteTests: XCTestCase {
         let s = CountingSession(longForm: [.headphones], local: [.headphones])
         let core = core(true) { events.append($0) }
         s.failNormal = 1
-        Self.gapBreak(core, s)
-        XCTAssertEqual(s.calls, [Self.longFormCall, Self.normalCall, Self.normalCall] + Self.baselineGap,
+        // The launch probe still restores `.normal` (music). A phone gap no longer does that
+        // before the clip, so the retry stays pinned here.
+        let launch = core.probeBeforeSong(s)
+        XCTAssertEqual(launch?.site, .launch)
+        XCTAssertEqual(s.calls, [Self.longFormCall, Self.normalCall, Self.normalCall],
                        "one retry, only on failure")
         XCTAssertEqual(events, [.failed(.probe, attempt: 1), .recovered(.probe, attempt: 2)])
         XCTAssertFalse(core.restorePending)
@@ -433,7 +522,8 @@ final class DJSessionRouteTests: XCTestCase {
         let s = CountingSession(longForm: [.headphones], local: [.headphones])
         let core = core(true) { events.append($0) }
         s.failNormal = 2
-        _ = core.beginGapBreak(s)
+        let launch = core.probeBeforeSong(s)
+        XCTAssertEqual(launch?.site, .launch)
         XCTAssertEqual(s.calls, [Self.longFormCall, Self.normalCall, Self.normalCall])
         XCTAssertEqual(events, [.failed(.probe, attempt: 1), .failed(.probe, attempt: 2), .latched(.probe)])
         XCTAssertTrue(core.restorePending)
@@ -474,7 +564,7 @@ final class DJSessionRouteTests: XCTestCase {
         let s = CountingSession(longForm: [.headphones], local: [.headphones])
         let core = core(true) { events.append($0) }
         s.failNormal = 2
-        _ = core.beginGapBreak(s)
+        _ = core.probeBeforeSong(s)
         XCTAssertTrue(core.restorePending)
         // The re-apply before play() fails twice too: still pending, and reported.
         s.failNormal = 2
@@ -495,9 +585,10 @@ final class DJSessionRouteTests: XCTestCase {
         XCTAssertEqual(events, [.cleared(.beforePlay)])
         XCTAssertFalse(core.restorePending)
         XCTAssertEqual(core.talkoverDecision(.talkover(Self.plan), session: s), .talkover(Self.plan))
-        // A recovered retry also clears a latch.
+        // A recovered retry also clears a latch. The phone gap restores `.normal` at endGapBreak.
         s.failNormal = 2
-        _ = core.beginGapBreak(s)
+        let gap = core.beginGapBreak(s)
+        core.endGapBreak(s, shape: gap.shape)
         XCTAssertTrue(core.restorePending)
         s.failNormal = 1
         events = []
@@ -533,17 +624,23 @@ final class DJSessionRouteTests: XCTestCase {
         s.failLongForm = 5
         let core = DJRouteSessionCore(state: DJLongFormRouteState(flag: { false }), flag: { false })
         XCTAssertNil(core.probeBeforeSong(s))
-        _ = core.beginGapBreak(s)
-        core.endGapBreak(s, shape: .mixDefault)
         XCTAssertEqual(core.talkoverDecision(.talkover(Self.plan), session: s), .talkover(Self.plan))
-        XCTAssertEqual(s.calls, [], "killed: zero session calls")
+        XCTAssertEqual(s.calls, [], "killed: launch probe and talk-over make no session call")
+        XCTAssertFalse(core.restorePending)
+        // #377: the gap break itself does set a category. Empty options are not the throwing
+        // `.normal` set, so failNormal does not apply to it.
+        s.failNormal = 0
+        s.calls = []
+        let gap = core.beginGapBreak(s)
+        core.endGapBreak(s, shape: gap.shape)
+        XCTAssertEqual(s.calls, [Self.phoneGapCall, Self.normalCall])
         XCTAssertFalse(core.restorePending)
     }
 
     /// Fry's N1 (#527, 093a4a13): the accepted latch-then-killed case. The switch is on, the restore
     /// fails twice (latched), then the switch is killed. The next `probeBeforeSong` (before play()) or
-    /// `beginGapBreak` (before the clip) still re-applies `.normal` exactly once and clears the latch,
-    /// and after that the killed paths make no further session call.
+    /// `beginGapBreak` (before the clip) still re-applies `.normal` exactly once and clears the latch.
+    /// A later killed gap break is the #377 exclusive category, then `.normal` again.
     @MainActor
     func testALatchSetBeforeAKillIsReappliedExactlyOnceThenKilledIsZeroTouch() {
         for site in [DJRouteSessionCore.RestoreSite.beforePlay, .beforeClip] {
@@ -553,7 +650,7 @@ final class DJSessionRouteTests: XCTestCase {
             let core = DJRouteSessionCore(state: DJLongFormRouteState(flag: { on }), flag: { on })
             core.onRestore = { events.append($0) }
             s.failNormal = 2
-            _ = core.beginGapBreak(s)
+            _ = core.probeBeforeSong(s)
             XCTAssertTrue(core.restorePending, "\(site): latched with the switch on")
             on = false
             // Killed and latched: the talk-over still cannot duck a possibly long-form session.
@@ -564,15 +661,17 @@ final class DJSessionRouteTests: XCTestCase {
             // The next boundary re-applies `.normal` exactly once, whatever the switch, and clears.
             if site == .beforePlay {
                 XCTAssertNil(core.probeBeforeSong(s), "\(site): killed, no launch probe")
+                XCTAssertEqual(s.calls, [Self.normalCall], "\(site): exactly one .normal")
             } else {
                 let gap = core.beginGapBreak(s)
                 XCTAssertNil(gap.probe, "\(site): killed, no probe")
                 XCTAssertEqual(gap.shape, .mixDefault, "\(site)")
+                XCTAssertEqual(s.calls, [Self.normalCall, Self.phoneGapCall],
+                               "\(site): re-apply .normal, then the exclusive phone gap")
             }
-            XCTAssertEqual(s.calls, [Self.normalCall], "\(site): exactly one .normal")
             XCTAssertEqual(events, [.cleared(site)], "\(site)")
             XCTAssertFalse(core.restorePending, "\(site)")
-            // Then killed is zero-touch again: no further call at any boundary.
+            // Launch probe stays quiet. The next killed gap break is exclusive, then `.normal`.
             s.calls = []
             events = []
             XCTAssertNil(core.probeBeforeSong(s))
@@ -580,7 +679,8 @@ final class DJSessionRouteTests: XCTestCase {
             core.endGapBreak(s, shape: gap.shape)
             XCTAssertNil(core.probeBeforeSong(s))
             XCTAssertEqual(core.talkoverDecision(.talkover(Self.plan), session: s), .talkover(Self.plan), "\(site): killed, talk-over as today")
-            XCTAssertEqual(s.calls, [], "\(site): no further session call")
+            XCTAssertEqual(s.calls, [Self.phoneGapCall, Self.normalCall],
+                           "\(site): killed phone gap is exclusive, then .normal")
             XCTAssertEqual(events, [], "\(site)")
         }
     }
@@ -629,7 +729,7 @@ final class DJSessionRouteTests: XCTestCase {
         _ = core.beginGapBreak(s)
         XCTAssertFalse(core.recheck.pending, "a probe reads the real route")
         XCTAssertEqual(core.talkoverDecision(.talkover(Self.plan), session: s), .talkover(Self.plan), "headphones: talk-over")
-        XCTAssertEqual(s.calls, Self.probePair, "only the gap break's pair")
+        XCTAssertEqual(s.calls, [Self.longFormCall, Self.phoneGapCall], "probe, then the exclusive phone gap")
     }
 
     func testTheRouteChangeObserverIsRemovedAndMakesNoSessionOrNetworkCall() throws {
