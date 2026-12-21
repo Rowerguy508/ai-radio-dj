@@ -233,6 +233,12 @@ final class TalkoverCoordinator {
     private var taking: Task<Void, Never>?
     private var ticker: Task<Void, Never>?
     private var generation = 0
+    /// The boundary key (index + track ID) the take in flight started on. A station switch can
+    /// put another track at the same index while the take waits, and the index alone cannot tell.
+    private var takenKey: TalkoverBook.Key?
+    /// `music.queueGeneration` when the take in flight was claimed. A station switch to a queue
+    /// whose song at the same index has the same track ID keeps the key, but not this.
+    private var takenQueueGeneration: Int?
     /// The boundary whose gap fallback was handed out to the interlude (once per boundary).
     private var handedOut: Int?
     /// #388 (-Nova): what each line of the talk-over on air names, for a never while it speaks.
@@ -469,6 +475,8 @@ final class TalkoverCoordinator {
         generation += 1
         let token = generation
         run = nil // a finished run for an earlier boundary
+        takenKey = key(k)
+        takenQueueGeneration = music.queueGeneration
         book.claim(key(k))
         // #304 R1 (-Atlas): this boundary now has work: a queued next song is trimmed at once.
         music.boundaryWorkWasArmed(afterTrack: k)
@@ -480,17 +488,32 @@ final class TalkoverCoordinator {
     }
 
     private func take(_ k: Int, token: Int) async {
+        let expectedKey = self.takenKey ?? key(k) // captured at the claim, before any await; an immutable local
+        let expectedQueueGeneration = self.takenQueueGeneration ?? music.queueGeneration
         guard await djSession.breakIsReady(afterTrack: k) else {
             // Not rendered yet: leave it to the boundary, exactly as today.
-            book.release(key(k))
+            book.release(expectedKey)
             trace(.decision(.hardBreak(.tooLateToArm), k))
             return
         }
-        guard token == generation, song?.index == k else { book.release(key(k)); return }
+        guard token == generation, song?.index == k, sameBoundary(k, expectedKey, expectedQueueGeneration) else {
+            book.release(expectedKey)
+            return
+        }
         guard let taken = await djSession.naturalBoundary(afterTrack: k) else {
             return // owned: the boundary skips (consent or stale-next dropped everything)
         }
-        guard token == generation, song?.index == k else { djSession.talkoverDropped(afterTrack: k); return }
+        guard token == generation, song?.index == k, sameBoundary(k, expectedKey, expectedQueueGeneration) else {
+            // Another queue (a station switch, even to the same track ID at the same index): the
+            // session's break at `k` now belongs to the new station, so it is not dropped here.
+            // Only this take's own claim is released.
+            if !sameBoundary(k, expectedKey, expectedQueueGeneration) {
+                book.release(expectedKey)
+            } else {
+                djSession.talkoverDropped(afterTrack: k)
+            }
+            return
+        }
         // #388: the session filtered at its last await; a rating since then narrows here too.
         if let counts = StationRatingBreakNarrowing.droppedCounts(taken, excluding: djSession.excludedSongIDs) {
             trace(.narrowed(counts, k))   // Echo's #396 room N1: counts only
@@ -531,8 +554,9 @@ final class TalkoverCoordinator {
         let gains = Self.gains(for: prepared, clips: Array(prepared.clips.prefix(resolved.count)))
         // Duck `duckLead` before the voice (Core's `TalkoverSessionTiming`), so the system ramp is
         // down before the first word, then wait for the planned voice start on the song clock.
-        await waitOnSongClock(until: TalkoverSessionTiming.duckAt(voiceStartAt: plan.voiceStartAt, config: config), afterTrack: k)
-        guard stillArmed(k) else {
+        await waitOnSongClock(until: TalkoverSessionTiming.duckAt(voiceStartAt: plan.voiceStartAt, config: config), afterTrack: k,
+                              expectedKey: expectedKey, expectedQueueGeneration: expectedQueueGeneration)
+        guard stillArmed(k, expectedKey: expectedKey, expectedQueueGeneration: expectedQueueGeneration) else {
             if song?.index == k, !music.isPlaying { cancelRun(.userStop) }
             return
         }
@@ -549,8 +573,9 @@ final class TalkoverCoordinator {
             }
             return
         }
-        await waitOnSongClock(until: plan.voiceStartAt, afterTrack: k)
-        guard stillArmed(k) else {
+        await waitOnSongClock(until: plan.voiceStartAt, afterTrack: k,
+                              expectedKey: expectedKey, expectedQueueGeneration: expectedQueueGeneration)
+        guard stillArmed(k, expectedKey: expectedKey, expectedQueueGeneration: expectedQueueGeneration) else {
             // Ducked but never spoke (paused, song over, replaced, seek or stop): release the duck.
             interlude.releaseTalkoverDuck()
             if song?.index == k, !music.isPlaying { cancelRun(.userStop) }
@@ -563,11 +588,12 @@ final class TalkoverCoordinator {
         let resumeLines = Array(BreakResumeLine.lines(for: prepared).prefix(chosen.count))
         // Fry's #403 nit 2: per-line aired reports, one cue id per clip handed to the voice.
         let lineCueIDs = Array(prepared.clips.prefix(chosen.count).map(\.cueID))
-        let voiceTask = Task { @MainActor [weak self] in
+        let voiceTask = Task { @MainActor [weak self, expectedKey, expectedQueueGeneration] in
             guard let self else { return }
             // Fry #387 nit 2: a drop or stop between `stillArmed` and this task (one hop) cancelled
             // the run; the voice must not start for it. The duck was taken: release it.
-            guard self.run?.afterTrack == k, self.run?.cancelled == nil, self.run?.phase == .armed else {
+            guard self.run?.afterTrack == k, self.run?.cancelled == nil, self.run?.phase == .armed,
+                  self.sameBoundary(k, expectedKey, expectedQueueGeneration) else {
                 self.interlude.releaseTalkoverDuck()
                 self.book.retireIfDone()
                 return
@@ -612,16 +638,26 @@ final class TalkoverCoordinator {
     }
 
     /// Waits on the song clock while the run for `k` is still armed and song k plays.
-    private func waitOnSongClock(until target: Double, afterTrack k: Int) async {
-        while run?.phase == .armed, song?.index == k {
+    private func waitOnSongClock(until target: Double, afterTrack k: Int,
+                                 expectedKey: TalkoverBook.Key, expectedQueueGeneration: Int) async {
+        while run?.phase == .armed, song?.index == k, sameBoundary(k, expectedKey, expectedQueueGeneration) {
             let left = target - music.playbackTime
             if left <= 0.02 { break }
             try? await Task.sleep(nanoseconds: UInt64(min(left, 0.25) * 1_000_000_000))
         }
     }
 
-    private func stillArmed(_ k: Int) -> Bool {
+    private func stillArmed(_ k: Int, expectedKey: TalkoverBook.Key, expectedQueueGeneration: Int) -> Bool {
         run?.phase == .armed && run?.afterTrack == k && song?.index == k && music.isPlaying
+            && sameBoundary(k, expectedKey, expectedQueueGeneration)
+    }
+
+    /// The queue and the track at `k` are still the ones this take was claimed for (a station
+    /// switch replaces the queue before the new song starts, so the index alone can match, and the
+    /// new station's song there can carry the same track ID). Callers pass the take's immutable
+    /// locals, never the stored `takenKey` / `takenQueueGeneration`, which a later claim overwrites.
+    private func sameBoundary(_ k: Int, _ takenKey: TalkoverBook.Key, _ takenQueueGeneration: Int) -> Bool {
+        key(k) == takenKey && music.queueGeneration == takenQueueGeneration
     }
 
     private func waitUntil(_ deadline: Double, afterTrack k: Int) async {

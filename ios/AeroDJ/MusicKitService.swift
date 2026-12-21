@@ -136,6 +136,10 @@ final class MusicKitService: ObservableObject {
     /// Build 9 P0 (-Atlas): attempt and queue generations. A late result of an older start
     /// (watchdog, throw, refusal) and a stale boundary's `startNextTrack` do nothing.
     private var attempts = PlaybackAttempts()
+    /// Read-only queue generation for the talk-over: bumped by every user queue change (a tap on a
+    /// song, a station switch, a skip), so a new queue is told apart even when its song at the
+    /// same index has the same track ID.
+    var queueGeneration: Int { attempts.queueGeneration }
     /// #444 (-Echo): one skip chain. A second Next while the first load is in flight queues
     /// one more advance and does not start a second `play()`.
     private let skipCoordinator = SkipCoordinator()
