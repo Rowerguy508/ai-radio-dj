@@ -698,4 +698,121 @@ assert_lost_status empty
 assert_lost_status missing
 assert_lost_status non-numeric
 
+# #654: the accessibility-snapshot error right after launch ends the test method, so the test's
+# checks never ran. Once launchUntilAccessible stops recording it as an expected failure, the test
+# fails; rerun just that test once. Lines copied from run 45761387034 (Duo UI, before #655).
+cat > "$tmp/ax.log" << 'EOF'
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' started.
+    t =    95.85s Waiting 10.0s for Window (First Match) to exist
+    t =    96.95s             Requesting snapshot of accessibility hierarchy for app with pid 13417
+/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/AppWideLayoutTests.swift:27: error: -[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane] : Failed to get matching snapshots: Error getting main window kAXErrorServerNotFound
+    t =    99.83s         Capturing element debug description
+    t =    99.84s Tear Down
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoLandscapeLibraryTwoPane]' failed (100.195 seconds).
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns]' started.
+/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/AppWideLayoutTests.swift:27: error: -[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns] : Failed to get matching snapshots: Timed out while evaluating UI query.
+Test Case '-[AeroDJUITests.AppWideLayoutTests testDuoWideLibraryIsTwoReadableColumns]' failed (40.000 seconds).
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testStandardGlassTransport]' passed (14.524 seconds).
+** TEST EXECUTE FAILED **
+EOF
+ax_ids=$("$RETRY" --decide "$tmp/ax.log") || fail "accessibility-snapshot failures should be retried"
+expected=$'AeroDJUITests/AppWideLayoutTests/testDuoLandscapeLibraryTwoPane\nAeroDJUITests/AppWideLayoutTests/testDuoWideLibraryIsTwoReadableColumns'
+[[ $ax_ids == "$expected" ]] || fail "AX retry ids were:
+$ax_ids"
+
+# An accessibility-snapshot failure next to an assertion failure is not retried.
+{ cat "$tmp/ax.log"; cat << 'EOF'
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testReduceMotionTransport]' started.
+/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/LiquidGlassTransportTests.swift:66: error: -[AeroDJUITests.LiquidGlassTransportTests testReduceMotionTransport] : XCTAssertTrue failed - Play/Pause not hittable (reduce-motion)
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testReduceMotionTransport]' failed (11.000 seconds).
+EOF
+} > "$tmp/ax-assert.log"
+set +e
+ax_assert_ids=$("$RETRY" --decide "$tmp/ax-assert.log")
+ax_assert_code=$?
+set -e
+[[ $ax_assert_code -ne 0 && -z $ax_assert_ids ]] || fail "AX failure plus assertion failure must not be retried (code $ax_assert_code, ids $ax_assert_ids)"
+
+# The snapshot phrase inside an assertion message is not the accessibility-server error.
+cat > "$tmp/ax-in-assert.log" << 'EOF'
+Test Case '-[AeroDJUITests.StudioScreenTests testClosedDarkAppearance]' started.
+/Users/runner/work/ai-radio-dj/ai-radio-dj/ios/AeroDJUITests/StudioScreenTests.swift:320: error: -[AeroDJUITests.StudioScreenTests testClosedDarkAppearance] : XCTAssertTrue failed - Failed to get matching snapshots: kAXError
+Test Case '-[AeroDJUITests.StudioScreenTests testClosedDarkAppearance]' failed (12.000 seconds).
+EOF
+set +e
+ax_in_assert_ids=$("$RETRY" --decide "$tmp/ax-in-assert.log")
+ax_in_assert_code=$?
+set -e
+[[ $ax_in_assert_code -ne 0 && -z $ax_in_assert_ids ]] || fail "snapshot phrase in an assertion must not be retried (code $ax_in_assert_code)"
+
+# The old absorbed shape (expected failure, test passed, exit 0) is not a failure to classify.
+cat > "$tmp/ax-expected.log" << 'EOF'
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testStandardGlassTransport]' started.
+XCTExpectFailure: matcher accepted UI Automation Failure: Failed to get matching snapshots: Error getting main window kAXErrorServerNotFound
+XCUIApplication+AccessibleLaunch.swift:111: Expected failure in -[AeroDJUITests.LiquidGlassTransportTests testStandardGlassTransport]: Failed to get matching snapshots: Error getting main window kAXErrorServerNotFound
+    t =    85.37s Tear Down
+Test Case '-[AeroDJUITests.LiquidGlassTransportTests testStandardGlassTransport]' passed (85.969 seconds).
+EOF
+set +e
+ax_expected_ids=$("$RETRY" --decide "$tmp/ax-expected.log")
+ax_expected_code=$?
+set -e
+[[ $ax_expected_code -ne 0 && -z $ax_expected_ids ]] || fail "an expected-failure pass has no failed test to retry (code $ax_expected_code)"
+
+# Pre-review nits (Echo): AX next to a crash report, and AX next to the watchdog's fail-fast.
+{ cat "$tmp/ax.log"
+  echo "Test Case '-[AeroDJUITests.StudioScreenTests testY]' started."
+  echo "<unknown>:0: error: -[AeroDJUITests.StudioScreenTests testY] : Crash: AeroDJ (4321): Fatal error: Index out of range"
+} > "$tmp/ax-crash.log"
+expect_none "$tmp/ax-crash.log" "AX failure next to a crash report in another test"
+
+{ cat "$tmp/ax.log"
+  echo "AERODJ-LAUNCH-WATCHDOG-FAILFAST: launch still stuck 31 s after the app was killed"
+} > "$tmp/ax-failfast.log"
+expect_none "$tmp/ax-failfast.log" "AX failure next to the watchdog fail-fast marker"
+
+# Warning text: name AX only when an AX error line was there.
+cat > "$tmp/fake-xcodebuild-once" << 'EOF'
+#!/usr/bin/env bash
+set -eu
+echo x >> "$COUNT"
+n=$(( $(wc -l < "$COUNT") ))
+if [[ $n -eq 1 ]]; then
+  cat "$FIXTURE"
+  exit 65
+fi
+exit 0
+EOF
+chmod +x "$tmp/fake-xcodebuild-once"
+
+: > "$tmp/count"
+ax_out=$("$RETRY" -- env FIXTURE="$tmp/ax.log" COUNT="$tmp/count" "$tmp/fake-xcodebuild-once")
+[[ $ax_out == *'::warning::Retrying UI tests after a simulator accessibility server not reachable after launch: AeroDJUITests/AppWideLayoutTests/testDuoLandscapeLibraryTwoPane, AeroDJUITests/AppWideLayoutTests/testDuoWideLibraryIsTwoReadableColumns'* ]] \
+  || fail "AX warning was:
+$ax_out"
+[[ $ax_out != *'launch timeout'* ]] || fail "AX-only warning also says launch timeout"
+
+# A launch timeout whose log mentions the snapshot phrase outside an error line (for example an
+# absorbed warm-up-style expected failure) keeps the plain launch-timeout wording.
+{ cat "$tmp/timeout.log"
+  echo "XCTExpectFailure: matcher accepted UI Automation Failure: Failed to get matching snapshots: Error getting main window kAXErrorServerNotFound"
+} > "$tmp/timeout-ax-mention.log"
+: > "$tmp/count"
+mention_out=$("$RETRY" -- env FIXTURE="$tmp/timeout-ax-mention.log" COUNT="$tmp/count" "$tmp/fake-xcodebuild-once")
+[[ $mention_out == *'::warning::Retrying UI tests after a simulator launch timeout: AeroDJUITests/StudioScreenTests/testAX5DarkAppearance, AeroDJUITests/StudioScreenTests/testAX5LightAppearance'* ]] \
+  || fail "launch-timeout warning with an AX mention was:
+$mention_out"
+[[ $mention_out != *'accessibility server'* ]] || fail "launch-timeout warning names AX although no AX error line matched"
+
+# A launch timeout and an AX failure in the same log: the warning names both.
+{ sed '/^\*\* TEST EXECUTE FAILED \*\*/d' "$tmp/timeout.log"
+  sed -n '1,20p' "$tmp/ax.log"
+  echo "** TEST EXECUTE FAILED **"
+} > "$tmp/timeout-ax.log"
+: > "$tmp/count"
+both_out=$("$RETRY" -- env FIXTURE="$tmp/timeout-ax.log" COUNT="$tmp/count" "$tmp/fake-xcodebuild-once")
+[[ $both_out == *'::warning::Retrying UI tests after a simulator launch timeout or accessibility server not reachable after launch: '* ]] \
+  || fail "launch-timeout plus AX warning was:
+$both_out"
+
 echo "OK: UI launch-timeout retry script tests"

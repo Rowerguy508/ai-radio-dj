@@ -15,6 +15,11 @@
 # have such an allowance record are retried, and only when nothing else failed.
 # Also once: a test whose launch ui-launch-watchdog.sh found stuck and killed (its
 # AERODJ-LAUNCH-WATCHDOG marker line), whatever error launch() then reported.
+# Also once: a test that failed with the accessibility-snapshot error right after launch (#654:
+# "Failed to get matching snapshots: Error getting main window kAXErrorServerNotFound" / "Timed out"),
+# when every failed test failed with it. That error ends the test method at the first snapshot
+# query, so the test's checks never ran; before, launchUntilAccessible recorded it as an expected
+# failure and the aborted test passed unchecked. An assertion failure next to it blocks the retry.
 # An assertion failure, or any other test failure, is not retried; neither is a run the watchdog
 # gave up on (AERODJ-LAUNCH-WATCHDOG-FAILFAST).
 #
@@ -58,6 +63,8 @@ TEAR_STEP='Tear Down'
 # launch was stuck past its bound (120 s) and whose app it killed; FAILFAST means it stopped xcodebuild.
 WD_KILLED='AERODJ-LAUNCH-WATCHDOG: killed the app'
 WD_FAILFAST='AERODJ-LAUNCH-WATCHDOG-FAILFAST'
+# #654: the simulator's accessibility server is not reachable yet right after launch.
+AX_SNAPSHOT='Failed to get matching snapshots'
 
 usage() {
   echo "usage: ui-launch-timeout-retry.sh [--udid UDID] -- command..." >&2
@@ -75,7 +82,7 @@ decide() {
   awk -v launch="$LAUNCH_TIMEOUT" -v nopid="$NO_PID" -v bgassert="$BG_ASSERT" -v restart="$RESTART" \
     -v allow="$ALLOWANCE" -v launchstep="$LAUNCH_STEP" \
     -v stallcrash="$STALL_CRASH" -v stallframe="$STALL_FRAME" -v alltests="$ALL_TESTS" \
-    -v wdkilled="$WD_KILLED" -v wdfailfast="$WD_FAILFAST" -v tearstep="$TEAR_STEP" '
+    -v wdkilled="$WD_KILLED" -v wdfailfast="$WD_FAILFAST" -v tearstep="$TEAR_STEP" -v axsnap="$AX_SNAPSHOT" '
     function testid(objc,    class, method, n, i, parts, target, rest) {
       class = objc
       sub(/ .*/, "", class)
@@ -178,6 +185,9 @@ decide() {
         msg = line
         sub(/^[^]]*\] : /, "", msg)
         if ((index(msg, launch) || index(msg, nopid) || index(msg, bgassert)) && index(msg, "XCTAssert") == 0) {
+          timeouts = timeouts testid(objc) "\n"
+        } else if (index(msg, axsnap) && (index(msg, "kAXError") || index(msg, "Timed out")) && index(msg, "XCTAssert") == 0) {
+          # #654: the accessibility server was not reachable at the first snapshot after launch.
           timeouts = timeouts testid(objc) "\n"
         } else if (index(msg, allow) && (act == launchstep || inteardown)) {
           timeouts = timeouts testid(objc) "\n"
@@ -337,6 +347,12 @@ grep -qF "$NO_PID" "$log" && parts+=("missing process ID")
 grep -qF "$BG_ASSERT" "$log" && parts+=("background assertion")
 grep -qF "$RESTART" "$log" && parts+=("test-runner restart")
 grep -qF "$ALLOWANCE" "$log" && parts+=("launch hang past the test time allowance")
+# Name AX only when a failed test's own error line was the accessibility-snapshot error,
+# the same match decide() uses, not whenever the phrase appears anywhere in the log.
+if grep -E 'error: -\[[^]]+\] : ' "$log" | grep -v 'XCTAssert' | grep -F "$AX_SNAPSHOT" \
+    | grep -Eq 'kAXError|Timed out'; then
+  parts+=("accessibility server not reachable after launch")
+fi
 if [[ $ids == "$ALL_TESTS" ]]; then parts+=("test-runner stall crash before any test started"); fi
 case ${#parts[@]} in
   0) cause="launch timeout" ;;
