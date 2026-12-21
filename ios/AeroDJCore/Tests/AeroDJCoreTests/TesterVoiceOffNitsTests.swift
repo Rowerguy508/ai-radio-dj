@@ -86,7 +86,8 @@ final class TesterVoiceOffNitsTests: XCTestCase {
                                      budget: VoiceBudget(dailyCapMicrodollars: 0), cache: cache,
                                      revocations: NarrationRevocations())
         let preparer = DJBreakPreparer(renderer: renderer, userID: "u", stationID: "s", talkOverEnabled: { true },
-                                       cloudVoiceConsent: { @Sendable in store.isGranted }, sleepUntil: sleepUntil)
+                                       cloudVoiceConsent: { @Sendable in store.isGranted },
+                                       age: FixedAge(.adult), sleepUntil: sleepUntil)
         made.append(preparer)
         return Rig(preparer: preparer, consent: store, cloud: cloud, cache: cache, renderer: renderer)
     }
